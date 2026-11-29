@@ -200,18 +200,55 @@ test("assembleCompleteSystem requires listSections and rejects non-string render
 });
 
 test("huge request bodies are rejected before capture", async () => {
-  const capture = createLoopbackCapture();
+  // 服务端接收超时 10s → 30s（task-d010d57ddfbc6d7f-s2，#8540fb）：本用例只针对
+  // 8MiB 上限分支。默认 requestTimeoutMs=10000 的接收计时器在极端并行饥饿下可能
+  // 抢在上限分支之前触发——那会落一条 timeout 条目而非 limit 条目，令下方诊断
+  // 门控误红；上限判据本身与该选项无关，此改动不触及任何断言。
+  const capture = createLoopbackCapture({ requestTimeoutMs: 30_000 });
   const { url } = await capture.start();
   try {
-    // 减负载（0.5 批次 8-1）：8MiB 限制按整份请求体计（src/acceptance/loopback-capture.mjs
-    // data 处理器累计 byteLength > 8*1024*1024 即销毁连接）。原 system 9MiB 比触发点
-    // 多 ~12% 无谓流量，并行负载下回环传输拖长窗口、偶发踩线 8s AbortSignal（批次 8
-    // 抓到的 flake）。这里收窄到刚好越过限制的最小值：JSON 外壳 {"model":"m",
-    // "system":"","messages":[]} 恰 39 字节 + system 8MiB = 总量 8MiB + 39 > 8MiB，
-    // 仍走同一拒绝分支；判据与断言零改动。
-    const big = JSON.stringify({ model: "m", system: "x".repeat(8 * 1024 * 1024), messages: [] });
+    // 减负载（0.5 批次 8-1 起步，task-d010d57ddfbc6d7f-s2 续，#8540fb）：8MiB 限制
+    // 按整份请求体计（src/acceptance/loopback-capture.mjs data 处理器累计
+    // byteLength > 8*1024*1024 即销毁连接），与分块边界无关。上一轮已把 9MiB 收窄到
+    // 刚好越过限制，但仍是 8MiB 一次性大字符串：JSON.stringify 源串 + 结果串 +
+    // undici 内部 Buffer 三次 8MiB 级分配、一次 socket 灌入，并行全量的 CPU 争抢下
+    // 偶发踩线 8s AbortSignal（#8540fb 抓到的 flake）。这里改为 ReadableStream 按
+    // 64KiB 分块推送：流式 body 走 chunked 编码，undici 尊重 socket 背压逐块写。
+    // 为什么这不改变判据：服务端 data 处理器只看累计 byteLength，不感知分块边界；
+    // 传输总量、越限量、销毁路径、拒绝语义（连接被毁 → fetch reject）逐字不变，
+    // 变的只是客户端的分配与发送节奏。总量维持「刚好越过限制的最小值」：JSON 外壳
+    // {"model":"m","system":"…","messages":[]} 恰 39 字节 + system 128×64KiB = 8MiB
+    // + 39 > 8MiB，与上一轮字节数完全一致，仍走同一拒绝分支。
+    const SHELL_HEAD = Buffer.from('{"model":"m","system":"', "utf8"); // 23 字节
+    const SHELL_TAIL = Buffer.from('","messages":[]}', "utf8"); // 16 字节
+    const CHUNK = 64 * 1024;
+    const CHUNKS = 128; // 128 × 64KiB = 8MiB
+    const totalBytes = SHELL_HEAD.length + CHUNKS * CHUNK + SHELL_TAIL.length;
+    assert.ok(totalBytes > 8 * 1024 * 1024, "test precondition: body must exceed the 8MiB capture limit");
+    // 64KiB 缓冲只分配一次、复用入队 128 次（永不改写，socket.write 持引用安全）：
+    // 峰值分配从 ~3×8MiB 降到 64KiB。
+    const chunk = Buffer.alloc(CHUNK, 0x78); // 'x'
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(SHELL_HEAD);
+        for (let i = 0; i < CHUNKS; i++) controller.enqueue(chunk);
+        controller.enqueue(SHELL_TAIL);
+        controller.close();
+      },
+    });
     await assert.rejects(
-      fetch(`${url}/v1/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: big, signal: AbortSignal.timeout(8000) }),
+      fetch(`${url}/v1/chat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        duplex: "half", // Node fetch 要求：流式 body 必须显式声明半双工
+        // 超时 8000ms → 20000ms（#8540fb）：拒绝本身是事件驱动的（服务端越过上限 →
+        // recordError → req.destroy() → 客户端 socket 错误 → fetch reject），不依赖
+        // 墙钟；这个 signal 只是防挂死兜底。8s 在并行负载下偶发先于拒绝触发（旧
+        // flake 形态），20s 给足 2.5× 余量。放大超时不会掩盖回归：若拒绝来自 abort
+        // 或其他原因，下方诊断门控仍因缺 limit 条目而红。
+        signal: AbortSignal.timeout(20000),
+      }),
       (error) => error instanceof Error,
     );
     // 诊断可见性门控（0.5 批次 8-1，照 controller.test.mjs awaitAutoDiag 先例）：
@@ -219,20 +256,28 @@ test("huge request bodies are rejected before capture", async () => {
     // （src/acceptance/loopback-capture.mjs data 处理器），fetch 拒绝又发生在 destroy
     // 之后（RST 收尾），实测探针（空载 60 次 + 双线全量对冲负载 120 次）拒绝瞬间
     // errors 恒已含 limit 条目——不变量成立。此处门控仍保留：等诊断出现在内存
-    // errors 后再断言，消除「拒绝时刻 vs 诊断落账」的一切调度抖动；超时即红且
+    // errors 后再断言，消除「拒绝时刻 vs 诊断落账」的一切调度抖动。s2 调整：先
+    // 无条件读一次再查截止时间，消除「事件循环被并行负载冻结 >2s 导致首次循环检查
+    // 直接过期」的空读路径——不变量下首读即中，截止时间只是纯防御。超时即红且
     // 把实际 errors 打进断言消息（区分三类形态：连接失败=errors 为空 / 中途断流=
     // request stream error / 限制未触发=无 limit 条目）。判据不放宽：诊断必须出现。
+    let errorsSeen = capture.diagnostics().errors.join("\n");
     const diagDeadline = Date.now() + 2000;
-    let errorsSeen = "";
-    while (Date.now() < diagDeadline) {
-      errorsSeen = capture.diagnostics().errors.join("\n");
-      if (errorsSeen.includes("8MiB capture limit")) break;
+    while (!errorsSeen.includes("8MiB capture limit") && Date.now() < diagDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
+      errorsSeen = capture.diagnostics().errors.join("\n");
     }
     assert.ok(
       errorsSeen.includes("8MiB capture limit"),
       `8MiB capture limit 诊断应在连接被毁后可见（轮询超时，实际 errors=${JSON.stringify(errorsSeen)}）`,
     );
+    // 为什么不能再放宽判据（防回归直接删断言，task-d010d57ddfbc6d7f-s2）：本用例是
+    // 「捕获前拒绝」的唯一守卫——① fetch 必须真被拒（服务端销毁连接，不得静默吞）；
+    // ② diagnostics errors 必须出现 "8MiB capture limit"（拒绝原因可见、可诊断）；
+    // ③ requests 必须仍为 0（超限请求绝不进证据）；④ 请求体必须真的越过 8MiB
+    // （上方前置断言自检）。若把 body 收窄到 ≤8MiB 或删掉任一断言，「证据体积有
+    // 硬上限、超限必拒且必须留痕」这条验收性质就失去测试保护，证据无界增长将重新
+    // 成为可能。
     assert.equal(capture.requests.length, 0);
     assert.match(capture.diagnostics().errors.join("\n"), /8MiB capture limit/);
   } finally {
