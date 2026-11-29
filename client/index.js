@@ -1092,6 +1092,48 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 0.5 债 #40949b：下载轮询的唯一实现——StatusTab 与 SemanticRecallPanel 的
+    // pollDownloadLoop 原先各持一份同构循环（间隔 / 终态 / 字段映射 / 错误文案
+    // 逐字相同），现两处调用点都改走本函数，只保留各自的会话守卫、单飞 ref 与
+    // setDlProgress。轮询间隔（DOWNLOAD_POLL_MS）、running===true 即终态、字段
+    // 映射与「进度查询失败：」错误语义与收敛前一致。
+    async function pollSemanticDownload(opts) {
+      await pollStatus({
+        dsh: opts.dsh,
+        sid: opts.sid,
+        intervalMs: DOWNLOAD_POLL_MS,
+        alive: opts.alive,
+        extract: function (fresh) {
+          return fresh && fresh.diagnostics && fresh.diagnostics.semantic
+            && fresh.diagnostics.semantic.download ? fresh.diagnostics.semantic : null;
+        },
+        setStatus: opts.setStatus,
+        onSample: function (semantic) {
+          var dl = semantic.download;
+          opts.setDlProgress({
+            running: dl.running === true,
+            phase: dl.phase || "idle",
+            percent: dl.percent !== undefined ? dl.percent : null,
+            loadedBytes: dl.loadedBytes !== undefined ? dl.loadedBytes : 0,
+            totalBytes: dl.totalBytes !== undefined ? dl.totalBytes : 0,
+            filesDone: dl.filesDone !== undefined ? dl.filesDone : 0,
+            filesTotal: dl.filesTotal !== undefined ? dl.filesTotal : 0,
+            source: dl.source || null,
+            error: dl.error || null,
+            code: dl.code || null,
+            installHint: dl.installHint || null,
+          });
+          return dl.running !== true;
+        },
+        onError: function (e) {
+          opts.setDlProgress({
+            running: false, phase: "error", percent: null, loadedBytes: 0, totalBytes: 0,
+            error: "进度查询失败：" + ((e && e.message) ? String(e.message) : String(e)),
+          });
+        },
+      });
+    }
+
     // U3 水位三档具名常量：ratio < WATER_WARN_RATIO 正常、达到 WATER_WARN_RATIO 警示、
     // 达到 WATER_DANGER_RATIO 危险；WATER_FULL_RATIO 仅用于占满截断。颜色不在 JS 写死，
     // 档位只映射到 CSS token（--dshi-safe / --dshi-warn / --dshi-danger，与预算页预览条同批）。
@@ -2366,47 +2408,18 @@ window.__ModuleLoader__.load({
       var dlView = dlProgress !== null ? dlProgress : serverDownload;
       var dlRunning = dlView !== null && dlView.running === true;
       var dlPollingRef = useRef(false);
-      // 轮询循环（不发起新任务）：每轮比对镜像 ref（会话切换/卸载即停），
-      // 与重建轮询同一套 P1-1 纪律。
+      // 轮询循环（不发起新任务）：每轮比对镜像 ref（会话切换/卸载即停）；
+      // 循环体由 pollSemanticDownload 唯一实现承担（#40949b 收敛）。
       var pollDownloadLoop = async function (sid) {
         if (dlPollingRef.current) return;
         dlPollingRef.current = true;
         try {
-          // P1#6：轮询骨架改走公共 pollStatus（与重建轮询同一唯一实现）；
-          // alive / 终态判定 / 进度字段映射 / 错误文案按原样留在回调里，行为等价。
-          await pollStatus({
+          await pollSemanticDownload({
             dsh: props.dsh,
             sid: sid,
-            intervalMs: DOWNLOAD_POLL_MS,
             alive: function () { return pollAliveRef.current && sidRef.current === sid; },
-            extract: function (fresh) {
-              return fresh && fresh.diagnostics && fresh.diagnostics.semantic
-                && fresh.diagnostics.semantic.download ? fresh.diagnostics.semantic : null;
-            },
             setStatus: setStatus,
-            onSample: function (semantic) {
-              var dl = semantic.download;
-              setDlProgress({
-                running: dl.running === true,
-                phase: dl.phase || "idle",
-                percent: dl.percent !== undefined ? dl.percent : null,
-                loadedBytes: dl.loadedBytes !== undefined ? dl.loadedBytes : 0,
-                totalBytes: dl.totalBytes !== undefined ? dl.totalBytes : 0,
-                filesDone: dl.filesDone !== undefined ? dl.filesDone : 0,
-                filesTotal: dl.filesTotal !== undefined ? dl.filesTotal : 0,
-                source: dl.source || null,
-                error: dl.error || null,
-                code: dl.code || null,
-                installHint: dl.installHint || null,
-              });
-              return dl.running !== true;
-            },
-            onError: function (e) {
-              setDlProgress({
-                running: false, phase: "error", percent: null, loadedBytes: 0, totalBytes: 0,
-                error: "进度查询失败：" + ((e && e.message) ? String(e.message) : String(e)),
-              });
-            },
+            setDlProgress: setDlProgress,
           });
         } finally {
           dlPollingRef.current = false;
@@ -6977,6 +6990,11 @@ window.__ModuleLoader__.load({
       // 闪回卡片子页：只接线后端已有字段（budgets.spark 5 项），与预算子页共用
       // 同一份草稿（在哪页改都同步；保存仍在预算子页一次写入）。persona.maxChars
       // 属 L0，只在预算子页的「人设卡」卡里出现一次（0.5.0 转正去重）。
+      // 越界提示直接复用 budgetDraftFieldErrors 的 spark.* 结果（#989e51），
+      // 阈值与文案只有那一处，不另写一套。
+      var sparkFieldErrors = Object.keys(fieldErrors).filter(function (path) {
+        return path.indexOf("spark.") === 0;
+      });
       var sparkPageBody = h("div", { className: "dshi_card", "data-role": "settings-spark" },
         h("div", { className: "dshi_row" },
           h("span", { className: "dshi_cardTitle" }, "闪回卡片"),
@@ -6996,7 +7014,14 @@ window.__ModuleLoader__.load({
           h("div", { className: "dshi_hint" }, "每轮最多附带的 1 跳关联条数；种子数 + 关联数不得超过单次最多卡片数。"),
           h("div", { className: "dshi_hint", "data-role": "spark-pending-backend" },
             "回看天数等其余闪回卡片设置：待后端提供。"))
-          : h("div", { className: "dshi_loading" }, snapshot && snapshot.status !== "ready" ? "设置命名空间不可用（服务端未注册 shiori 命名空间？）" : "加载中…"));
+          : h("div", { className: "dshi_loading" }, snapshot && snapshot.status !== "ready" ? "设置命名空间不可用（服务端未注册 shiori 命名空间？）" : "加载中…"),
+        sparkFieldErrors.length > 0
+          ? h("div", { className: "dshi_blockError", "data-role": "spark-field-errors" },
+            "闪回卡片有 " + sparkFieldErrors.length + " 处越界（保存按钮在「预算」页，越界期间不可用）：",
+            sparkFieldErrors.map(function (path) {
+              return h("div", { key: path }, fieldErrors[path]);
+            }))
+          : null);
       // 显隐表：四个 id 一一对应页面容器；未知 id 已在 settingsPageOf 回落 budget，
       // 这里再以 budget 兜底，保证任何输入都不会渲染出空白页。
       var settingsPageStyle = { display: "flex", flexDirection: "column", gap: "12px" };
@@ -7118,43 +7143,18 @@ window.__ModuleLoader__.load({
       var dlView = dlProgress !== null ? dlProgress : serverDownload;
       var dlRunning = dlView !== null && dlView.running === true;
       var dlPollingRef = useRef(false);
+      // 与 StatusTab 的下载轮询共用 pollSemanticDownload（#40949b 收敛）；
+      // 本处只负责会话守卫与单飞 ref。
       var pollDownloadLoop = async function (sid) {
         if (dlPollingRef.current) return;
         dlPollingRef.current = true;
         try {
-          await pollStatus({
+          await pollSemanticDownload({
             dsh: props.dsh,
             sid: sid,
-            intervalMs: DOWNLOAD_POLL_MS,
             alive: function () { return aliveFor(sid); },
-            extract: function (fresh) {
-              return fresh && fresh.diagnostics && fresh.diagnostics.semantic
-                && fresh.diagnostics.semantic.download ? fresh.diagnostics.semantic : null;
-            },
             setStatus: setStatus,
-            onSample: function (freshSemantic) {
-              var dl = freshSemantic.download;
-              setDlProgress({
-                running: dl.running === true,
-                phase: dl.phase || "idle",
-                percent: dl.percent !== undefined ? dl.percent : null,
-                loadedBytes: dl.loadedBytes !== undefined ? dl.loadedBytes : 0,
-                totalBytes: dl.totalBytes !== undefined ? dl.totalBytes : 0,
-                filesDone: dl.filesDone !== undefined ? dl.filesDone : 0,
-                filesTotal: dl.filesTotal !== undefined ? dl.filesTotal : 0,
-                source: dl.source || null,
-                error: dl.error || null,
-                code: dl.code || null,
-                installHint: dl.installHint || null,
-              });
-              return dl.running !== true;
-            },
-            onError: function (e) {
-              setDlProgress({
-                running: false, phase: "error", percent: null, loadedBytes: 0, totalBytes: 0,
-                error: "进度查询失败：" + ((e && e.message) ? String(e.message) : String(e)),
-              });
-            },
+            setDlProgress: setDlProgress,
           });
         } finally {
           dlPollingRef.current = false;
@@ -7440,10 +7440,10 @@ window.__ModuleLoader__.load({
     }
 
     // ── 0.5-13-4：人设与核心（soul，新页）──────────────────────────────
-    // 三张卡：①选卡（工作区/会话/当前生效卡 + 默认人设卡；复用壳条既有选择器
-    // 状态与写入回调，不另写一套写逻辑）②编辑（人设卡 / 核心记忆；核心走
-    // core_write expectedRevision 校验）③每轮注入的顺序（数字全部取自 DTO，
-    // 取不到写「—」，不编造）。
+    // 两张卡：①编辑（人设卡 / 核心记忆；核心走 core_write expectedRevision
+    // 校验）②每轮注入的顺序（数字全部取自 DTO，取不到写「—」，不编造）。
+    // 选卡（工作区/会话/当前生效卡/默认人设卡）13-5 起并入面板壳条选择器区，
+    // 本页不再渲染选卡整卡。
     var SOUL_INDEX_HEADER = "## 主题记忆索引 / Topic memory index";
     function soulIndexStats(l1Text) {
       var text = typeof l1Text === "string" ? l1Text : "";
@@ -8894,7 +8894,9 @@ var personaScopeTarget = personaScopeExplicit
       };
       // 写入 + 一次 CAS 重试：revision 冲突（mutate 返回 false 或抛错）重读快照重试
       // 一次，仍失败把错误原文亮出来提示用户重试，绝不强行覆盖（评审 B/D）。
-      var personaWrite = async function (personaValue, isClear) {
+      // options.keepViewToken：调用方自己负责刷新 SoulTab 正文时不递增 viewToken，
+      // 避免壳层再触发一次 load（#40949b 双取数收敛）。
+      var personaWrite = async function (personaValue, isClear, options) {
         setPersonaUi({ busy: true, error: null, switched: false }); // 新一次写入先清上一轮提示
         try {
           // B1：与 enableSave 同口径——mutate 恰好 ≤2 次（首次结果 !==true 才
@@ -8907,10 +8909,15 @@ var personaScopeTarget = personaScopeExplicit
           }, true, { readRevision: function () { return scopeRevisionOf(personaScopeRead()); } });
           // 「记忆已随人设卡切换」提示：组件内状态，只出一次（评审 D：不落 localStorage）；
           // 切会话时探测 effect 重写 availability，提示随之复位。
-          // viewToken 自增：人设与核心页（SoulTab）的加载 effect 依赖它，切卡后
-          // 重新 getMemoryView，让编辑器里的人设卡（L0）跟着换成新卡。壳条与
-          // SoulTab 是两个组件，这里调不到 tab 内的 load()，只能靠 prop 触发。
-          setPersonaUi({ switched: true, open: false, busy: false, viewToken: (Number(personaUi.viewToken) || 0) + 1 });
+          // viewToken 自增：壳条切换人设卡成功后，SoulTab 的加载 effect 依赖它，
+          // 重新 getMemoryView 让编辑器跟着换成新卡。#40949b 收敛约定：页内
+          // 「正在编辑」选择器换卡时传 keepViewToken——该路径在 onSwitchPersona
+          // 返回后自己 await load() 一次，壳层不再重复触发（同一动作只取数一次）。
+          var nextPersonaUi = { switched: true, open: false, busy: false };
+          if (!(options && options.keepViewToken)) {
+            nextPersonaUi.viewToken = (Number(personaUi.viewToken) || 0) + 1;
+          }
+          setPersonaUi(nextPersonaUi);
           // 成功后刷一次 getStatus，让壳条按钮的当前卡名回显跟上（评审 C）。
           props.dsh.call("getStatus", sessionId, {}).then(function (status) {
             if (status && typeof status === "object") setModeStatus(status);
@@ -9277,18 +9284,20 @@ var personaScopeTarget = personaScopeExplicit
                   // 整理向导 / auto 卡 / 危险操作（StatusTab view="organize"）；「候选
                   // 审阅与执行」= 队列 / 候选 / 归档 / 分组。
                   activeTab === "candidates" && (modeStatus === null || mode === "active") ? h(CandidatesTab, { dsh: props.dsh, sessionId: sessionId, onSessionUnavailable: noteSessionUnavailable, readOnly: readonlyNow }) : null,
-                  // 人设与核心（新页）：选卡 / 编辑 / 每轮注入顺序三张卡。
+                  // 人设与核心（新页）：编辑 / 每轮注入顺序两张卡（选卡 13-5 已并入壳条）。
                   activeTab === "soul" && (modeStatus === null || mode === "active")
                     ? h(SoulTab, {
                       dsh: props.dsh,
                       sessionId: sessionId,
                       onSessionUnavailable: noteSessionUnavailable,
                       readOnly: readonlyNow,
-                      // 壳条切卡成功后 viewToken 自增 → 本页重取 getMemoryView。
+                      // 壳条切卡成功后 viewToken 自增 → 本页重取 getMemoryView（壳条发起的那条路径）。
                       refreshToken: Number(personaUi.viewToken) || 0,
                       // 「正在编辑」换卡复用壳层同一条 personaWrite 链路（写本会话
-                      // sessionPersonas 单键，CAS 重试一次）；返回 {ok,error} 供页内反馈。
-                      onSwitchPersona: function (name) { return personaWrite(name, false); }
+                      // sessionPersonas 单键，CAS 重试一次）；keepViewToken 让壳层
+                      // 不再自增令牌——页内 switchEditingPersona 成功后自己 load()
+                      // 一次，换卡只取数一次（#40949b）。返回 {ok,error} 供页内反馈。
+                      onSwitchPersona: function (name) { return personaWrite(name, false, { keepViewToken: true }); }
                     }) : null,
                   // 0.5-4D：投递体检（数据源 getStatus.diagnostics.delivery；页面无写操作按钮）。
                   activeTab === "delivery" && (modeStatus === null || mode === "active") ? h(DeliveryCheckupTab, { dsh: props.dsh, sessionId: sessionId, onSessionUnavailable: noteSessionUnavailable }) : null,

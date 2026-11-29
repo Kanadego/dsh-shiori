@@ -6,6 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -1218,6 +1219,202 @@ test("S2-3b 工作区默认卡：范围=仅当前工作区 → 写 workspacePers
       path: ["workspacePersonas"],
       value: [{ workspace: "D:/proj/other", persona: "kappa" }, { workspace: "D:/proj/a", persona: "beta" }],
     }], "只 set workspacePersonas；其它工作区条目原样保留；条目只 {workspace, persona}");
+  } finally {
+    await cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 0.5 债 #40949b / #989e51：SoulTab 单次取数、下载轮询唯一实现、spark 子页
+// 越界校验、换卡抛错路径、注释口径与人设默认卡行对齐。
+// ---------------------------------------------------------------------------
+
+const CLIENT_PATH = join(WORKQ, "client", "index.js");
+const PANEL_STATES = 9;
+const SOUL_STATES = 13;
+
+const findSoulVNode = (tree) =>
+  flattenVNode(tree).find((n) => typeof n.type === "function" && n.type.name === "SoulTab") || null;
+
+function soulStatusDto() {
+  return {
+    mode: "active",
+    scope: "amber",
+    personas: ["amber", "engine"],
+    occupancy: { l0Chars: 7, l1Chars: 11, l0Budget: 12000, l1HardCap: 14000 },
+    capabilities: { l2: true },
+    diagnostics: {},
+  };
+}
+
+function soulMemoryView(text) {
+  return {
+    scope: "amber",
+    l0: { text, revision: "l0-r0", chars: text.length, budget: 12000, stale: false },
+    l1: { text: "", body: "", revision: "l1-r1", chars: 0, budget: 8000, hardCap: 14000 },
+  };
+}
+
+test("债 #40949b·A1 页内换卡不自增 refreshToken：页内 load 为唯一取数（壳层 effect 不重复触发）", async () => {
+  const calls = [];
+  const mutations = [];
+  const scope = makeScopeForPersona({
+    mode: "active", allowActive: true, defaultPersona: "amber",
+    sessionPersonas: [{ sessionId: "session-A", persona: "amber" }],
+  }, mutations);
+  const { render, cleanup } = await mountSectionStateful(s4PanelPreset({ tab: "soul" }), { calls, scope });
+  try {
+    let tree = render();
+    const before = findSoulVNode(tree);
+    assert.ok(before, "SoulTab 已挂载");
+    assert.equal(typeof before.props.onSwitchPersona, "function", "页内换卡拿到壳层写入函数");
+    const tokenBefore = before.props.refreshToken;
+    const result = await before.props.onSwitchPersona("engine");
+    await flush(20);
+    assert.deepEqual(result, { ok: true }, "壳层写入成功");
+    tree = render();
+    const after = findSoulVNode(tree);
+    // 旧行为：壳层成功后自增 viewToken → SoulTab 加载 effect 再取一次，与页内
+    // 显式 load() 叠加成两次取数。收敛后该路径不自增令牌。
+    assert.equal(after.props.refreshToken, tokenBefore, "页内换卡不自增 viewToken");
+    assert.equal(mutations.length, 1, "写 sessionPersonas 恰好一次");
+    assert.deepEqual(mutations[0].ops, [{
+      op: "set",
+      path: ["sessionPersonas"],
+      value: [{ sessionId: "session-A", persona: "engine" }],
+    }], "写入内容仍是本会话单键");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("债 #40949b·A2 下载轮询收敛为唯一实现：两处调用点共用 pollSemanticDownload", () => {
+  const src = readFileSync(CLIENT_PATH, "utf8");
+  const count = (re) => (src.match(re) || []).length;
+  assert.equal(count(/async function pollSemanticDownload\(/g), 1, "唯一实现只定义一次");
+  assert.equal(count(/intervalMs: DOWNLOAD_POLL_MS/g), 1, "轮询间隔只在唯一实现里出现");
+  assert.equal(count(/await pollSemanticDownload\(/g), 2, "两个调用点都走唯一实现");
+  assert.equal(count(/filesTotal: dl\.filesTotal !== undefined/g), 1, "进度字段映射只剩一份");
+  assert.equal(count(/var pollDownloadLoop = async function/g), 2, "两处保留各自的薄封装（会话守卫/单飞 ref）");
+});
+
+test("债 #989e51·B1 闪回卡片子页复用同一份越界校验（阈值与文案不另写一套）", async () => {
+  const state = { revision: 3, written: structuredClone(FULL_BUDGETS) };
+  const scope = {
+    getSnapshot: () => ({ status: "ready", revision: state.revision, value: { budgets: structuredClone(state.written) } }),
+    mutate: () => Promise.resolve(true),
+  };
+  const { host, tab, cleanup } = await mountBudgetsViaSection(scope);
+  try {
+    const renderPage = (page, spark) => {
+      host.states.length = 0;
+      host.states.push(scope.getSnapshot(), null, null);
+      host.states[3] = {
+        core: { hardCapChars: 10000, softChars: 7500, hardChars: 9000, targetChars: 8000 },
+        persona: { maxChars: 12000 },
+        spark,
+      };
+      host.states[9] = page;
+      host.cursor.v = 0;
+      return tab.type({ dsh: { call: async () => ({}), configScope: () => scope }, sessionId: "session-A" });
+    };
+    const badSpark = { maxChars: 601, inlineMaxChars: 150, maxCards: 5, seedCount: 3, linkCount: 3 };
+    const expected = [
+      "单次投递长度上限超过上限 600。",
+      "直接带全文的门槛超过上限 100。",
+      "召回种子数 + 关联链接数（6）不能超过单次最多卡片数（5）。",
+    ];
+    const sparkTree = renderPage("spark", badSpark);
+    const box = flattenVNode(sparkTree).find((n) => n.props && n.props["data-role"] === "spark-field-errors");
+    assert.ok(box, "闪回卡片子页渲染越界块");
+    const sparkText = collectText(box);
+    for (const msg of expected) assert.ok(sparkText.includes(msg), "闪回子页提示：" + msg);
+    // 预算页用的是同一个 budgetDraftFieldErrors：同一份草稿在两页给出逐字相同的提示。
+    const budgetText = collectText(renderPage("budget", badSpark));
+    for (const msg of expected) assert.ok(budgetText.includes(msg), "预算页同一文案：" + msg);
+    const okTree = renderPage("spark", { maxChars: 600, inlineMaxChars: 100, maxCards: 5, seedCount: 3, linkCount: 2 });
+    assert.equal(flattenVNode(okTree).some((n) => n.props && n.props["data-role"] === "spark-field-errors"), false,
+      "合法值不出现越界块");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("债 #989e51·B2 页内换卡抛错：ErrorBox 显示、busy 复位、草稿保留、不重载视图", async () => {
+  const { host, render, cleanup } = await mountSectionStateful(s4PanelPreset({ tab: "soul" }));
+  try {
+    const soulVNode = findSoulVNode(render());
+    assert.ok(soulVNode, "SoulTab vnode reachable");
+    const viewCalls = [];
+    const dsh = {
+      call: async (method) => {
+        if (method === "getStatus") return soulStatusDto();
+        if (method === "getMemoryView") { viewCalls.push(method); return soulMemoryView("CORE BODY"); }
+        return {};
+      },
+    };
+    host.states.length = Math.max(host.states.length, PANEL_STATES + SOUL_STATES);
+    host.states[PANEL_STATES] = soulStatusDto();
+    host.states[PANEL_STATES + 1] = soulMemoryView("CORE BODY");
+    host.states[PANEL_STATES + 4] = { l0: "DRAFT KEPT" };
+    const renderSoul = () => {
+      host.cursor.v = PANEL_STATES;
+      return soulVNode.type({
+        dsh,
+        sessionId: "session-A",
+        readOnly: false,
+        refreshToken: 0,
+        onSwitchPersona: async () => {
+          const failure = new Error("host refused");
+          failure.code = "shiori/ui-persona";
+          throw failure;
+        },
+      });
+    };
+    let tree = renderSoul();
+    assert.equal(flattenVNode(tree).find((n) => n.type === "textarea").props.value, "DRAFT KEPT", "换卡前草稿在编辑框里");
+    const select = flattenVNode(tree).find((n) => n.props && n.props["data-role"] === "soul-edit-persona-select");
+    assert.ok(select, "换卡选择器存在");
+    select.props.onChange({ target: { value: "engine" } });
+    await flush(20);
+    tree = renderSoul();
+    const text = collectText(tree);
+    assert.ok(text.includes("host refused"), "抛错路径：错误原文可见（不被吞掉）");
+    assert.ok(text.includes("shiori/ui-persona"), "抛错路径：错误码可见（ErrorBox 口径）");
+    assert.equal(flattenVNode(tree).some((n) => n.props && n.props["data-role"] === "soul-edit-persona-busy"), false,
+      "busy 行已复位");
+    const selectAfter = flattenVNode(tree).find((n) => n.props && n.props["data-role"] === "soul-edit-persona-select");
+    assert.equal(selectAfter.props.disabled, false, "失败后选择器可再次尝试");
+    assert.equal(flattenVNode(tree).find((n) => n.type === "textarea").props.value, "DRAFT KEPT", "失败不丢草稿");
+    assert.equal(viewCalls.length, 0, "失败不重载 getMemoryView（不冒充成功）");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("债 #989e51·B3 人设页注释改准：两张卡（编辑 / 每轮注入顺序），无「三张卡」残留", () => {
+  const src = readFileSync(CLIENT_PATH, "utf8");
+  assert.equal(src.includes("三张卡"), false, "不再保留「三张卡」旧注释");
+  assert.ok(src.includes("编辑 / 每轮注入顺序两张卡"), "壳层挂载点注释写明两张卡且选卡已并入壳条");
+});
+
+test("债 #989e51·B4 .dshi_personaDefaultRow 同行对齐：控件统一 28px + border-box，渲染确实挂该类", async () => {
+  const src = readFileSync(CLIENT_PATH, "utf8");
+  assert.ok(src.includes(".dshi_personaDefaultRow{display:flex;align-items:flex-end;gap:var(--dshi-space-sm);flex-wrap:wrap}"),
+    "默认卡内层行 flex 水平排列 + 窄屏换行");
+  assert.ok(src.includes(".dshi_personaDefaultRow .dshi_btn,.dshi_personaDefaultRow .dshi_input,.dshi_personaDefaultRow .dshi_select{height:28px;box-sizing:border-box}"),
+    "行内按钮/输入/选择统一 28px 且 border-box");
+  assert.ok(src.includes(".dshi_personaDefaultRow .dshi_btn{padding-top:0;padding-bottom:0}"),
+    "按钮去上下 padding，避免把行撑高");
+  const { render, cleanup } = await mountSectionStateful(s4PanelPreset({ modeStatus: { mode: "active", scope: "amber", personas: ["amber"] } }));
+  try {
+    const tree = render();
+    const row = flattenVNode(tree).find((n) => n.props && n.props.className === "dshi_personaDefaultRow");
+    assert.ok(row, "默认卡控件渲染 .dshi_personaDefaultRow 行容器");
+    assert.ok(row.children.some((child) => child && child.type === "button" && String(child.props.className).includes("dshi_btn")),
+      "保存按钮与输入/选择在同一个行容器里");
+    assert.ok(row.children.some((child) => child && (child.type === "select" || child.type === "input")),
+      "卡名控件在同一行容器里");
   } finally {
     await cleanup();
   }
