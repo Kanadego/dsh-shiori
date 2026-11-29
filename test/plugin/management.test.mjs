@@ -2482,6 +2482,81 @@ test("S7 getGraph：level=1 分簇概览（clusters/total 出线、无 nodes/edg
   assert.equal(deg.edges.length, 2, "h1 的两条边都要出线");
 });
 
+// ── #695647：level=1 的 clusterEdges 协议声明判据 + wire 端到端非空 ──
+// 上一轮 M6 变异证明：只断言「空夹具 → clusterEdges 恒出 []」时，删掉
+// protocol 里 required 的 clusterEdges 全仓仍全绿。下面第一条把声明本身钉死
+// （删 required / 改 items.required / weight 改 number 都必须红），第二条用
+// 三簇跨簇边夹具证明 wire 真的按无序对聚合，而不是恒出空数组。
+
+test("S7 protocol（#695647）：getGraph level=1 分支声明 clusterEdges 及条目形状", () => {
+  const level1 = MANAGEMENT_METHODS.getGraph.outputSchema.oneOf.find(
+    (branch) => Array.isArray(branch.properties?.level?.enum) && branch.properties.level.enum.includes(1),
+  );
+  assert.ok(level1, "outputSchema.oneOf 必须存在 level=1 分支（properties.level.enum 含 1）");
+  assert.ok(level1.required.includes("clusterEdges"),
+    "level=1 的 required 必须含 clusterEdges（实现恒出该字段，缺声明即契约外字段）");
+  const field = level1.properties.clusterEdges;
+  assert.equal(field.type, "array", "clusterEdges 必须声明为 array");
+  const item = field.items;
+  assert.equal(item.type, "object");
+  assert.equal(item.additionalProperties, false, "条目不得携带契约外字段");
+  assert.deepEqual(item.required, ["source", "target", "weight"],
+    "条目 required 恰为 source/target/weight（删任一字段都必须红）");
+  assert.deepEqual(item.properties.source, { type: "string", minLength: 1 }, "source 必须是非空字符串");
+  assert.deepEqual(item.properties.target, { type: "string", minLength: 1 }, "target 必须是非空字符串");
+  assert.deepEqual(item.properties.weight, { type: "integer", minimum: 1 },
+    "weight 必须是 integer 且 minimum 1（改成 number 必须红）");
+});
+
+test("S7 getGraph（#695647）：非空 clusterEdges 端到端——无序对聚合 weight、source 字典序较小、weight 降序，空夹具为 []", async () => {
+  const { createManagement } = await import("../../src/plugin/management.mjs");
+  const mkCard = (id, entity, links) => ({
+    id, scopeId: "global", state: "active", title: id, summary: null, vitality: "evergreen",
+    revision: 1, triggers: [], entities: entity === null ? [] : [entity], links, content: "c",
+    hitCount: 0, lastHitAt: null, createdAt: null,
+  });
+  // 三簇夹具（alpha×2 / beta×2 / gamma×1）：alpha-beta 两条无向边聚合 weight=2
+  // （a1↔b1、a2↔b2 各是互逆对，projectGraph 折叠后各只算一条）；同簇边 a1-a2
+  // 不计入；beta-gamma 一条且由 gamma 侧发起，验证 source 取字典序较小者而非发起端。
+  const cards = [
+    mkCard("a1", "alpha", [{ target: "b1" }, { target: "a2" }]),
+    mkCard("a2", "alpha", [{ target: "b2" }]),
+    mkCard("b1", "beta", [{ target: "a1" }]),
+    mkCard("b2", "beta", [{ target: "a2" }]),
+    mkCard("c1", "gamma", [{ target: "b1" }]),
+  ];
+  const build = (records) => createManagement({
+    settings: {
+      mode: "active", ownerId: "local", defaultPersona: null, sessionPersonas: [], workspacePersonas: [],
+      organize: { enabled: true }, forgetting: { enabled: true }, l2: { enabled: false },
+      dataRoot: path.join(tmpdir(), "shiori-w4a-nonexistent-data"),
+      stateRoot: path.join(tmpdir(), "shiori-w4a-nonexistent-state"),
+      budgets: {},
+    },
+    dataRoot: path.join(tmpdir(), "shiori-w4a-nonexistent-data"),
+    state: { l2Store: { diagnostics: async () => ({}) } },
+    resourcesFor: async () => ({ sparkStore: { listActive: async () => records } }),
+    isStarted: () => true,
+    generation: () => 1,
+    registerGrant: () => ({}),
+    executeToolForScope: async () => ({}),
+  }).management;
+  const trusted = { session: { id: "s-panel" }, source: "panel-rpc" };
+
+  const l1 = await build(cards).getGraph(trusted, { level: 1 });
+  assert.deepEqual(l1.clusters.map((c) => [c.key, c.count]), [
+    ["alpha", 2], ["beta", 2], ["gamma", 1],
+  ], "三簇夹具：alpha=2、beta=2、gamma=1");
+  assert.equal(l1.total, 5);
+  assert.deepEqual(l1.clusterEdges, [
+    { source: "alpha", target: "beta", weight: 2 },
+    { source: "beta", target: "gamma", weight: 1 },
+  ], "alpha-beta 聚合 weight=2；beta-gamma 的 source 为字典序较小者；顺序 weight 降序");
+
+  const empty = await build([]).getGraph(trusted, { level: 1 });
+  assert.deepEqual(empty.clusterEdges, [], "空夹具时 clusterEdges 必须为 []（不是缺字段）");
+});
+
 test("S7 protocol：getGraph 输入新增可选 level/cluster；非法 level 被拒（wire 11 方法：S6 的 destroyData 已并入）", () => {
   // 合法形状
   for (const ok of [{}, { level: 1 }, { level: 2, cluster: "x" }, { cluster: "x" }]) {
