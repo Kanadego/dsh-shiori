@@ -14,6 +14,10 @@
 //      runId）；replay 回执同口径
 //   A3b 建议模式双通道（0.5 第三波）：suggest 可执行——勾选子集「应用选中」payload
 //      只含选中项；「一键全应用」payload selection=null；N=0 禁用；新评估回包重置全选
+//   A12 债 08c0c2：确认行 N=0 自动收起（不发空 selection；重勾不复活旧确认行）
+//   A13 债 18fde8：应用选中 payload 顺序 = 评估清单原顺序（与勾选点击顺序无关）
+//   A14 债 08c0c2：truncated 计划——候选行/确认文案标注超限裁剪；回执里
+//      「超出本轮上限」与「候选已不存在（candidate-missing）」文案可区分
 //   A4 一键撤销：最近执行记录出现撤销按钮 → 点撤销 → undoAutoRun({runId}) →
 //      回执（回滚 / 已是撤销态 / 跳过 / 失败）→ 服务端 undoneAt 回读后按钮变文本
 //   A5 三档模式开关（configForms CAS 通道）：写入 forgetting.autoMode → 服务端
@@ -866,6 +870,184 @@ test("A11 suggest 双通道（0.5 第三波）：只勾一条时「应用选中�
     assert.equal(allCalls.length, 2);
     assert.equal(allCalls[1].payload.selection, null, "一键全应用 payload selection=null");
     assert.notEqual(allCalls[1].payload.operationId, allCalls[0].payload.operationId, "两通道各自独立 operationId");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// ── A12 债 #08c0c2：N=0 自动收起确认行 ─────────────────────────────────────
+test("A12 债 #08c0c2：确认行打开后全不选（N=0）→ 确认行自动收起、不发空 selection；重新勾选不复活旧确认行", async () => {
+  const harness = createUiHarness({ clientSource: CLIENT_SRC });
+  const world = makeWorld({ mode: "suggest" });
+  const dsh = makeDsh(world);
+  const mounted = await harness.mount({ tab: "candidates", dsh });
+  try {
+    mounted.render();
+    await mounted.flush();
+    mounted.rerender();
+
+    assert.equal(mounted.click("[data-role=auto-evaluate]"), true, "先评估");
+    await settle(mounted);
+    assert.equal(mounted.click("[data-role=auto-apply-selected]"), true, "N=2 时打开确认行");
+    await settle(mounted);
+    assert.ok(mounted.find("[data-role=auto-confirm]"), "确认行已打开");
+
+    // 全不选：N=0 → 确认行自动收起；空 selection 不上发（wire minItems:1 会拒）。
+    assert.equal(mounted.click("[data-role=auto-select-none]"), true, "点「全不选」");
+    await settle(mounted);
+    assert.equal(mounted.find("[data-role=auto-confirm]"), null, "N=0：确认行自动收起（不是留着让用户点出报错）");
+    assert.equal(dsh.calls.filter((c) => c.method === "applyAutoChanges").length, 0, "未发空 selection 请求");
+
+    // 重新勾选一条：确认行不复活（状态已清理），应用选中恢复可点。
+    mounted.findAll("[data-role=auto-candidate-pick]")[0].onchange();
+    await settle(mounted);
+    assert.equal(mounted.textOfEl(mounted.find("[data-role=auto-apply-selected]")), "应用选中（1 条）", "重新勾选后 N=1");
+    assert.equal(mounted.find("[data-role=auto-confirm]"), null, "重新勾选不复活旧确认行（状态已清，不是只做渲染隐藏）");
+
+    // 再次点「应用选中」→ 确认行重新打开，确认执行只发当前勾选的那一条。
+    assert.equal(mounted.click("[data-role=auto-apply-selected]"), true, "再次打开确认行");
+    await settle(mounted);
+    assert.ok(mounted.find("[data-role=auto-confirm]"), "确认行重新打开");
+    assert.equal(mounted.click("[data-role=auto-apply-confirm]"), true, "确认执行");
+    await settle(mounted);
+    const calls = dsh.calls.filter((c) => c.method === "applyAutoChanges");
+    assert.equal(calls.length, 1, "恰发一次 applyAutoChanges");
+    assert.deepEqual(calls[0].payload.selection, [
+      { key: "project-alpha", operationKind: "archive-topic" },
+    ], "只发当前勾选的那条，不是空数组");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// ── A13 债 #18fde8：payload 选中项顺序 ─────────────────────────────────────
+test("A13 债 #18fde8：「应用选中」payload 的选中项顺序 = 评估清单原顺序（与勾选点击顺序无关）", async () => {
+  const harness = createUiHarness({ clientSource: CLIENT_SRC });
+  const world = makeWorld({ mode: "suggest" });
+  const dsh = makeDsh(world);
+  const mounted = await harness.mount({ tab: "candidates", dsh });
+  try {
+    mounted.render();
+    await mounted.flush();
+    mounted.rerender();
+
+    assert.equal(mounted.click("[data-role=auto-evaluate]"), true, "先评估");
+    await settle(mounted);
+    assert.equal(mounted.click("[data-role=auto-select-none]"), true, "全不选，清空默认勾选");
+    await settle(mounted);
+
+    // 逆向勾选：先勾第二条（topic-beta），再勾第一条（project-alpha）。
+    // 勾选集合底层顺序因此是 [beta, alpha]；payload 仍必须按评估清单原顺序
+    // （alpha 在前）组装——服务端按 plan 序过滤，客户端顺序契约不能漂。
+    mounted.findAll("[data-role=auto-candidate-pick]")[1].onchange();
+    await settle(mounted);
+    mounted.findAll("[data-role=auto-candidate-pick]")[0].onchange();
+    await settle(mounted);
+    assert.equal(mounted.textOfEl(mounted.find("[data-role=auto-apply-selected]")), "应用选中（2 条）", "两条都已勾选");
+
+    assert.equal(mounted.click("[data-role=auto-apply-selected]"), true, "打开确认行");
+    await settle(mounted);
+    assert.equal(mounted.click("[data-role=auto-apply-confirm]"), true, "确认执行");
+    await settle(mounted);
+
+    const calls = dsh.calls.filter((c) => c.method === "applyAutoChanges");
+    assert.equal(calls.length, 1, "恰发一次 applyAutoChanges");
+    assert.deepEqual(calls[0].payload.selection, [
+      { key: "project-alpha", operationKind: "archive-topic" },
+      { key: "topic-beta", operationKind: "unarchive-topic" },
+    ], "payload.selection 按评估清单原顺序（不是勾选点击顺序 [beta, alpha]）");
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// ── A14 债 #08c0c2：超限裁剪与 candidate-missing 区分 ──────────────────────
+test("A14 债 #08c0c2：truncated 计划——候选行/确认文案标注超限裁剪；回执里超限 skipped 显示「超出本轮上限」，只有真消失的显示「候选已不存在」", async () => {
+  const harness = createUiHarness({ clientSource: CLIENT_SRC });
+  const overCapEval = autoEvalDto({
+    candidates: [
+      { operationKind: "archive-topic", key: "project-alpha", scopeId: "amber", title: "项目 α", T: 0.1, tier: "cold", ageDays: 40, reason: "自动冷却候选：T=0.10" },
+      { operationKind: "archive-topic", key: "topic-gamma", scopeId: "amber", title: "γ 专题", T: 0.15, tier: "cold", ageDays: 30, reason: "自动冷却候选：T=0.15" },
+      { operationKind: "archive-topic", key: "topic-delta", scopeId: "amber", title: "δ 专题", T: 0.18, tier: "cold", ageDays: 20, reason: "自动冷却候选：T=0.18" },
+      { operationKind: "unarchive-topic", key: "topic-beta", scopeId: "amber", title: "β 专题", T: 0.6, tier: "cool", ageDays: 2, reason: "自动恢复候选：T=0.60" },
+      { operationKind: "unarchive-topic", key: "topic-epsilon", scopeId: "amber", title: "ε 专题", T: 0.55, tier: "cool", ageDays: 3, reason: "自动恢复候选：T=0.55" },
+    ],
+    plan: {
+      // 每轮上限 3：计划只含最前三张，后两张属于「超限裁剪」。
+      ops: [
+        { operationKind: "archive-topic", key: "project-alpha", scopeId: "amber" },
+        { operationKind: "archive-topic", key: "topic-gamma", scopeId: "amber" },
+        { operationKind: "archive-topic", key: "topic-delta", scopeId: "amber" },
+      ],
+      truncated: true,
+      groupRestore: [],
+      counts: { cool: 3, restore: 2, total: 5 },
+    },
+  });
+  const world = makeWorld({
+    mode: "suggest",
+    evalResult: overCapEval,
+    applyResult: autoApplyDto({
+      applied: 1,
+      skipped: 2,
+      groupRestore: [],
+      counts: { cool: 3, restore: 2, total: 5 },
+      ops: [
+        { operationKind: "archive-topic", key: "project-alpha", scopeId: "amber", title: "项目 α", before: { archivedAt: null, archiveOrigin: null }, after: { archivedAt: "2026-11-21T11:05:00.000Z", archiveOrigin: "auto" }, operationId: "autoar-1", status: "applied", reason: "自动冷却候选：T=0.10" },
+        // 计划内但复算后消失：真 candidate-missing。
+        { operationKind: "archive-topic", key: "topic-gamma", scopeId: "amber", title: null, before: { archivedAt: null, archiveOrigin: null }, after: { archivedAt: null, archiveOrigin: null }, status: "skipped", reason: "candidate-missing" },
+        // 计划之外（被本轮上限裁掉）的选中项：服务端 run.ops 里仍是 candidate-missing，
+        // 客户端呈现必须改写为「超出本轮上限」。
+        { operationKind: "unarchive-topic", key: "topic-beta", scopeId: "amber", title: null, before: { archivedAt: null, archiveOrigin: null }, after: { archivedAt: null, archiveOrigin: null }, status: "skipped", reason: "candidate-missing" },
+      ],
+    }),
+  });
+  const dsh = makeDsh(world);
+  const mounted = await harness.mount({ tab: "candidates", dsh });
+  try {
+    mounted.render();
+    await mounted.flush();
+    mounted.rerender();
+
+    assert.equal(mounted.click("[data-role=auto-evaluate]"), true, "先评估");
+    await settle(mounted);
+
+    // 候选行：计划内三条无标注；计划外两条带「超出本轮上限 3 条/轮」标注。
+    const candidateRows = mounted.findAll("[data-role=auto-candidate]");
+    assert.equal(candidateRows.length, 5, "五条候选全显");
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(mounted.textOfEl(candidateRows[i]).includes("超出本轮上限"), false, `计划内候选 ${i} 不带超限标注`);
+    }
+    assert.ok(mounted.textOfEl(candidateRows[3]).includes("超出本轮上限 3 条/轮"), "第 4 条候选被裁掉");
+    assert.ok(mounted.textOfEl(candidateRows[4]).includes("超出本轮上限 3 条/轮"), "第 5 条候选被裁掉");
+    const overCapMarks = mounted.findAll("[data-role=auto-candidate-over-cap]");
+    assert.equal(overCapMarks.length, 2, "计划外两条候选带超限标注");
+    for (const mark of overCapMarks) {
+      assert.ok(mounted.textOfEl(mark).includes("超出本轮上限 3 条/轮，本轮不执行"), "候选行超限文案");
+    }
+    assert.ok(mounted.textOfEl(mounted.find("[data-role=auto-plan-counts]")).includes("已截断"), "计划计数行指明已截断");
+
+    // 默认全选（含超限候选）→ 确认文案必须写明每轮上限与两类跳过口径。
+    assert.equal(mounted.textOfEl(mounted.find("[data-role=auto-apply-selected]")), "应用选中（5 条）", "N=5（含超限项）");
+    assert.equal(mounted.click("[data-role=auto-apply-selected]"), true, "打开确认行");
+    await settle(mounted);
+    const confirmText = mounted.textOfEl(mounted.find("[data-role=auto-confirm]"));
+    assert.ok(confirmText.includes("每轮最多执行 3 条"), "确认文案写明每轮上限");
+    assert.ok(confirmText.includes("超限裁剪"), "确认文案说明超限裁剪");
+    assert.ok(confirmText.includes("候选已不存在（candidate-missing）"), "确认文案区分真消失的候选");
+
+    assert.equal(mounted.click("[data-role=auto-apply-confirm]"), true, "确认执行");
+    await settle(mounted);
+
+    const opRows = mounted.findAll("[data-role=auto-apply-op]");
+    assert.equal(opRows.length, 3, "三条回执行");
+    const gammaRow = mounted.textOfEl(opRows[1]);
+    const betaRow = mounted.textOfEl(opRows[2]);
+    assert.ok(gammaRow.includes("候选已不存在（candidate-missing）"), "计划内消失的候选显示「候选已不存在」");
+    assert.equal(gammaRow.includes("超出本轮上限"), false, "真消失的候选不显示超限文案");
+    assert.ok(betaRow.includes("超出本轮上限（3 条/轮），本轮未执行（超限裁剪）"), "超限裁剪项显示「超出本轮上限」");
+    assert.equal(betaRow.includes("candidate-missing"), false, "超限裁剪项不再显示 candidate-missing");
+    assert.notEqual(gammaRow.split(" · ").pop(), betaRow.split(" · ").pop(), "两类跳过文案一眼可区分（不共用同一句）");
   } finally {
     mounted.unmount();
   }

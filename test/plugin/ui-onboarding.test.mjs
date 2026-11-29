@@ -1206,3 +1206,61 @@ test("R2 rework：dismissible=false + hasDraft=true 时按钮先出确认行，�
     ui.unmount();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 0.5 债 #5cd81b（批次 11 s2 遗留的两条非阻塞缺口）：
+//   ① flashbackPopupHasDraftInput（默认草稿探针）的正向分支——容器内 input 有值
+//      → 判为草稿；原 R2 用例全部走 props.hasDraft 覆写，默认探针没被执行过。
+//   ② closeOverlay 的焦点还原失败降级 body 分支——触发元素不可聚焦时 body.focus()
+//      被调用；原用例只覆盖 trigger.focus() 成功路径。
+// 两条都按「对应实现被删/改坏即变红」设计（空 input 与有值 input 两条对照）。
+// ---------------------------------------------------------------------------
+
+test("R2 债 5cd81b：默认草稿探针按内容检测——有值 input 触发草稿确认，空 input 不算草稿", async () => {
+  // 不传 hasDraft：走组件默认的容器扫描探针。
+  const ui = await mountFlashbackPopup();
+  try {
+    // 负向：空 input 不算草稿（探针若「见到 input 就判草稿」此处变红）。
+    let dialog = await openFlashbackPopup(ui);
+    const emptyInput = r2Harness.document.createElement("input");
+    emptyInput.value = "";
+    dialog.appendChild(emptyInput);
+    dialog.onkeydown({ key: "Escape", preventDefault() {} });
+    ui.rerender();
+    assert.equal(popupOf(ui), null, "空 input 不算草稿：ESC 直接关闭");
+    assert.equal(confirmRowOf(ui), null, "不出现草稿确认行");
+
+    // 正向：容器内 input 有值（探针若删掉 value 判断/恒 false，此处变红）。
+    dialog = await openFlashbackPopup(ui);
+    const typedInput = r2Harness.document.createElement("input");
+    typedInput.value = "未保存的输入";
+    dialog.appendChild(typedInput);
+    dialog.onkeydown({ key: "Escape", preventDefault() {} });
+    ui.rerender();
+    assert.ok(popupOf(ui), "有值 input：ESC 不关浮层（默认草稿探针正向分支）");
+    assert.ok(confirmRowOf(ui), "出「草稿未保存」确认行");
+    assert.ok(ui.textOf('[data-role="flashback-draft-confirm"]').includes("草稿未保存，确认关闭？"), "确认问句逐字出现");
+  } finally {
+    ui.unmount();
+  }
+});
+
+test("R2 债 5cd81b：焦点还原失败（触发元素无 focus 能力）→ 降级 document.body", async () => {
+  const ui = await mountFlashbackPopup();
+  try {
+    const dialog = await openFlashbackPopup(ui);
+    const trigger = ui.find(flashbackTriggerSelector());
+    assert.ok(trigger, "触发按钮在（正常还原锚点）");
+    const body = r2Harness.document.body;
+    assert.equal(body._focusCalls || 0, 0, "关闭前 body 未被聚焦");
+    // 模拟还原失败：锚点元素存在但不可聚焦（旧宿主 / react stub 的元素没有 focus）。
+    trigger.focus = undefined;
+    dialog.onkeydown({ key: "Escape", preventDefault() {} });
+    ui.rerender();
+    assert.equal(popupOf(ui), null, "浮层已关闭");
+    assert.ok((body._focusCalls || 0) >= 1, "焦点降级到 document.body（降级分支被调用）");
+    assert.equal(trigger._focusCalls || 0, 0, "不可聚焦锚点没有被误调");
+  } finally {
+    ui.unmount();
+  }
+});

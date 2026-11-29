@@ -599,6 +599,30 @@ test("F2 按钮（R3 收口）：未拉取整位不渲染；挂载 effect 按注
   await cleanup();
 });
 
+test("F2 按钮（R3 收口 · 债 18fde8）：拉取失败态（error 非空、delivery=null）整位不渲染；守卫删去冗余 !result.error 后行为不变", async () => {
+  const host = makeStatefulReact();
+  const { registered, cleanup } = await applyWithSlots(host);
+  const action = registered["conversation.chat.assistant-actions"];
+  const vnode = action.render({ messageId: "m-1", shioriSessionId: "session-A" });
+  const props = { dsh: { call: async () => ({}) }, shioriSessionId: "session-A", messageId: "m-1" };
+
+  // load 的 catch 口径：delivery 置 null + error 文案。error 态由 delivery===null
+  // 拦下——#18fde8 删掉冗余的 !result.error 后此处行为不变（按钮仍不占位）。
+  host.states.length = 0;
+  host.states.push(false, { delivery: null, matchedPrecise: false, nodes: [], error: "闪回数据拉取失败：E_TIMEOUT" }, false);
+  host.cursor.v = 0;
+  let tree = vnode.type(props);
+  assert.equal(findButton(tree, "闪回"), undefined, "error 态（delivery=null）：整位不渲染");
+
+  // 竞态窗口：浮层开着（open=true）时错误文案照常渲染，守卫收口不误伤浮层。
+  host.states[0] = true;
+  host.cursor.v = 0;
+  tree = vnode.type(props);
+  assert.ok(collectText(tree).includes("闪回数据拉取失败：E_TIMEOUT"), "浮层错误文案保留");
+
+  await cleanup();
+});
+
 test("F2 按钮：宿主 ctx 冻结时 apply 不抛（插槽照常注册）；插槽缺席时静默跳过，apply 不失败", async () => {
   // 冻结 ctx（真机只读上下文）。
   const host = makeStatefulReact();

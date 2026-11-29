@@ -2373,6 +2373,15 @@ window.__ModuleLoader__.load({
               }
               return picked;
             })();
+            // 0.5 债 #08c0c2：空选中不上发——服务端 wire selection 是 minItems:1，
+            // 发 [] 只会变成一条报错回执。正常路径确认行在 N=0 时已自动收起，这里
+            // 兜住状态竞态（渲染清理尚未落地的那一帧），直接收起确认行。
+            if (payload.selection.length === 0) {
+              setAutoApply({ busy: false, error: null, data: null });
+              setAutoConfirm(false);
+              setAutoConfirmChannel(null);
+              return;
+            }
           }
           var receipt = await props.dsh.call("applyAutoChanges", props.sessionId, payload);
           if (tabGuard.isStale(origin)) return;
@@ -2794,6 +2803,40 @@ window.__ModuleLoader__.load({
         }
         return autoEvalCandidates.length;
       })();
+      // 0.5 债 #08c0c2：确认行只在「本轮确有可执行内容」时渲染。选择「N=0 自动
+      // 收起」而不是「只禁用按钮」：空确认行没有可确认的东西，留着还会诱导用户点
+      // 出空 selection（服务端 wire minItems:1 直接拒，用户看到报错而不是「没有选
+      // 中项」）。状态由下方 effect 同步清掉（不只是渲染隐藏），否则重新勾选时旧
+      // 确认行会幽灵重现；确认按钮的 disabled 与该渲染条件双重兜底。
+      var autoConfirmOpen = autoConfirm
+        && !(autoConfirmChannel === "selected" && autoSelectedCount === 0);
+      // 0.5 债 #08c0c2：把「评估时就被本轮上限裁掉」的候选与「复算后消失」的候选
+      // 分开。评估回包 plan.truncated=true 时，候选清单里不在 plan.ops 的条目即超限
+      // 裁剪（语义 ≠ candidate-missing）；执行回执里 skipped 的 candidate-missing
+      // 若命中这组 id，展示层改写为超限裁剪，不再冒充候选消失。
+      var autoOverCapIdentity = (function () {
+        var overCap = {};
+        if (autoEvalPlan === null || autoEvalPlan.truncated !== true) return overCap;
+        var planned = {};
+        var planOps = Array.isArray(autoEvalPlan.ops) ? autoEvalPlan.ops : [];
+        for (var i = 0; i < planOps.length; i += 1) planned[autoCandidatePickId(planOps[i])] = true;
+        for (var j = 0; j < autoEvalCandidates.length; j += 1) {
+          var id = autoCandidatePickId(autoEvalCandidates[j]);
+          if (planned[id] !== true) overCap[id] = true;
+        }
+        return overCap;
+      })();
+      var autoMaxOpsText = function () {
+        var p = autoData !== null && autoData.params && typeof autoData.params === "object" ? autoData.params : null;
+        var value = p !== null ? p.maxOpsPerRun : undefined;
+        return value !== undefined && value !== null ? String(value) : "maxOpsPerRun";
+      };
+      useEffect(function () {
+        if (autoConfirm && autoConfirmChannel === "selected" && autoSelectedCount === 0) {
+          setAutoConfirm(false);
+          setAutoConfirmChannel(null);
+        }
+      }, [autoConfirm, autoConfirmChannel, autoSelectedCount]);
       var toggleAutoPick = function (pickId) {
         setAutoPicks(function (prev) {
           var current = Array.isArray(prev) ? prev : [];
@@ -2824,14 +2867,31 @@ window.__ModuleLoader__.load({
           h("span", null, String((candidate && candidate.key) || "—") + (titleText !== "" ? "（" + titleText + "）" : "")),
           h("span", { className: "dshi_hint" },
             "T=" + tText + " · tier=" + tierText + " · ageDays=" + ageText
-            + " · 理由：" + String((candidate && candidate.reason) || "—")));
+            + " · 理由：" + String((candidate && candidate.reason) || "—")),
+          autoOverCapIdentity[pickId] === true
+            ? h("span", { className: "dshi_hint", "data-role": "auto-candidate-over-cap" },
+                "（超出本轮上限 " + autoMaxOpsText() + " 条/轮，本轮不执行）")
+            : null);
+      };
+      var autoApplyOpReasonText = function (op) {
+        var reason = op && op.reason ? String(op.reason) : "";
+        // 0.5 债 #08c0c2：两类 skipped 的文案一眼可区分（评审拍板）——
+        // 计划之外被裁掉的叫「超出本轮上限」，复算后确实消失的才叫「候选已不存在」；
+        // 不许两类共用同一句，也不许把裁剪项显示成 candidate-missing。
+        if (reason === "candidate-missing") {
+          if (autoOverCapIdentity[autoCandidatePickId(op)] === true) {
+            return "超出本轮上限（" + autoMaxOpsText() + " 条/轮），本轮未执行（超限裁剪）";
+          }
+          return "候选已不存在（candidate-missing）";
+        }
+        return reason;
       };
       var renderAutoApplyOpRow = function (op, index) {
         return h("div", { key: (op && op.key ? String(op.key) : "idx-" + index) + ":" + index, className: "dshi_item", "data-role": "auto-apply-op" },
           h("span", { className: "dshi_badge" }, autoOpKindText(op && op.operationKind)),
           h("span", null, String((op && op.key) || "—")),
           h("span", { className: "dshi_hint" },
-            autoOpStatusText(op && op.status) + " · " + String((op && op.reason) || "—")
+            autoOpStatusText(op && op.status) + " · " + (autoApplyOpReasonText(op) || "—")
             + (op && op.status === "failed" && op.error ? " · " + String(op.error) : "")));
       };
       var renderAutoRunRow = function (run, index) {
@@ -3038,17 +3098,21 @@ window.__ModuleLoader__.load({
               onClick: function () { setAutoConfirm(true); setAutoConfirmChannel("all"); }
             }, autoApplyBusy && autoConfirmChannel === "all" ? "执行中…" : "一键全应用"),
             autoModeValue === "suggest" ? h("span", { className: "dshi_hint" }, "建议模式不会自动执行：勾选候选后点「应用选中」，或直接「一键全应用」。") : null),
-          autoConfirm ? h("div", { className: "dshi_confirm", "data-role": "auto-confirm" },
+          autoConfirmOpen ? h("div", { className: "dshi_confirm", "data-role": "auto-confirm" },
             // 确认文案按通道分清「选中的 N 条」与「本轮全部 M 条」。
             h("div", null, autoConfirmChannel === "selected"
-              ? "将执行选中的 " + String(autoSelectedCount) + " 条候选：服务端会重新评估复算，选中但复算后已不存在的候选记为跳过（candidate-missing），其余勾选项逐条执行；归档 / 恢复均可撤销。这不是预览——确认后数据立即变化。"
+              ? "将执行选中的 " + String(autoSelectedCount) + " 条候选：服务端会重新评估复算，每轮最多执行 "
+                + autoMaxOpsText()
+                + " 条——超出本轮上限的选中项按「超限裁剪」跳过（本轮不执行），只有复算后确实不存在的才记「候选已不存在（candidate-missing）」；归档 / 恢复均可撤销。这不是预览——确认后数据立即变化。"
               : "将执行本轮全部 " + String(autoTotalCount) + " 条候选：服务端会重新评估并逐条执行（复算后 ≤ "
                 + String(params.maxOpsPerRun !== undefined ? params.maxOpsPerRun : "maxOpsPerRun")
                 + " 条，归档 / 恢复均可撤销）。这不是预览——确认后数据立即变化。"),
             h("div", { className: "dshi_row" },
               h("button", {
                 className: "dshi_btn dshi_btnDanger", "data-role": "auto-apply-confirm",
-                disabled: autoApplyBusy, onClick: function () { applyAutoRun(autoConfirmChannel); }
+                // 兜底：确认行正常在 N=0 已收起；若状态清理尚未落地，空选中也不允许上发。
+                disabled: autoApplyBusy || (autoConfirmChannel === "selected" && autoSelectedCount === 0),
+                onClick: function () { applyAutoRun(autoConfirmChannel); }
               }, autoApplyBusy ? "执行中…" : "确认执行"),
               h("button", {
                 className: "dshi_btn", disabled: autoApplyBusy,
@@ -9712,13 +9776,16 @@ var personaScopeTarget = personaScopeExplicit
       }
       var matchedPrecise = Boolean(result && result.matchedPrecise);
       // §11.5 收口（0.5 第三波 R3，2026-11-22 拍板「没有可看的投递就完全不显示，
-      // 不占位、不留灰度入口」）：只有「已拉取（result !== undefined）&& 无错误
-      //（!result.error）&& 有投递（delivery !== null）&& 至少一张卡（cards.length
-      // > 0）」且浮层关闭时才渲染按钮；加载中 / 拉取失败 / 无投递 / 投递存在但
-      // 0 卡一律整位不渲染，诊断信息只在面板「投递体检」页签（本组件不再展示）。
+      // 不占位、不留灰度入口」）：只有「已拉取（result !== undefined）&& 有投递
+      //（delivery !== null）&& 至少一张卡（cards.length > 0）」且浮层关闭时才渲染
+      // 按钮；加载中 / 拉取失败 / 无投递 / 投递存在但 0 卡一律整位不渲染，诊断信
+      // 息只在面板「投递体检」页签（本组件不再展示）。
+      // 0.5 债 #18fde8：原 `!result.error` 合取是冗余的，已删——load 的两条失败
+      // 路径都把 delivery 置 null（error 态必无投递），cards.length > 0 也覆不到
+      // 错误态；错误结果仍由 delivery===null 拦下，行为不变（ui-flashbacks 有用例）。
       // 浮层打开时不拦——浮层内部「无投递 / 该次投递没有携带卡片」兜底分支保留
       //（竞态窗口：浮层开着时数据被重新拉取，投递/卡片可能消失），仍可被单测覆盖。
-      var flashbackHasCards = result !== undefined && !result.error && delivery !== null && cards.length > 0;
+      var flashbackHasCards = result !== undefined && delivery !== null && cards.length > 0;
       if (!flashbackHasCards && !open) return null;
       return h("div", { style: { display: "inline-flex", alignItems: "center" } },
         // 浮层挂在按钮前面（position:fixed 不参与布局，DOM 顺序不影响视觉）；
