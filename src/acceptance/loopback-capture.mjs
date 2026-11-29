@@ -21,6 +21,24 @@ import { createServer } from "node:http";
 const SAFE_REQUEST_HEADERS = new Set(["content-type", "content-length", "user-agent"]);
 const SAFE_RESPONSE_HEADERS = { "content-type": "application/json; charset=utf-8" };
 
+/**
+ * WHATWG Fetch 规范 bad port list（82 项，https://fetch.spec.whatwg.org/#port-blocking
+ * 「Should port be blocked」）。undici fetch 对这些端口直接 `TypeError: fetch failed`
+ * 且 cause 为 `bad port`：listen(0) 抽中即捕获端不可用。本机动态端口段若被配成 1024
+ * 起，命中概率约 19/64K，是 loopback 测试 bad-port flake 的根因（#6d8e1a）。
+ * 集合必须与规范逐项一致——这是「可被 fetch 请求」的必要条件，不是可裁剪子集。
+ */
+const WHATWG_FORBIDDEN_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87,
+  95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139,
+  143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548,
+  554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659,
+  4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+/** listen(0) 最多抽 20 次；全中禁用端口则显式失败，绝不无限重抽。 */
+const MAX_PORT_DRAWS = 20;
+
 /** 固定的假 provider 回执（合成、零成本；形状仅示意，不做 provider 兼容性声明）。 */
 const FAKE_PROVIDER_RESPONSE = JSON.stringify({
   id: "shiori-loopback-capture",
@@ -69,14 +87,22 @@ export function normalizeCapturedRequest(rawBody) {
  * @param {number} [options.requestTimeoutMs=10000] 单个请求的接收超时；超时销毁连接并
  *     显式记录错误（不吞、不静默丢弃）。
  * @param {number} [options.maxRequests=64] 捕获上限；超出后连接被拒并记录（防失控）。
+ * @param {(boundPort: number) => (number|null|undefined)} [options.portSource] 测试缝：
+ *     listen(0) 成功后收到真实端口，返回视为「本次抽中」的端口（null/undefined 用真实
+ *     端口）。仅用于注入禁用端口序列验证重抽，生产路径不传。
  * @returns 捕获会话：{start, stop, url, requests, errors, diagnostics}
  */
-export function createLoopbackCapture({ requestTimeoutMs = 10_000, maxRequests = 64 } = {}) {
+export function createLoopbackCapture({ requestTimeoutMs = 10_000, maxRequests = 64, portSource } = {}) {
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs <= 0) {
     const err = new Error("requestTimeoutMs must be a positive integer"); err.code = "INVALID_INPUT"; throw err;
   }
   if (!Number.isInteger(maxRequests) || maxRequests <= 0) {
     const err = new Error("maxRequests must be a positive integer"); err.code = "INVALID_INPUT"; throw err;
+  }
+  if (portSource !== undefined && typeof portSource !== "function") {
+    const err = new Error("portSource must be a function (test seam for forbidden-port redraw)");
+    err.code = "INVALID_INPUT";
+    throw err;
   }
 
   /** @type {import("node:http").Server|null} */
@@ -102,7 +128,7 @@ export function createLoopbackCapture({ requestTimeoutMs = 10_000, maxRequests =
     if (started) {
       const err = new Error("capture already started"); err.code = "INVALID_STATE"; throw err;
     }
-    server = createServer((req, res) => {
+    const createListener = () => createServer((req, res) => {
       const chunks = [];
       let byteLength = 0;
       let settled = false;
@@ -171,14 +197,34 @@ export function createLoopbackCapture({ requestTimeoutMs = 10_000, maxRequests =
         res.end(FAKE_PROVIDER_RESPONSE);
       });
     });
-    // IPv4 回环显式绑定：不监听非回环地址。
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
-    });
-    port = server.address().port;
-    started = true;
-    return { url: `http://127.0.0.1:${port}`, port };
+    // 端口有界重抽：listen(0) 成功后读 address().port，命中 WHATWG 禁用端口（fetch 判
+    // bad port）则 close() 后重抽，最多 MAX_PORT_DRAWS 次；全中即显式失败，绝不无限循环。
+    for (let draw = 1; ; draw += 1) {
+      const candidate = createListener();
+      // IPv4 回环显式绑定：不监听非回环地址。
+      const boundPort = await new Promise((resolve, reject) => {
+        candidate.once("error", reject);
+        candidate.listen(0, "127.0.0.1", () => { candidate.off("error", reject); resolve(candidate.address().port); });
+      });
+      const candidatePort = typeof portSource === "function" ? (portSource(boundPort) ?? boundPort) : boundPort;
+      if (!WHATWG_FORBIDDEN_PORTS.has(candidatePort)) {
+        server = candidate;
+        port = candidatePort;
+        started = true;
+        return { url: `http://127.0.0.1:${port}`, port };
+      }
+      await new Promise((resolve) => {
+        candidate.close(() => resolve());
+        candidate.closeAllConnections?.();
+      });
+      if (draw >= MAX_PORT_DRAWS) {
+        const err = new Error(
+          `loopback capture could not bind a fetch-usable port: ${MAX_PORT_DRAWS} consecutive draws all landed on WHATWG 禁用端口（fetch bad port list），请求会判 bad port`,
+        );
+        err.code = "BAD_PORT";
+        throw err;
+      }
+    }
   }
 
   async function stop() {

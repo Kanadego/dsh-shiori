@@ -23,10 +23,44 @@ await acquireLoopbackLane();
 
 const HOST_OWN = "Host-owned synthetic system text for capture tests.";
 
+// WHATWG Fetch 规范 bad port list（82 项，https://fetch.spec.whatwg.org/#port-blocking）
+// 的独立判据：刻意不复用被测实现的集合——否则「把实现集合清空」的变异无法被测试区分。
+const WHATWG_BAD_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87,
+  95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139,
+  143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548,
+  554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659,
+  4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
 function fakeHost(sections = []) {
   return {
     listSections: () => sections,
   };
+}
+
+// 对被放弃的绑定端口发起一次连接：必须快速被拒（ECONNREFUSED）。若端口仍可连接，
+// 说明 start() 重抽前没有真正 close() 掉禁用端口的监听端——直接抛错变红。
+function assertConnectionRefused(port) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`connection to abandoned port ${port} did not settle within 2000ms`));
+    }, 2000);
+    timer.unref();
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(new Error(`abandoned draw port ${port} accepted a connection: the forbidden binding was not closed`));
+    });
+    socket.once("error", (error) => {
+      clearTimeout(timer);
+      socket.destroy();
+      if (error && error.code === "ECONNREFUSED") resolve();
+      else reject(new Error(`connection to abandoned port ${port} failed with ${error?.code ?? error} instead of ECONNREFUSED`));
+    });
+  });
 }
 
 test("capture starts on a random 127.0.0.1 port and stops cleanly", async () => {
@@ -45,6 +79,107 @@ test("capture starts on a random 127.0.0.1 port and stops cleanly", async () => 
   assert.equal(diag.stopped, true);
   assert.equal((await capture.stop()).alreadyStopped, true, "stop is idempotent");
   assert.equal(capture.diagnostics().started, false, "idempotent second stop must not flip started back on");
+});
+
+test("a WHATWG 禁用端口 draw is closed and redrawn exactly once", async () => {
+  const draws = [];
+  const capture = createLoopbackCapture({
+    // 注入序列：第一次抽中 6667（WHATWG bad port），第二次抽中固定的非禁用端口 45137。
+    // 两次都用注入值而非真实端口，避免第二次真实抽签再撞 19/64512 的禁用端口概率，
+    // 让「恰好一次重抽」判据本身不再抖动；真实端口的存活由本文件默认路径用例覆盖。
+    portSource: () => {
+      draws.push(draws.length + 1);
+      return draws.length === 1 ? 6667 : 45137;
+    },
+  });
+  const started = await capture.start();
+  try {
+    assert.ok(WHATWG_BAD_PORTS.has(6667), "test oracle precondition: 6667 is a WHATWG bad port");
+    assert.equal(draws.length, 2, "forbidden draw must be closed and re-drawn exactly once");
+    assert.ok(!WHATWG_BAD_PORTS.has(started.port), `final port ${started.port} must not be a WHATWG bad port`);
+    assert.equal(started.port, 45137);
+    assert.equal(capture.url, "http://127.0.0.1:45137");
+  } finally {
+    await capture.stop();
+  }
+});
+
+test("the abandoned forbidden binding is really closed before the redraw", async () => {
+  // R1：重抽前必须真的 close() 掉禁用端口那次监听。portSource 记录每次真实 bind 的端口，
+  // start() 成功后对第一次（被放弃的）端口发起连接，必须快速 ECONNREFUSED；能连上 = 没关。
+  // 两次 listen(0) 拿到同一临时端口在本机实测 0/2000，仍保留有限次夹具重建：极端调度下
+  // 「第一次端口恰被第二次复用」会让本判据误判，重建夹具而不是放宽判据。
+  let capture = null;
+  let realBindings = null;
+  for (let fixtureTry = 0; fixtureTry < 5; fixtureTry++) {
+    realBindings = [];
+    capture = createLoopbackCapture({
+      portSource: (boundPort) => {
+        realBindings.push(boundPort);
+        return realBindings.length === 1 ? 6667 : 45137;
+      },
+    });
+    await capture.start();
+    if (realBindings[0] !== realBindings[1]) break;
+    await capture.stop();
+    capture = null;
+  }
+  try {
+    assert.ok(capture, "fixture: two distinct ephemeral ports were not obtained in 5 attempts");
+    assert.equal(realBindings.length, 2, "injected draw sequence must be consumed exactly twice");
+    assert.notEqual(realBindings[0], realBindings[1], "fixture precondition: abandoned port must differ from the kept port");
+    await assertConnectionRefused(realBindings[0]);
+  } finally {
+    await capture?.stop();
+  }
+});
+
+test("redraw covers every port in the WHATWG bad-port list", async () => {
+  // R2：82 项全集逐个注入「该端口 → 45137」，每项都必须恰好重抽一次且最终端口非禁用。
+  // 只抽样 3 项会让「删掉未抽样的某项」变异（cross M6）全绿。
+  assert.equal(WHATWG_BAD_PORTS.size, 82, "oracle must pin the full WHATWG list (82 items)");
+  for (const forbidden of WHATWG_BAD_PORTS) {
+    const draws = [];
+    const capture = createLoopbackCapture({
+      portSource: () => {
+        draws.push(draws.length + 1);
+        return draws.length === 1 ? forbidden : 45137;
+      },
+    });
+    const started = await capture.start();
+    try {
+      assert.equal(draws.length, 2, `forbidden port ${forbidden} must be closed and redrawn once`);
+      assert.ok(!WHATWG_BAD_PORTS.has(started.port), `final port ${started.port} must not be a WHATWG bad port`);
+      assert.equal(started.port, 45137);
+    } finally {
+      await capture.stop();
+    }
+  }
+});
+
+test("start fails explicitly after 20 consecutive forbidden draws (bounded retry)", async () => {
+  let drawCount = 0;
+  const capture = createLoopbackCapture({
+    // 注入 20 次禁用端口；正确实现必须在第 20 次抽中后抛错、绝不抽第 21 次。
+    portSource: () => {
+      drawCount += 1;
+      return drawCount <= 20 ? 6667 : null;
+    },
+  });
+  const bounded = new Promise((_, reject) => {
+    setTimeout(() => reject(new Error("start() did not settle within 5000ms: the redraw loop is not bounded")), 5000).unref();
+  });
+  try {
+    await assert.rejects(Promise.race([capture.start(), bounded]), (error) => {
+      assert.match(error.message, /禁用端口/, "error must say the draw hit WHATWG 禁用端口");
+      assert.equal(error.code, "BAD_PORT");
+      return true;
+    });
+    assert.equal(drawCount, 20, "must draw exactly 20 times and then fail, not retry forever");
+  } finally {
+    // 变异实验（清空禁止集）下 start 会意外成功：必须回收已启动的监听端，避免测试进程挂死。
+    await capture.stop();
+  }
 });
 
 test("capture url/port throw before start", () => {
