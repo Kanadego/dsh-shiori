@@ -62,7 +62,7 @@
 ## 6. 外部行为回归（怎么验证）
 
 ~~~bash
-node --test test/plugin/subagent-gate-regression.test.mjs   # 本口径回归，4 用例
+node --test test/plugin/subagent-gate-regression.test.mjs   # 本口径回归，5 用例（a–e：装配/预检/顶层对照/fork/账本顺序）
 npm test                                                     # 全量（含上面这条）
 ~~~
 

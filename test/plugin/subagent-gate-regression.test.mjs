@@ -295,6 +295,11 @@ test("d) 普通 fork（header.parentSession 有值、无 origin/delegationDepth�
 // 判据全部来自磁盘账本与 decision/createUserMessage 计数，不 import
 // isSubagentAgent、不断言门控行号。
 
+// 前置条件（本用例判别力的来源，改动恢复路径前先读）：recoverL2 只在某 scope 的
+// 首个 pre-step 懒执行（controller.mjs recoverL2 首行 resources.l2Recovered 短路），
+// 因此实例 2 的 start() 不触恢复、恢复动作必然落在子代理轮内，D2 才可观测。
+// 将来若把恢复提到启动期、或把 L2 触盘写移出 pre-step，本用例会静默常绿——
+// 届时需改成显式前置断言（例如直接断言启动后 l2Recovered 未置位）。
 test("e) 门控不晚于 L2 账本写入：子代理 pre-step 后 <stateRoot>/l2 账本零新增（崩溃窗口 pending 不被子代理轮补齐）", async (t) => {
   const roots = await tempRoots();
   t.after(roots.cleanup);
