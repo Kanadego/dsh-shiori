@@ -2374,8 +2374,9 @@ window.__ModuleLoader__.load({
               return picked;
             })();
             // 0.5 债 #08c0c2：空选中不上发——服务端 wire selection 是 minItems:1，
-            // 发 [] 只会变成一条报错回执。正常路径确认行在 N=0 时已自动收起，这里
-            // 兜住状态竞态（渲染清理尚未落地的那一帧），直接收起确认行。
+            // 发 [] 只会变成一条报错回执。正常路径确认行在 N=0 时已自动收起且确认
+            // 按钮 disabled；此分支是防御性分支，当前不可达（插桩 62 用例 0 命中，
+            // #15c6a9① 口径），保留只为守住将来渲染条件改动时不误发空数组。
             if (payload.selection.length === 0) {
               setAutoApply({ busy: false, error: null, data: null });
               setAutoConfirm(false);
@@ -2814,6 +2815,7 @@ window.__ModuleLoader__.load({
       // 分开。评估回包 plan.truncated=true 时，候选清单里不在 plan.ops 的条目即超限
       // 裁剪（语义 ≠ candidate-missing）；执行回执里 skipped 的 candidate-missing
       // 若命中这组 id，展示层改写为超限裁剪，不再冒充候选消失。
+      // #15c6a9③：超限分类基于客户端评估快照，服务端复算后可能显示为候选已不存在。
       var autoOverCapIdentity = (function () {
         var overCap = {};
         if (autoEvalPlan === null || autoEvalPlan.truncated !== true) return overCap;
@@ -9398,7 +9400,12 @@ var personaScopeTarget = personaScopeExplicit
                         }
                         if (failures.length === 0) return values;
                         // 单路失败维持既有语义：原错误原样 reject（code 不变）。
-                        if (failures.length === 1) throw failures[0].error;
+                        // #a86f55：reject(undefined) 时兜一个带来源名的 Error——
+                        // 否则消费端 orgStream.error 为假值会判成「没数据」，错误行
+                        // 与整卡一起消失（标题也不再标「读取失败」）。
+                        if (failures.length === 1) {
+                          throw failures[0].error ?? new Error(failures[0].source + "：读取失败");
+                        }
                         var combined = new Error("温度设置与整理执行两路数据均读取失败："
                           + failures.map(function (fail) {
                             var failErr = fail.error != null ? fail.error : fail;

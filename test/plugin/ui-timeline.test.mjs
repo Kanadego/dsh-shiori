@@ -633,3 +633,46 @@ test("F4 审计流：单路失败仍单行可见、双成功合并渲染且条�
     .find((n) => String(n.props && n.props.className || "").split(" ").includes("dshi_cardTitle"));
   assert.ok(collectText(title).includes("（2 条）"), "成功时标题条数正确（2 条）");
 });
+
+// 0.5 债 #a86f55：单路 reject(undefined)（另一路成功）必须仍是「可渲染的读失败」。
+// 旧实现 `throw failures[0].error` 把 undefined 原样抛出，消费端 orgStream.error
+// 为假值 → 错误行与整卡一起消失，用户只看到「没有记录」。变异（改回原样 throw）
+// 时本用例红。
+test("F4 审计流：#a86f55 单路 reject(undefined) → 带来源的错误行可见、卡片不消失（两路各验一次）", async () => {
+  const { host, renderTab, runTabEffects, shellInjector } = await mountTimelineTab();
+  const cases = [
+    { failMethod: "getTemperatureSettings", source: "温度设置" },
+    { failMethod: "getAutoStatus", source: "整理执行" },
+  ];
+  for (const failCase of cases) {
+    const rpcCalls = [];
+    const shellDsh = {
+      call: async (method) => {
+        rpcCalls.push(method);
+        if (method === failCase.failMethod) throw undefined; // 单路 reject 原因缺失
+        if (method === "getTemperatureSettings") return { audit: [] };
+        if (method === "getAutoStatus") return { lastRuns: [] };
+        throw new Error("unexpected rpc " + method);
+      },
+    };
+    const injected = shellInjector(shellDsh);
+    const dsh = { call: async () => pageDto() };
+    let tree = renderTab(dsh, undefined, { loadOrgStream: injected });
+    await runTabEffects();
+    await flush();
+    tree = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream: injected });
+    assert.deepEqual(rpcCalls.slice().sort(), ["getAutoStatus", "getTemperatureSettings"],
+      `${failCase.source} 失败：另一路 RPC 照常发起`);
+    const card = flattenVNode(tree)
+      .find((n) => n.props && n.props["data-role"] === "timeline-org-stream");
+    assert.ok(card, `${failCase.source} 失败：错误卡不消失（error 不能是 undefined）`);
+    const title = flattenVNode(card)
+      .find((n) => String(n.props && n.props.className || "").split(" ").includes("dshi_cardTitle"));
+    assert.ok(collectText(title).includes("读取失败"), `${failCase.source} 失败：标题明示读取失败`);
+    const errRows = flattenVNode(tree)
+      .filter((n) => n.props && n.props["data-role"] === "temperature-audit-error");
+    assert.equal(errRows.length, 1, `${failCase.source} 失败：恰好一条错误行`);
+    assert.ok(collectText(errRows[0]).includes(failCase.source + "：读取失败"),
+      `${failCase.source}：来源名兜底进错误文案`);
+  }
+});

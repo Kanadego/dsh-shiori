@@ -1052,3 +1052,77 @@ test("A14 债 #08c0c2：truncated 计划——候选行/确认文案标注超限
     mounted.unmount();
   }
 });
+
+// ── A14 债 #15c6a9②：truncated 门的判据 ────────────────────────────────────
+// plan.ops 少于候选数本身不是超限证据：只有评估回包 truncated=true 才按差集判
+// 「超限裁剪」。本用例 truncated=false + ops 少于候选 → skipped 的
+// candidate-missing 必须显示「候选已不存在」，候选行不得出现超限标注。
+// 变异（去掉 autoOverCapIdentity 里的 truncated 门）时本用例红。
+test("A14 债 #15c6a9②：truncated=false 时 plan.ops 少于候选数 → 仍按「候选已不存在」呈现，不误判超限", async () => {
+  const harness = createUiHarness({ clientSource: CLIENT_SRC });
+  const shortPlanEval = autoEvalDto({
+    candidates: [
+      { operationKind: "archive-topic", key: "project-alpha", scopeId: "amber", title: "项目 α", T: 0.1, tier: "cold", ageDays: 40, reason: "自动冷却候选：T=0.10" },
+      { operationKind: "archive-topic", key: "topic-gamma", scopeId: "amber", title: "γ 专题", T: 0.15, tier: "cold", ageDays: 30, reason: "自动冷却候选：T=0.15" },
+      { operationKind: "unarchive-topic", key: "topic-beta", scopeId: "amber", title: "β 专题", T: 0.6, tier: "cool", ageDays: 2, reason: "自动恢复候选：T=0.60" },
+    ],
+    plan: {
+      // ops 只有两条（少于三条候选），但 truncated=false：差集不是超限。
+      ops: [
+        { operationKind: "archive-topic", key: "project-alpha", scopeId: "amber" },
+        { operationKind: "archive-topic", key: "topic-gamma", scopeId: "amber" },
+      ],
+      truncated: false,
+      groupRestore: [],
+      counts: { cool: 2, restore: 1, total: 3 },
+    },
+  });
+  const world = makeWorld({
+    mode: "suggest",
+    evalResult: shortPlanEval,
+    applyResult: autoApplyDto({
+      applied: 1,
+      skipped: 1,
+      groupRestore: [],
+      counts: { cool: 2, restore: 1, total: 3 },
+      ops: [
+        { operationKind: "archive-topic", key: "project-alpha", scopeId: "amber", title: "项目 α", before: { archivedAt: null, archiveOrigin: null }, after: { archivedAt: "2026-11-21T11:05:00.000Z", archiveOrigin: "auto" }, operationId: "autoar-1", status: "applied", reason: "自动冷却候选：T=0.10" },
+        { operationKind: "unarchive-topic", key: "topic-beta", scopeId: "amber", title: null, before: { archivedAt: null, archiveOrigin: null }, after: { archivedAt: null, archiveOrigin: null }, status: "skipped", reason: "candidate-missing" },
+      ],
+    }),
+  });
+  const dsh = makeDsh(world);
+  const mounted = await harness.mount({ tab: "candidates", dsh });
+  try {
+    mounted.render();
+    await mounted.flush();
+    mounted.rerender();
+
+    assert.equal(mounted.click("[data-role=auto-evaluate]"), true, "先评估");
+    await settle(mounted);
+
+    assert.equal(mounted.findAll("[data-role=auto-candidate-over-cap]").length, 0,
+      "truncated=false：候选行不得出现超限标注");
+    const candidateRows = mounted.findAll("[data-role=auto-candidate]");
+    assert.equal(candidateRows.length, 3, "三条候选全显");
+    for (const row of candidateRows) {
+      assert.equal(mounted.textOfEl(row).includes("超出本轮上限"), false, "候选行无超限文案");
+    }
+    const countsText = mounted.textOfEl(mounted.find("[data-role=auto-plan-counts]"));
+    assert.equal(countsText.includes("已截断"), false, "truncated=false 不标已截断");
+
+    assert.equal(mounted.click("[data-role=auto-apply-selected]"), true, "打开确认行");
+    await settle(mounted);
+    assert.equal(mounted.click("[data-role=auto-apply-confirm]"), true, "确认执行");
+    await settle(mounted);
+
+    const opRows = mounted.findAll("[data-role=auto-apply-op]");
+    assert.equal(opRows.length, 2, "两条回执行");
+    const betaRow = mounted.textOfEl(opRows[1]);
+    assert.ok(betaRow.includes("候选已不存在（candidate-missing）"),
+      "truncated=false：skipped 显示「候选已不存在」");
+    assert.equal(betaRow.includes("超出本轮上限"), false, "不得改写为超限裁剪");
+  } finally {
+    mounted.unmount();
+  }
+});
