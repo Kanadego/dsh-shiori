@@ -14,11 +14,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
 
 import { createShioriService } from "../../src/service/index.mjs";
 import { createPersonaAdapter } from "../../src/plugin/persona.mjs";
@@ -48,6 +49,79 @@ async function loadTypertRegistry() {
   }
 }
 
+// ─────────────────────────────────────────────────────────────
+// Windows 清理重试（#6d8e1a B）
+//
+// Defender/索引器会瞬时持有刚写的 core.md，裸 rm 撞
+// `EBUSY: resource busy or locked, unlink 'core.md'`。maxRetries/retryDelay
+// 是 fs.rm 内建重试——按 maxRetries 重试，第 n 次等待 n×retryDelay（Node 文档的
+// linear backoff），只对 EBUSY/EMFILE/ENFILE/ENOTEMPTY/EPERM 生效；其余错误码照常抛出，
+// 耗尽仍抛，不吞错。判据见下方「外部持有」用例。
+// ─────────────────────────────────────────────────────────────
+const CLEANUP_RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+
+function removeTree(base) {
+  return rm(base, CLEANUP_RM_OPTS);
+}
+
+const HOLDER_HOLD_MS = 1000;
+
+test("清理路径：外部持有 core.md 1000ms（FileShare 不含 Delete）时 rm 内建重试最终成功", {
+  skip: process.platform !== "win32" ? "FILE_SHARE 语义仅 Windows，无此 EBUSY 路径" : false,
+}, async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori-p5-ebusy-"));
+  const target = path.join(base, "core.md");
+  await writeFile(target, "held-by-external-process", "utf8");
+  // FileShare.ReadWrite（不含 Delete）：真实外部句柄，非注入假实现——
+  // 同机同族报错签名（worker 本地复现 EBUSY ... unlink 'core.md'）。
+  const script = `$fs = [System.IO.File]::Open('${target}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); Write-Output 'ready'; Start-Sleep -Milliseconds ${HOLDER_HOLD_MS}; $fs.Close()`;
+  const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let holderStderr = "";
+  holder.stderr.on("data", (chunk) => { holderStderr += String(chunk); });
+  t.after(async () => {
+    if (holder.exitCode === null) holder.kill();
+    await removeTree(base).catch(() => {});
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`powershell holder not ready in 10s; stderr=${holderStderr}`)), 10000);
+    timer.unref();
+    holder.once("error", (error) => { clearTimeout(timer); reject(error); });
+    holder.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+  });
+
+  // 注入有效性自证：持有窗口内轮询裸 rm，至少命中一次 EBUSY/EPERM。
+  // 单次断言曾在负载下竞速假红（裸删抢在释放后执行）；这里最多 20 次、
+  // 每次间隔 20ms，任一次失败即成立；裸删一旦成功说明外部持有不成立，直接红。
+  const readyAt = Date.now();
+  let sawHeld = false;
+  for (let attempt = 0; attempt < 20 && !sawHeld; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 20));
+    let failure = null;
+    try {
+      await rm(base, { recursive: true, force: true });
+    } catch (error) {
+      failure = error;
+    }
+    if (failure === null) {
+      throw new Error(`external holder ineffective: bare rm succeeded inside the hold window (attempt ${attempt + 1}, +${Date.now() - readyAt}ms)`);
+    }
+    assert.ok(["EBUSY", "EPERM"].includes(failure.code), `expected EBUSY/EPERM, got ${failure.code}`);
+    sawHeld = true;
+  }
+  assert.ok(sawHeld, "bare rm never observed EBUSY/EPERM inside the hold window");
+
+  // 被测清理路径：起删后内建重试须跨过外部释放点才成功。
+  // 持有 1000ms，首删此刻必红，成功只能落在释放点之后（下界 400ms 容忍负载抖动）。
+  const startedAt = Date.now();
+  await removeTree(base);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(existsSync(base), false, "cleanup must ultimately remove the tree");
+  assert.ok(elapsedMs >= 400, `cleanup must have retried past the hold release, elapsed=${elapsedMs}ms`);
+  // 变异：删掉 CLEANUP_RM_OPTS.maxRetries → 首次 EBUSY 直接抛出，本用例变红。
+});
+
 let dshTools = null;
 try {
   dshTools = process.env.DSH_TOOLS_PATH
@@ -72,7 +146,7 @@ test("真实 defineTool：19 工具 output schema 编译（子集非法即抛）
   assert.equal(typeof validateJsonSchemaValue, "function");
 
   const base = await mkdtemp(path.join(tmpdir(), "shiori-p5-host-"));
-  t.after(() => rm(base, { recursive: true, force: true }));
+  t.after(() => removeTree(base));
   const dataRoot = path.join(base, "data");
   const personaAdapter = createPersonaAdapter({ dir: path.join(dataRoot, "persona"), scopeId: "amber", maxChars: 12000 });
   const service = await createShioriService({ root: dataRoot, activeScopeId: "amber", personaAdapter });
@@ -452,7 +526,7 @@ async function bootRealEntry({ extraServices = null, timeoutMs = 10000 } = {}) {
     panel = root.get("shiori.panel");
     if (panel !== undefined && panel !== null) break;
     if (Date.now() > deadline) {
-      await rm(base, { recursive: true, force: true });
+      await removeTree(base);
       throw new Error("shiori.panel service did not appear: entry apply did not complete (boot failed)");
     }
     await new Promise((r) => setTimeout(r, 50));
@@ -461,7 +535,7 @@ async function bootRealEntry({ extraServices = null, timeoutMs = 10000 } = {}) {
   const cleanup = async () => {
     try { await panel.stop(); } catch { /* 尽力清理 */ }
     try { await root.fiber._unload(); } catch { /* 尽力清理 */ }
-    await rm(base, { recursive: true, force: true });
+    await removeTree(base);
   };
   return { panel, tools, cleanup };
 }

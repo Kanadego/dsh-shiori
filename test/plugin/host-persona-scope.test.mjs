@@ -42,6 +42,16 @@ try {
 const CARD_TEXT = "CARD-TEXT-FROM-DISK";
 const CORE_TEXT = "CORE-TEXT-FROM-DISK";
 
+// Windows 清理重试（#6d8e1a B）：Defender/索引器瞬时持有 core.md，裸 rm 撞
+// `EBUSY: resource busy or locked`。fs.rm 内建重试只处理 EBUSY/EMFILE/ENFILE/
+// ENOTEMPTY/EPERM，其余照抛、耗尽仍抛（不吞错）。确定性判据见
+// host-contract.test.mjs「外部持有 core.md 1000ms」用例。
+const CLEANUP_RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+
+function removeTree(base) {
+  return rm(base, CLEANUP_RM_OPTS);
+}
+
 test("真实宿主：preset-minimal 的 complete persona 不误杀 L0/L1，global 装配含人设卡与 core；该 scope 装配如实记账", async (t) => {
   if (!host) {
     t.skip("real @deepseek-ai/{cordis,dsh-system-prompt,dsh-scope} not resolvable on this machine (RESULT.json marks this check not-run)");
@@ -137,6 +147,6 @@ test("真实宿主：preset-minimal 的 complete persona 不误杀 L0/L1，globa
       await controller.stop();
     }
   } finally {
-    await rm(base, { recursive: true, force: true });
+    await removeTree(base);
   }
 });
