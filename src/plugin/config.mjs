@@ -5,7 +5,7 @@
 //     它只证明「可序列化结构 + 默认值」，不证明路径安全，不替代 normalize；
 //   - normalizePluginConfig：权威规范化。未知键拒绝；缺省 mode=shadow / allowActive=false /
 //     defaultPersona=null / 两个 persona 映射=[] / l2、organize、forgetting.enabled=false /
-//     ownerId='local'；0.4-S1 起 dataRoot/stateRoot 为 null 时解析为 DSH_HOME 默认根
+//     ui.sidebarEntry=false / ownerId='local'；0.4-S1 起 dataRoot/stateRoot 为 null 时解析为 DSH_HOME 默认根
 //     （<DSH_HOME>/shiori-data / shiori-state，各根独立解析、显式配置优先，normalize
 //     保持纯函数不触盘）；预算经 core/validateConfig 全关系校验
 //     （0.2 U2 起水位 softChars/hardChars 为权威：老配置只有 ratio 时按
@@ -302,6 +302,13 @@ export const Config = z.object({
   // 所以整块标记（叶子单独标会被 "Config field temperature.s0Days is not volatile"
   // 挡下）。写入后值落宿主配置层，真正生效点（评估/执行层消费）由批次 5 接线。
   temperature: temperatureObject().volatile().description("热度参数（§11.2.6 共 12 项，唯一源头 src/forgetting/params.mjs；宿主热提交，不重载插件；面板先预览后应用，保存当刻不触发任何 auto 执行）"),
+  // 0.5 批次 16 · #0cf9c4：界面开关。sidebarEntry 控制侧边栏「记忆」入口是否注册，
+  // 默认 false（不注册）——入口只在插件重载时按宿主配置快照决定是否注册，属装配期
+  // 决策，不标 volatile（热提交不会改变已注册的槽位，避免「写成功但界面无变化」）。
+  ui: z.object({
+    sidebarEntry: z.boolean().default(false)
+      .description("是否在侧边栏注册「记忆」入口（默认 false 不注册；修改后重载插件生效）"),
+  }).default({ sidebarEntry: false }).description("原生界面开关（装配期生效，需重载插件）"),
 });
 
 // ---------------------------------------------------------------------------
@@ -311,7 +318,7 @@ export const Config = z.object({
 const TOP_LEVEL_KEYS = new Set([
   "mode", "allowActive", "dataRoot", "stateRoot", "ownerId", "defaultPersona",
   "sessionPersonas", "workspacePersonas", "budgets", "l2", "organize", "forgetting",
-  "semantic", "temperature",
+  "semantic", "temperature", "ui",
 ]);
 
 function requireBoolean(value, name) {
@@ -632,6 +639,19 @@ function normalizeTemperature(value) {
   return deepFreeze(params);
 }
 
+// ── ui 段（#0cf9c4 侧边栏入口开关）：未知键 fail-closed，缺省 false ────────────
+function normalizeUi(value) {
+  if (value === undefined) return { sidebarEntry: false };
+  if (!isPlainRecord(value)) fail(`ui must be a plain object`);
+  for (const key of Object.keys(value)) {
+    if (key !== "sidebarEntry") fail(`ui has unknown property "${key}"`);
+  }
+  const sidebarEntry = value.sidebarEntry === undefined
+    ? false
+    : requireBoolean(value.sidebarEntry, "ui.sidebarEntry");
+  return { sidebarEntry };
+}
+
 // ---------------------------------------------------------------------------
 // 根目录：字符串级校验 + profileRoot 可信默认
 // ---------------------------------------------------------------------------
@@ -768,6 +788,8 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
   // temperature 整块打了 volatile（0.5 批次 4 · A 线）：同样先解包，再经唯一源头
   // params.mjs 做范围 + 交叉校验（非法配置在此整体拒绝，不部分提交）。
   const temperature = normalizeTemperature(unwrapVolatile(raw.temperature));
+  // ui 段（#0cf9c4）：装配期界面开关，无需解包 volatile（字段未标记）。
+  const ui = normalizeUi(raw.ui);
 
   return deepFreeze({
     mode,
@@ -785,6 +807,7 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
     forgetting: Object.freeze(forgetting),
     semantic: Object.freeze(semantic),
     temperature,
+    ui: Object.freeze(ui),
   });
 }
 

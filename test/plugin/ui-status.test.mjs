@@ -308,6 +308,12 @@ test("S2 入口并存：详情页槽位仍走窄卡片根渲染 StatusTab，main
       inject: (name, fn) => fn(),
       register: (meta, render) => { calls.push({ meta, render }); return () => {}; },
     },
+    // #0cf9c4：侧边栏入口改可开关（默认不注册）——本用例验并存，显式打开开关。
+    configForms: {
+      get: (ns) => (ns === "shiori"
+        ? { getSnapshot: () => ({ status: "ready", revision: 1, value: { ui: { sidebarEntry: true } } }) }
+        : undefined),
+    },
   });
   assert.deepEqual(
     calls.map((c) => c.meta.name),

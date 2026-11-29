@@ -615,6 +615,16 @@ test("U8 BudgetsTab：保存失败只出失败 toast，绝不出现需重启提�
 // 槽位写法对齐 dsh-email 的 workbench register 模板（lib/client.js:136-141）。
 // ---------------------------------------------------------------------------
 
+// #0cf9c4：宿主配置快照桩——configForms.get("shiori").getSnapshot() 的 ready 形态
+// （与面板既有 configScope.getSnapshot 口径一致：status=ready 才有 value）。
+function configFormsWith(value, status = "ready") {
+  return {
+    configForms: {
+      get: (ns) => (ns === "shiori" ? { getSnapshot: () => ({ status, revision: 1, value }) } : undefined),
+    },
+  };
+}
+
 // 捕获 apply 里全部 register 调用（含顺序与 meta/render），供 S2 断言用；
 // register 返回的 disposer 会记录被释放的槽位名，供 cleanup 断言用。
 async function mountCapturingSlots(ctxExtra = {}) {
@@ -646,8 +656,13 @@ function renderComponent(vnode, fake) {
 
 test("S2 槽位：apply 依次注册 assistant-actions / main / sidebar.panellist / plugins.bundle.config，main 带 workbench:true，bundle.config 仍是最后一次注册", async () => {
   const fake = makeFakeDocument();
-  const { calls, cleanup, disposed } = await mountCapturingSlots();
+  // #0cf9c4：侧边栏入口改可开关配置项——显式 ui.sidebarEntry:true 才注册。
+  const { calls, cleanup, disposed } = await mountCapturingSlots(configFormsWith({ ui: { sidebarEntry: true } }));
   try {
+    assert.equal(
+      calls.filter((c) => c.meta.name === "sidebar.panellist").length, 1,
+      "ui.sidebarEntry:true → sidebar.panellist 恰好注册一次",
+    );
     assert.deepEqual(
       calls.map((c) => c.meta.name),
       ["conversation.chat.assistant-actions", "main", "sidebar.panellist", "plugins.bundle.config"],
@@ -709,9 +724,33 @@ test("S2 槽位：apply 依次注册 assistant-actions / main / sidebar.panellis
   }
 });
 
+test("S2 开关（#0cf9c4 默认不注册）：快照无该键 / 无 configForms / 非 ready → sidebar.panellist 一次都不注册，也不留 pending disposer", async () => {
+  // 判据①：读不到开关一律按 false——与「默认不注册」一致。
+  const cases = [
+    ["无 configForms（旧宿主 / 合成测试）", {}],
+    ["快照无 ui 键", configFormsWith({})],
+    ["快照 ui 但无 sidebarEntry", configFormsWith({ ui: {} })],
+    ["显式 false", configFormsWith({ ui: { sidebarEntry: false } })],
+    ["快照非 ready", configFormsWith({ ui: { sidebarEntry: true } }, "loading")],
+  ];
+  for (const [label, extra] of cases) {
+    const { calls, cleanup, disposed } = await mountCapturingSlots(extra);
+    assert.deepEqual(
+      calls.map((c) => c.meta.name),
+      ["conversation.chat.assistant-actions", "main", "plugins.bundle.config"],
+      `${label} → sidebar.panellist 不注册，main 与详情页入口照常`,
+    );
+    await cleanup();
+    assert.ok(!disposed.includes("sidebar.panellist"),
+      `${label} → 未注册就不产生 sidebar.panellist disposer（不留空槽位清理项）`);
+  }
+});
+
 test("S2 门控：main 槽位抛错或缺失时不得注册 sidebar.panellist（不留点了没落点的死按钮），详情页入口不受影响", async () => {
   // 与 mountCapturingSlots 同款记录桩，但 slots.inject 可按槽位名注入故障
   //（抛错 / 返回非函数），register 仍记录全部注册调用。
+  // #0cf9c4：开关显式打开，确保本测试只因 main 门控而不注册（否则判据退化为恒真）。
+  const enabledConfig = configFormsWith({ ui: { sidebarEntry: true } });
   async function mountWithSlotInject(injectImpl) {
     const calls = [];
     const mod = loadClientModule();
@@ -721,6 +760,7 @@ test("S2 门控：main 槽位抛错或缺失时不得注册 sidebar.panellist（
         inject: injectImpl,
         register: (meta, render) => { calls.push({ meta, render }); return () => {}; },
       },
+      ...enabledConfig,
     };
     const cleanup = await mod.apply(ctx);
     return { calls, cleanup };

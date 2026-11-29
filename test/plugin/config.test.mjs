@@ -1140,3 +1140,65 @@ test("0.5 批次 4：temperature 的 volatile 引用对象被解包后照常校�
     "volatile 引用解包后照常校验（范围越界仍拒绝）",
   );
 });
+
+// ---------------------------------------------------------------------------
+// 0.5 批次 16 · #0cf9c4：ui.sidebarEntry 侧边栏入口开关（默认 false 不注册）。
+// 装配期决策（不标 volatile）；config schema、normalize 白名单、scope 挂载入口
+// 三层同口径：缺省 false、显式 true 透传、非布尔/未知键 fail-closed。
+// ---------------------------------------------------------------------------
+
+test("#0cf9c4：Config schema 带 ui.sidebarEntry（默认 false，装配期生效、非 volatile）", () => {
+  const parsed = Config({});
+  assert.equal(parsed.ui.sidebarEntry, false, "schema 缺省 false");
+  assert.equal(isVolatilePath(Config, ["ui", "sidebarEntry"]), false,
+    "装配期开关不标 volatile（热写不会改变已注册槽位）");
+  assert.equal(Config({ ui: { sidebarEntry: true } }).ui.sidebarEntry, true, "显式 true 经 schema 透传");
+});
+
+test("#0cf9c4：normalizePluginConfig 缺省 false 落在输出里、显式 true 透传", () => {
+  assert.deepEqual({ ...normalizePluginConfig({}).ui }, { sidebarEntry: false },
+    "缺省必须落在 normalize 输出里（ui.sidebarEntry=false）");
+  assert.deepEqual({ ...normalizePluginConfig({ ui: {} }).ui }, { sidebarEntry: false },
+    "ui 段缺 sidebarEntry 同样回落 false");
+  const on = normalizePluginConfig({ ui: { sidebarEntry: true } });
+  assert.equal(on.ui.sidebarEntry, true, "显式 true 透传");
+  assert.ok(Object.isFrozen(on.ui), "输出冻结");
+});
+
+test("#0cf9c4：ui.sidebarEntry 非布尔被拒；ui 段内未知键与顶层未知键仍拒绝", () => {
+  for (const bad of ["true", 1, null, []]) {
+    assert.throws(
+      () => normalizePluginConfig({ ui: { sidebarEntry: bad } }),
+      (error) => error.code === "INVALID_INPUT" && /ui\.sidebarEntry/.test(error.message),
+      `非布尔 ${JSON.stringify(bad)} 必须拒绝且 message 带键名`,
+    );
+  }
+  assert.throws(
+    () => normalizePluginConfig({ ui: { showSidebarEntry: true } }),
+    (error) => error.code === "INVALID_INPUT" && /unknown property/.test(error.message),
+    "ui 段内未知键 fail-closed",
+  );
+  assert.throws(
+    () => normalizePluginConfig({ ui: { sidebarEntry: true }, uiExtra: 1 }),
+    (error) => error.code === "INVALID_INPUT" && /unknown top-level property/.test(error.message),
+    "顶层未知键规则不变",
+  );
+  assert.throws(
+    () => normalizePluginConfig({ ui: true }),
+    (error) => error.code === "INVALID_INPUT" && /plain object/.test(error.message),
+    "ui 非对象拒绝",
+  );
+});
+
+test("#0cf9c4：normalize 产物直通 controller 挂载入口（SETTINGS_KEYS 放行 ui）", () => {
+  // controller.mjs 构造时对 settings 调用的正是 validateControllerSettings：
+  // 不放行 ui 顶层键则整个插件 apply 失败（settings has unknown property "ui"）。
+  const view = validateControllerSettings(normalizePluginConfig({ ui: { sidebarEntry: true } }));
+  assert.equal(view.ui.sidebarEntry, true, "挂载入口接受并透传 ui.sidebarEntry");
+  assert.equal(validateControllerSettings({}).ui.sidebarEntry, false, "scope 缺省同样回落 false");
+  assert.throws(
+    () => validateControllerSettings({ ui: { sidebarEntry: "yes" } }),
+    (error) => error.code === "INVALID_INPUT" && /ui\.sidebarEntry/.test(error.message),
+    "scope 层直构非法值同样拒绝",
+  );
+});

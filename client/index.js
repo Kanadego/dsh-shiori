@@ -9947,6 +9947,26 @@ var personaScopeTarget = personaScopeExplicit
         h("path", { d: "M12 6v14" }));
     }
 
+    // #0cf9c4：侧边栏「记忆」入口开关读宿主配置快照 ui.sidebarEntry。快照读不到
+    // （旧宿主 / 合成测试 / configForms 缺席 / 非 ready）一律按 false 处理——默认
+    // 不注册入口；只有显式 true 才注册。读快照必须防抛（冻结 ctx / 宿主接口形状
+    // 不符），读失败同样落到 false，绝不能挡住 apply。
+    function readSidebarEntryFlag(ctx) {
+      try {
+        var scope = ctx && ctx.configForms && typeof ctx.configForms.get === "function"
+          ? ctx.configForms.get("shiori")
+          : undefined;
+        var snap = scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null;
+        var value = snap && snap.status === "ready" && snap.value && typeof snap.value === "object"
+          ? snap.value
+          : null;
+        var ui = value && value.ui && typeof value.ui === "object" ? value.ui : null;
+        return Boolean(ui && ui.sidebarEntry === true);
+      } catch (error) {
+        return false;
+      }
+    }
+
     // ── 客户端入口：$mount → 槽位注册，全部 disposer 逆序释放 ────────────────
     var inject = ["remote", "slots", "configForms"];
 
@@ -10024,7 +10044,9 @@ var personaScopeTarget = personaScopeExplicit
       } catch (mainSlotError) { /* main 槽位不可用：静默跳过，详情页入口照常 */ }
       // 宿主缺 main 槽位时不挂侧边栏图标（评审 attempt-1 顺带项）：避免留下
       // 点了没有落点的「记忆」死按钮——侧边栏入口只有面板槽位可用时才有意义。
-      if (workbenchSlotReady) {
+      // #0cf9c4：再叠加 ui.sidebarEntry 开关（默认 false 不注册）；未注册时不产生
+      // disposer、不留空槽位，main 槽位与详情页入口行为不变。
+      if (workbenchSlotReady && readSidebarEntryFlag(ctx)) {
         try {
           var sidebarDisposer = ctx.slots.inject("sidebar.panellist", function () {
             return ctx.slots.register(

@@ -72,12 +72,13 @@ const isPlainRecord = (v) =>
 /** settings 顶层键（未知键拒绝）。基线 14 键与冻结契约 §2 一致；"temperature" 是
  *  0.5 批次 4 · A 线的扩展项（§11.2.6 热度参数 12 项，唯一源头
  *  ../forgetting/params.mjs）——经评审拍板（q-eb62768a0989320f）并入本契约，
- *  属 0.5 批次 4 扩展，非历史 §2 原生键。 */
+ *  属 0.5 批次 4 扩展，非历史 §2 原生键。"ui" 是 #0cf9c4 侧边栏入口开关的
+ *  扩展项（与 config.mjs 的 Config/TOP_LEVEL_KEYS 同步；白名单经评审追加）。 */
 const SETTINGS_KEYS = [
   "mode", "allowActive", "dataRoot", "stateRoot", "rootsSource", "ownerId",
   "defaultPersona", "sessionPersonas", "workspacePersonas",
   "budgets", "semantic", "l2", "organize", "forgetting",
-  "temperature",
+  "temperature", "ui",
 ];
 
 /** 绝对路径校验（不要求目录已存在；越界判定在 validateRoots）。 */
@@ -384,6 +385,27 @@ export function validateControllerSettings(raw) {
     fail("INVALID_INPUT", `settings.temperature invalid: ${error instanceof Error ? error.message : String(error)}`, {});
   }
 
+  // #0cf9c4：ui 段（装配期界面开关）——与 config.mjs normalizeUi 同口径：缺省
+  // {sidebarEntry:false}，段内未知键 / 非布尔 fail-closed；直构 settings 也挡得住。
+  let ui;
+  if (raw.ui === undefined) {
+    ui = { sidebarEntry: false };
+  } else {
+    if (!isPlainRecord(raw.ui)) {
+      fail("INVALID_INPUT", "settings.ui must be a plain object", {});
+    }
+    for (const key of Object.keys(raw.ui)) {
+      if (key !== "sidebarEntry") {
+        fail("INVALID_INPUT", `settings.ui has unknown property "${key}"`, { key });
+      }
+    }
+    const sidebarEntry = raw.ui.sidebarEntry === undefined ? false : raw.ui.sidebarEntry;
+    if (typeof sidebarEntry !== "boolean") {
+      fail("INVALID_INPUT", "settings.ui.sidebarEntry must be a boolean", {});
+    }
+    ui = { sidebarEntry };
+  }
+
   return Object.freeze({
     mode,
     allowActive,
@@ -400,6 +422,7 @@ export function validateControllerSettings(raw) {
     organize: Object.freeze(organize),
     forgetting: Object.freeze(forgetting),
     temperature,
+    ui: Object.freeze(ui),
   });
 }
 
