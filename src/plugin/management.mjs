@@ -32,7 +32,7 @@ import {
   assertProposalCoversTopics,
 } from "../organize/onboarding.mjs";
 import { digestPlan as organizeDigestPlan, createOrganizerExecutor } from "../organize/executor.mjs";
-import { analyzeForgetting } from "../forgetting/decay.mjs";
+import { analyzeForgetting, normalizeForgetPolicy } from "../forgetting/decay.mjs";
 import { createForgetExecutor } from "../forgetting/executor.mjs";
 import { renderL1 } from "../core/render.mjs";
 import { validateManagementPayload } from "./protocol.mjs";
@@ -1402,12 +1402,40 @@ export function createManagement(deps) {
           }
         } else {
           requireModule("forgetting");
+          // 债 A（#2e0661）· 计划过期前置诊断：下方执行器以「现读 policy」装配，
+          // 而执行器要求 plan.policy 与 factory 规范 policy 精确相等
+          // （forgetting/executor.mjs validateArchivePlan）。设置若在 analyze 之后、
+          // 执行之前被改过，旧计划会撞执行器的 E_INVALID_INPUT「plan.policy 与
+          // 执行器 factory 的规范 policy 不一致」——用户看不出这是「计划过期」。
+          // 这里在执行前显式逐字段比较：live 侧先过 normalizeForgetPolicy（幂等——
+          // settings 校验 / liveForgetting 热读已规范化，与执行器 normalizeTrustedPolicy
+          // 同规则；analyzeForgetting 落库的 plan.policy 恒为规范化三字段），不一致即
+          // 抛结构化错误，plan 保持未执行。执行器的精确相等检查保留（纵深防御），
+          // 此处只提前给可读诊断、不替代它。
+          const livePolicy = normalizeForgetPolicy(currentLiveForgetting().policy);
+          const planPolicy = entry.plan?.policy;
+          if (
+            planPolicy?.baseHalfLifeDays !== livePolicy.baseHalfLifeDays
+            || planPolicy?.maxHalfLifeDays !== livePolicy.maxHalfLifeDays
+            || planPolicy?.archiveScore !== livePolicy.archiveScore
+          ) {
+            fail("REVISION_CONFLICT", "计划创建后 policy 已变更，需重新分析", {
+              planId: payload.planId,
+              planPolicy,
+              livePolicy,
+            });
+          }
           const executor = createForgetExecutor({
             store: resources.sparkStore,
             scopeId: scope.scopeId,
             authorize,
             now: nowIso,
-            policy: currentLiveForgetting().policy,
+            // R2（review-rework a1）：传上方已逐字段比较过的 livePolicy 快照，不再
+            // 二次 currentLiveForgetting()——两次独立热读之间有微窗口，恰在该窗口
+            // 变更 policy 时仍会绕过新诊断、落执行器 INVALID_INPUT。快照即比较依据，
+            // 执行器侧 normalizeTrustedPolicy（与 normalizeForgetPolicy 同规则）对其
+            // 幂等，factory 规范值与比较值恒一致。
+            policy: livePolicy,
           });
           result = await executor.execute(entry.plan, { operationId: payload.operationId });
         }

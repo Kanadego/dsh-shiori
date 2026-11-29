@@ -369,6 +369,191 @@ test("forgetting 全链：90 天 ephemeral 入选（默认 30/240/.25、>=60 天
   await controller.stop();
 });
 
+// 债 #2e0661：analyze 之后、执行之前热改 policy（面板保存语义：volatile 引用
+// 就地更新、不重载插件），旧计划在 executePlan 必须抛管理层的结构化错误——
+// message 明确写「计划创建后 policy 已变更，需重新分析」，details 带计划落库的
+// planPolicy 与现读的 livePolicy 两份；plan 保持未执行（恢复 policy 后同一计划
+// 直接执行成功、未撞 already-executed 硬闸，即证明 drift 抛错时从未落账）。
+// 执行器的精确相等检查保留为纵深防御：本用例断言管理层的错误先行
+// （code=REVISION_CONFLICT，而非执行器 validateArchivePlan 的 INVALID_INPUT）。
+// 变异验红：删掉 executePlan forgetting 分支里的 policy 逐字段比较 → 本用例
+// 在第一段 executePlan 处必红（拿到的是执行器 INVALID_INPUT，code/文案/
+// details 形状全对不上）。
+test("债 #2e0661：analyze 后 policy 变更 → executePlan 抛结构化错误（details 带 planPolicy/livePolicy）且 plan 未执行；恢复 policy 后正常执行", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori-p5-mgmt-drift-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const future = new Date(Date.now() + 90 * 24 * 3600 * 1000);
+  const POLICY_A = { baseHalfLifeDays: 30, maxHalfLifeDays: 240, archiveScore: 0.25 };
+  const POLICY_B = { baseHalfLifeDays: 45, maxHalfLifeDays: 240, archiveScore: 0.3 };
+  // forgetting 热读引用（与 controller.test.mjs 的 forgetting 热读用例同款形态）。
+  let liveForgettingValue = { enabled: true, autoMode: "suggest", policy: POLICY_A };
+  const forgettingRef = {
+    get: () => liveForgettingValue,
+    set: (next) => { liveForgettingValue = next; },
+  };
+  const bindings = fakeBindingsFactory();
+  const controller = await createShioriPluginController(fakeCtx(), {
+    mode: "active", allowActive: true,
+    dataRoot: path.join(base, "data"), stateRoot: path.join(base, "state"),
+    ownerId: "local", defaultPersona: "amber",
+    organize: { enabled: true },
+    forgetting: { enabled: true },
+    liveRefs: { forgetting: forgettingRef },
+  }, { bindings, now: () => future, testSeam: { nowIso: () => future.toISOString() } });
+  await controller.start();
+  const trusted = { session: { id: "s-panel" }, source: "panel-rpc" };
+  await controller.management.executeTool(trusted, {
+    name: "spark_save",
+    args: { title: "旧临时", content: "临时 workaround。", triggers: ["旧临时词"], vitality: "ephemeral" },
+  });
+
+  // ① analyze 生成计划（此刻 policy = A）。
+  const analyzed = await controller.management.analyze(trusted, { kind: "forgetting", operationId: "fg-drift-an" });
+  assert.equal(analyzed.analysis.candidates, 1);
+  const planSummary = analyzed.plans.find((p) => p.kind === "forgetting");
+  assert.ok(planSummary, "analyze 必须产出 forgetting 计划");
+
+  // analyze 之后、执行之前热改 policy（A → B）。
+  forgettingRef.set({ enabled: true, autoMode: "suggest", policy: POLICY_B });
+
+  // executePlan 必须抛管理层的结构化错误（不是执行器的 E_INVALID_INPUT 文案）。
+  let driftError = null;
+  try {
+    await controller.management.executePlan(trusted, {
+      planId: planSummary.planId, planDigest: planSummary.planDigest,
+      operationId: "fg-drift-ex1", confirmed: true,
+    });
+  } catch (error) {
+    driftError = error;
+  }
+  assert.ok(driftError !== null, "policy 漂移后 executePlan 必须抛错（不得静默执行）");
+  assert.equal(driftError.code, "REVISION_CONFLICT");
+  assert.ok(driftError.message.includes("计划创建后 policy 已变更，需重新分析"),
+    `message 必须写明计划过期，实际：${driftError.message}`);
+  assert.equal(driftError.details?.planId, planSummary.planId);
+  assert.deepEqual(driftError.details?.planPolicy, POLICY_A, "details.planPolicy 必须是计划落库的那份 policy");
+  assert.deepEqual(driftError.details?.livePolicy, POLICY_B, "details.livePolicy 必须是现读的那份 policy");
+
+  // planStore 记录仍未执行：drift 拒绝后同计划仍可 preview（executed=true 会被
+  // previewPlan 的 already-executed 硬闸拒掉）。
+  const stillOpen = await controller.management.previewPlan(trusted, { kind: "forgetting", planId: planSummary.planId });
+  assert.equal(stillOpen.planDigest, planSummary.planDigest);
+
+  // ② 恢复 policy（B → A）：同一计划不经重新 analyze 直接执行成功——正向路径
+  // 不退化，且证明 drift 抛错时 plan 确实未执行（若已执行，这里必撞
+  // already-executed REVISION_CONFLICT）。
+  forgettingRef.set({ enabled: true, autoMode: "suggest", policy: POLICY_A });
+  const executed = await controller.management.executePlan(trusted, {
+    planId: planSummary.planId, planDigest: planSummary.planDigest,
+    operationId: "fg-drift-ex2", confirmed: true,
+  });
+  assert.ok(executed.result);
+  const cold = await controller.management.executeTool(trusted, {
+    name: "memory_search", args: { query: "临时", includeArchived: true },
+  });
+  assert.ok(cold.matches.some((m) => m.state === "archived"), "恢复 policy 后执行必须真实归档");
+  await controller.stop();
+});
+
+// R1（review-rework a1）：单字段漂移子用例公共场景。从同一基线
+// {baseHalfLifeDays:30, maxHalfLifeDays:240, archiveScore:0.25} 出发，changedPolicy
+// 只允许改一个字段；全流程断言与 A1 同口径：REVISION_CONFLICT + message 指定文案
+// + details 带 planPolicy/livePolicy 两份 + plan 未执行（previewPlan 仍可预览、
+// 恢复 policy 后同计划不经重新 analyze 直接执行成功并真实归档）。
+// 三条子用例改动字段互不重叠，合起来钉住「三字段都参与比较」：只比其中任意
+// 一个字段的变异实现，会让「改的是其它字段」的用例拿不到管理层错误（落到执行器
+// INVALID_INPUT）而变红——A2（只比 archiveScore）/A2c（只比 baseHalfLifeDays）
+// 在本组用例下必红，A1 单独不再承担变异敏感性。
+async function expectSingleFieldDriftRejected(t, { opPrefix, changedPolicy }) {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori-p5-mgmt-drift1-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const future = new Date(Date.now() + 90 * 24 * 3600 * 1000);
+  const POLICY_A = { baseHalfLifeDays: 30, maxHalfLifeDays: 240, archiveScore: 0.25 };
+  let liveForgettingValue = { enabled: true, autoMode: "suggest", policy: POLICY_A };
+  const forgettingRef = {
+    get: () => liveForgettingValue,
+    set: (next) => { liveForgettingValue = next; },
+  };
+  const bindings = fakeBindingsFactory();
+  const controller = await createShioriPluginController(fakeCtx(), {
+    mode: "active", allowActive: true,
+    dataRoot: path.join(base, "data"), stateRoot: path.join(base, "state"),
+    ownerId: "local", defaultPersona: "amber",
+    organize: { enabled: true },
+    forgetting: { enabled: true },
+    liveRefs: { forgetting: forgettingRef },
+  }, { bindings, now: () => future, testSeam: { nowIso: () => future.toISOString() } });
+  await controller.start();
+  const trusted = { session: { id: "s-panel" }, source: "panel-rpc" };
+  await controller.management.executeTool(trusted, {
+    name: "spark_save",
+    args: { title: "旧临时", content: "临时 workaround。", triggers: ["旧临时词"], vitality: "ephemeral" },
+  });
+  const analyzed = await controller.management.analyze(trusted, { kind: "forgetting", operationId: `${opPrefix}-an` });
+  assert.equal(analyzed.analysis.candidates, 1);
+  const planSummary = analyzed.plans.find((p) => p.kind === "forgetting");
+  assert.ok(planSummary, "analyze 必须产出 forgetting 计划");
+
+  // 只改一个字段。
+  forgettingRef.set({ enabled: true, autoMode: "suggest", policy: changedPolicy });
+
+  let driftError = null;
+  try {
+    await controller.management.executePlan(trusted, {
+      planId: planSummary.planId, planDigest: planSummary.planDigest,
+      operationId: `${opPrefix}-ex1`, confirmed: true,
+    });
+  } catch (error) {
+    driftError = error;
+  }
+  assert.ok(driftError !== null, "单字段漂移后 executePlan 必须抛错（不得静默执行）");
+  assert.equal(driftError.code, "REVISION_CONFLICT",
+    "必须抛管理层 REVISION_CONFLICT；若拿到执行器 INVALID_INPUT，说明比较漏了该字段");
+  assert.ok(driftError.message.includes("计划创建后 policy 已变更，需重新分析"),
+    `message 必须写明计划过期，实际：${driftError.message}`);
+  assert.equal(driftError.details?.planId, planSummary.planId);
+  assert.deepEqual(driftError.details?.planPolicy, POLICY_A, "details.planPolicy 必须是计划落库的那份 policy");
+  assert.deepEqual(driftError.details?.livePolicy, changedPolicy, "details.livePolicy 必须是现读的那份 policy");
+
+  // planStore 记录仍未执行：drift 拒绝后同计划仍可 preview。
+  const stillOpen = await controller.management.previewPlan(trusted, { kind: "forgetting", planId: planSummary.planId });
+  assert.equal(stillOpen.planDigest, planSummary.planDigest);
+
+  // 恢复 policy：同一计划不经重新 analyze 直接执行成功并真实归档。
+  forgettingRef.set({ enabled: true, autoMode: "suggest", policy: POLICY_A });
+  const executed = await controller.management.executePlan(trusted, {
+    planId: planSummary.planId, planDigest: planSummary.planDigest,
+    operationId: `${opPrefix}-ex2`, confirmed: true,
+  });
+  assert.ok(executed.result);
+  const cold = await controller.management.executeTool(trusted, {
+    name: "memory_search", args: { query: "临时", includeArchived: true },
+  });
+  assert.ok(cold.matches.some((m) => m.state === "archived"), "恢复 policy 后执行必须真实归档");
+  await controller.stop();
+}
+
+test("债 #2e0661/R1：单字段漂移 base 30→45 → executePlan 抛 REVISION_CONFLICT 且 plan 未执行", async (t) => {
+  await expectSingleFieldDriftRejected(t, {
+    opPrefix: "fg-drift-base",
+    changedPolicy: { baseHalfLifeDays: 45, maxHalfLifeDays: 240, archiveScore: 0.25 },
+  });
+});
+
+test("债 #2e0661/R1：单字段漂移 max 240→480 → executePlan 抛 REVISION_CONFLICT 且 plan 未执行", async (t) => {
+  await expectSingleFieldDriftRejected(t, {
+    opPrefix: "fg-drift-max",
+    changedPolicy: { baseHalfLifeDays: 30, maxHalfLifeDays: 480, archiveScore: 0.25 },
+  });
+});
+
+test("债 #2e0661/R1：单字段漂移 archiveScore 0.25→0.3 → executePlan 抛 REVISION_CONFLICT 且 plan 未执行", async (t) => {
+  await expectSingleFieldDriftRejected(t, {
+    opPrefix: "fg-drift-score",
+    changedPolicy: { baseHalfLifeDays: 30, maxHalfLifeDays: 240, archiveScore: 0.3 },
+  });
+});
+
 test("模块开关：organize/forgetting disabled → analyze UNSUPPORTED；冷搜不受开关影响", async (t) => {
   const base = await mkdtemp(path.join(tmpdir(), "shiori-p5-mgmt2-"));
   t.after(() => rm(base, { recursive: true, force: true }));
@@ -3195,27 +3380,44 @@ test("auto RPC：模块开关关闭时四个方法一律 UNSUPPORTED（requireMo
 //    为止——无缺省值的回塞（如 createManagement(deps, readdirImpl)）length
 //    1→2 本断言必红；但带缺省值的尾部追加（如 createManagement(deps,
 //    readdirImpl = fsp.readdir)）不改 length，由下面 ② 的参数表断言负责覆盖。
-// ② 参数表源码断言——对 toString() 取第一个 "(" 到**按括号配平**找到的匹配
-//    ")" 之间的参数串（不用 indexOf(")")：缺省值里可能含括号），把连续空白
-//    压成单空格后逐字 equal。任何位置参数回塞——带不带缺省值、追加在尾部
-//    还是插在中部——都改变参数串，必红。
+// ② 参数表源码断言——取参数源第一个 "(" 到**按括号配平**找到的匹配 ")"
+//    之间的参数串（不用 indexOf(")")：缺省值里可能含括号），经三步归一化
+//    （债 #d88507：prettier 会把签名格式化成多行带尾逗号、或参数里带注释，
+//    旧口径「只压空白」对这类形状假红）后逐字 equal：
+//      a. 去块注释与行注释（注释可能藏在尾逗号之后、或本身含逗号/括号，必须先去）；
+//      b. 去尾逗号（只削串尾锚定的那一个 /,\s*$/，参数间分隔逗号原样保留）；
+//      c. 压缩空白。
+//    任何位置参数回塞——带不带缺省值、追加在尾部还是插在中部——都改变归一化
+//    参数串，必红（判别力不弱化，断言目标仍是 "deps"）。
+//    已知局限（如实口径，不改变判别方向）：参数串里的字符串字面量若内嵌
+//    "//" 或 "/*" 会被当注释削掉——削注后参数串仍 ≠ "deps"（新增参数必红），
+//    只影响报错文案精度，不产生假绿。
 // 属性级盲区（两层断言都管不到）：以可选「属性」形式塞回 deps 顶层的注入不
 // 改签名，该路径由 management.mjs 内 testSeam 的源码注释（该入口仅供测试
 // 注入，生产构造不得传）与评审把守——收口单的目标是把注入从「签名」上摘掉，
 // 属性级回塞属于回归评审范畴。
-function createManagementParamList() {
-  const src = createManagement.toString();
+function createManagementParamList(src = createManagement.toString()) {
   const open = src.indexOf("(");
-  if (open < 0) throw new Error("R4 守卫：createManagement.toString() 中找不到参数表起点 \"(\"");
+  if (open < 0) throw new Error("R4 守卫：函数源码中找不到参数表起点 \"(\"");
   let depth = 0;
   for (let i = open; i < src.length; i++) {
     if (src[i] === "(") depth += 1;
     else if (src[i] === ")") {
       depth -= 1;
-      if (depth === 0) return src.slice(open + 1, i).replace(/\s+/g, " ").trim();
+      if (depth === 0) {
+        // 债 #d88507 三步归一化：去注释 → 去尾逗号 → 压缩空白（顺序不可换：
+        // 注释可能含逗号/括号、也可能盖在尾逗号之后，先去注释尾逗号判定才落在
+        // 真实代码上）。
+        return src.slice(open + 1, i)
+          .replace(/\/\*[\s\S]*?\*\//g, " ")
+          .replace(/\/\/[^\n]*/g, " ")
+          .replace(/,\s*$/, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
     }
   }
-  throw new Error("R4 守卫：createManagement.toString() 参数表括号不配平");
+  throw new Error("R4 守卫：函数源码参数表括号不配平");
 }
 
 test("债S3 R4 守卫：createManagement 生产签名为 (deps) 单参（fn.length === 1），测试注入一律走 deps.testSeam", () => {
@@ -3229,4 +3431,37 @@ test("债S3 R4 守卫：createManagement 生产签名为 (deps) 单参（fn.leng
     "createManagement 生产参数表被改动：签名新增了参数（疑似把测试注入塞回签名，"
     + "含带缺省值的尾部追加）。注入必须走 deps.testSeam 测试缝对象（该入口仅供"
     + "测试注入，生产构造不得传）。");
+});
+
+// 债 #d88507：R4 归一化升级判据（去注释 → 去尾逗号 → 压缩空白）。prettier 把
+// 签名格式化成多行带尾逗号、或参数里带注释时不再假红；判别力不弱化——新增
+// 任何位置参数（含带缺省值的尾部追加）仍必红。
+// 变异验红：删掉「去尾逗号」那一步 → 下面多行尾逗号用例必红（归一化串变
+// "deps," ≠ "deps"）；删掉「去注释」那一步 → 行/块注释用例同理必红。
+test("债 #d88507 R4 归一化升级：多行/尾逗号/注释形状不假红，追加位置参数仍必红", () => {
+  // prettier 多行 + 尾逗号 + 行注释 + 块注释：必须仍等于 "deps"（旧口径假红）。
+  const prettierShape = [
+    "function createManagement(",
+    "  deps, // 依赖注入面（含 testSeam 测试缝）",
+    "  /* 该入口仅供测试注入，生产构造不得传 */",
+    ") {}",
+  ].join("\n");
+  assert.equal(createManagementParamList(prettierShape), "deps",
+    "多行带尾逗号带注释的签名形状被误判为参数改动 → 假红（归一化缺去注释/去尾逗号）");
+  // 单行 + 参数尾块注释：同口径不假红。
+  assert.equal(
+    createManagementParamList("function createManagement(deps /* deps 注入面 */) {}"),
+    "deps",
+    "参数内块注释被误判为参数改动 → 假红",
+  );
+  // 判别力：deps 后追加带缺省值的位置参数仍必红（去尾逗号只削串尾那一个，
+  // 参数间分隔逗号原样保留）。
+  const injected = [
+    "function createManagement(",
+    "  deps,",
+    "  readdirImpl = fsp.readdir,",
+    ") {}",
+  ].join("\n");
+  assert.notEqual(createManagementParamList(injected), "deps",
+    "deps 后追加 readdirImpl = fsp.readdir 必须仍判红（判别力不得弱化）");
 });
