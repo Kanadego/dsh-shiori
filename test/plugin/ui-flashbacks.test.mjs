@@ -239,6 +239,32 @@ test("F2 面板：最近命中每页 5 条，页码边界（上一页/下一页/
   assert.equal(text.includes("卡0"), false, "末页不渲染第 1 页的卡片");
 });
 
+// 0.5-13-4 等价复核补钉：既有 fixture 的 hitCount 与 lastHitAt 同序，
+// 「hitCount 优先」的变异会全绿；这里让两者相悖，钉死主排序键是 lastHitAt。
+test("F2 面板：最近命中主排序键为 lastHitAt（高命中旧卡排后，无时间者压尾）", async () => {
+  const host = makeStatefulReact();
+  const sectionTree = await mountSection(host, ["flashbacks", "session-A", "", null, { mode: "active" }]);
+  const tab = findComponent(sectionTree, "FlashbacksTab");
+  const now = Date.now();
+  const nodes = [
+    { id: "s-hi-old", title: "高次旧卡", summary: null, vitality: "evergreen", revision: 1, hitCount: 9, lastHitAt: new Date(now - 2 * DAY_MS).toISOString(), createdAt: null },
+    { id: "s-lo-new", title: "低次新卡", summary: null, vitality: "evergreen", revision: 1, hitCount: 1, lastHitAt: new Date(now - 3600_000).toISOString(), createdAt: null },
+    { id: "s-untimed", title: "无时间高次卡", summary: null, vitality: "ephemeral", revision: 1, hitCount: 7, lastHitAt: null, createdAt: null },
+  ];
+  host.states.length = 0;
+  host.states.push({ scope: "amber", nodes, edges: [], deliveries: [], deliveryStats: { rounds: 0, totalDelivered: 0, uniqueCards: 0 } }, { l2: true }, null);
+  host.cursor.v = 0;
+  const tree = tab.type({ dsh: { call: async () => ({}) }, sessionId: "session-A" });
+  const rowTexts = flattenVNode(tree)
+    .filter((n) => n.props && n.props["data-role"] === "flashback-hit-row")
+    .map((n) => collectText(n));
+  assert.equal(rowTexts.length, 3, "三张命中卡同页");
+  assert.ok(collectText(tree).includes("最近命中（3 张）"), "分组计数");
+  assert.ok(rowTexts[0].includes("低次新卡"), "首位给 lastHitAt 最新的卡（hitCount 仅 1）");
+  assert.ok(rowTexts[1].includes("高次旧卡"), "hitCount 9 但命中更早 → 第二位（主键是 lastHitAt）");
+  assert.ok(rowTexts[2].includes("无时间高次卡"), "无 lastHitAt 者压尾（即便 hitCount 7）");
+});
+
 // 0.5-13-4：合并页（闪回 = 图谱 + 命中）与图谱 460 画布 / 适应画布按钮。
 test("F2 合并页：图谱 460 画布 + 适应画布按钮；同页同时渲染图谱与最近命中", async () => {
   const host = makeStatefulReact();
