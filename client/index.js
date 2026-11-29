@@ -7791,7 +7791,8 @@ window.__ModuleLoader__.load({
       // 不覆盖缓存命中后的 effect 路径，不影响既有冻结用例。）
       var skipLoadOnceRef = useRef(false);
       // 0.5-13-4：温度审计 + 整理执行记录合并时间线（审计从设置页迁来）。
-      // 两者都是 scope 绑定的有界列表；任一失败整段静默隐藏（不影响 journal 主列表）。
+      // 两者都是 scope 绑定的有界列表；加载失败渲染「审计暂不可读」错误行，
+      // 不整段静默隐藏（#46e4bd），也不影响 journal 主列表。
       var orgStreamState = useState(null); // null | {audit, runs, error}
       var orgStream = orgStreamState[0];
       var setOrgStream = orgStreamState[1];
@@ -8012,7 +8013,11 @@ window.__ModuleLoader__.load({
           }, busy ? "刷新中…" : "刷新"),
           h("span", { className: "dshi_hint" }, "每次记忆改动一行：时间、动作、来源与涉及对象，最新的在最上面。")),
         ErrorBox(error),
-        orgEntries.length > 0
+        // 卡片条件含 error 分支（#46e4bd）：loadOrgStream reject 时 audit/runs 均
+        // 为空、orgEntries 必为空——若只按条数开卡，错误行会随整卡静默消失，
+        // 用户只能看到「没有记录」，分不清没数据还是读失败。
+        // （orgEntries 非空必蕴涵 orgStream 非空，见上方合并逻辑；条件不涉分页。）
+        (orgEntries.length > 0 || (orgStream !== null && orgStream.error))
           ? h("div", { className: "dshi_card", "data-role": "timeline-org-stream" },
               h("div", { className: "dshi_row" },
                 h("span", { className: "dshi_cardTitle" }, "整理执行与设置审计（" + orgEntries.length + " 条）")),
@@ -9283,11 +9288,14 @@ var personaScopeTarget = personaScopeExplicit
                     onSessionUnavailable: noteSessionUnavailable,
                     onJump: jumpFromTimeline,
                     // 最近变更页的「整理执行 + 设置审计」合并流：由壳层加载后注入，
-                    // 保持 TimelineTab 直挂测试零额外 RPC。
+                    // 保持 TimelineTab 直挂测试零额外 RPC。任一审计 RPC 失败必须
+                    // 原样 reject——消费端把 rejection 渲染成「审计暂不可读」错误行
+                    //（#46e4bd：不再 catch 吞错成 null，那会让失败区块静默消失，
+                    // 用户分不清「没数据」还是「读失败」）。
                     loadOrgStream: function (sid) {
                       return Promise.all([
-                        props.dsh.call("getTemperatureSettings", sid, {}).catch(function () { return null; }),
-                        props.dsh.call("getAutoStatus", sid, {}).catch(function () { return null; })
+                        props.dsh.call("getTemperatureSettings", sid, {}),
+                        props.dsh.call("getAutoStatus", sid, {})
                       ]);
                     }
                   }) : null));

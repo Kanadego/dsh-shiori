@@ -324,6 +324,61 @@ test("U8 tab 别名：status/memory/graph 旧 id 仍挂载对应页（概览 / �
 });
 
 // ---------------------------------------------------------------------------
+// e) 壳层注入 loadOrgStream：审计 RPC 失败必须 reject（#46e4bd，不再吞错成 null）
+//    变异验红：把 .catch(() => null) 加回壳层两处 RPC 调用 → 本用例 ①② 红。
+// ---------------------------------------------------------------------------
+
+test("U8 壳层注入 loadOrgStream：任一审计 RPC 失败 → reject；双双成功 → resolve 两份 DTO", async () => {
+  let tempOk = true;
+  let autoOk = true;
+  const { render, cleanup } = await mountSectionStateful(
+    s4PanelPreset({ tab: "timeline" }),
+    {
+      namespace: {
+        getTemperatureSettings: async () => {
+          if (!tempOk) return { ok: false, error: { code: "shiori/rpc", message: "温度设置读取失败" } };
+          return { ok: true, value: { audit: [{ at: "2026-11-01T10:00:00.000Z", param: "spark.maxChars", from: 600, to: 500 }] } };
+        },
+        getAutoStatus: async () => {
+          if (!autoOk) return { ok: false, error: { code: "shiori/auto", message: "整理状态读取失败" } };
+          return { ok: true, value: { lastRuns: [{ runId: "run-1", at: "2026-11-01T11:00:00.000Z" }] } };
+        },
+      },
+    });
+  try {
+    // timeline tab 经真实壳层渲染（tab=timeline + modeStatus active）→ 拿到注入的
+    // loadOrgStream（stub react 不执行组件函数，vnode props 即壳层注入原样）。
+    const tabVNode = flattenVNode(render())
+      .find((n) => typeof n.type === "function" && n.type.name === "TimelineTab");
+    assert.ok(tabVNode, "timeline tab 经真实壳层渲染");
+    const loadOrgStream = tabVNode.props.loadOrgStream;
+    assert.equal(typeof loadOrgStream, "function", "壳层给 TimelineTab 注入了 loadOrgStream");
+    // ① getTemperatureSettings 失败（宿主 ok:false 信封 → buildApi 抛错）→ 整条
+    //    reject。旧实现 catch 吞成 [null, dto] 后 resolve，变异下本断言必红。
+    tempOk = false;
+    await assert.rejects(
+      loadOrgStream("session-A"),
+      (e) => e instanceof Error && e.code === "shiori/rpc",
+      "getTemperatureSettings 失败 → reject（不是 resolve null）");
+    // ② getAutoStatus 失败 → 同样整条 reject。
+    tempOk = true;
+    autoOk = false;
+    await assert.rejects(
+      loadOrgStream("session-A"),
+      (e) => e instanceof Error && e.code === "shiori/auto",
+      "getAutoStatus 失败 → reject");
+    // ③ 双双成功 → resolve [tempDto, autoDto]（防「修成永远 reject」的过头变异）。
+    autoOk = true;
+    const results = await loadOrgStream("session-A");
+    assert.ok(Array.isArray(results) && results.length === 2, "成功时 resolve [tempDto, autoDto]");
+    assert.ok(Array.isArray(results[0].audit) && results[0].audit.length === 1, "温度审计 DTO 原样透传");
+    assert.ok(Array.isArray(results[1].lastRuns) && results[1].lastRuns.length === 1, "整理执行 DTO 原样透传");
+  } finally {
+    await cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // b) toast 三态 + 自动消失（假定时器）+ 手动关闭 + 卸载清理
 // ---------------------------------------------------------------------------
 
@@ -755,6 +810,8 @@ async function mountSectionStateful(panelPreset, wiring = {}) {
     },
     executeTool: async () => ({ ok: true, value: {} }),
   };
+  // wiring.namespace：追加 remote.shiori 方法 stub（既有用例不传 → 老路径零变化）。
+  if (wiring.namespace) Object.assign(shioriNamespace, wiring.namespace);
   const ctx = {
     remote: { $mount: async () => async () => {} },
     slots: {

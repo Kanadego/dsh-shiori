@@ -101,7 +101,7 @@ async function mountTimelineTab() {
     // offset / error / busy 用初始值（stub useState 首读时落 states[10..12]）
     host.cursor.v = PANEL_STATES;
     host.runEffects.v = true; // 只收集 TimelineTab 自己的 effect，由测试手动运行
-    const tree = timelineTab.type({ dsh, sessionId: "session-A", onJump: extra.onJump });
+    const tree = timelineTab.type({ dsh, sessionId: "session-A", onJump: extra.onJump, loadOrgStream: extra.loadOrgStream });
     host.runEffects.v = false;
     return tree;
   };
@@ -469,4 +469,30 @@ test("F4 空批回退：回退链不把空批/已判空批次写入批缓存（�
   tree = renderTab(dsh, host.states[PANEL_STATES]);
   assert.equal(countTimelineItems(tree), 1, "回退落地批20 非空");
   assert.equal(host.states[PANEL_STATES + 1], 20, "offset 同步为落地批 20");
+});
+
+// ---------------------------------------------------------------------------
+// g) 审计流失败可见（#46e4bd）：loadOrgStream reject → 渲染
+//    data-role=temperature-audit-error（「审计暂不可读」），主列表为空也可见——
+//    reject 时 audit/runs 均为空、orgEntries 必为空，若只按条数开卡，错误行会
+//    随整卡静默消失，用户只看到「没有记录」分不清没数据还是读失败。
+//    本节用例注入 reject 桩直测消费端；壳层 catch 吞错的变异由 ui-shell 的
+//    「壳层注入 loadOrgStream：任一审计 RPC 失败 → reject」用例验红。
+// ---------------------------------------------------------------------------
+
+test("F4 审计流：loadOrgStream reject → 渲染「审计暂不可读」错误行；主列表为空也可见（不整段静默消失）", async () => {
+  const { host, renderTab, runTabEffects } = await mountTimelineTab();
+  const dsh = { call: async () => pageDto() }; // 主列表空 = 用户「只看到没有记录」的原始场景
+  const boom = Object.assign(new Error("RPC 载具失败"), { code: "shiori/carrier" });
+  const loadOrgStream = async () => { throw boom; };
+  let tree = renderTab(dsh, undefined, { loadOrgStream });
+  await runTabEffects(); // 首屏两个 effect：load(offset=0) + loadOrgStream()（后者 reject）
+  await flush();
+  tree = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream });
+  const errRow = flattenVNode(tree)
+    .find((n) => n.props && n.props["data-role"] === "temperature-audit-error");
+  assert.ok(errRow, "reject → 审计错误行渲染（orgEntries 为空也不整段静默消失）");
+  const rowText = collectText(errRow);
+  assert.ok(rowText.includes("审计暂不可读"), "文案含「审计暂不可读」");
+  assert.ok(rowText.includes("RPC 载具失败"), "错误 message 原样透出（读失败 ≠ 没数据）");
 });
