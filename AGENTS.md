@@ -7,7 +7,7 @@
 
 ## 1. What This Project Is
 
-`dsh-shiori` is a four-layer long-term memory plugin for **DeepSeek Harness (DSH)** (`>=0.2.1-rc.2 <0.3.0`, Node `>=24`, pure ESM JavaScript `.mjs`):
+`dsh-shiori` is a four-layer long-term memory plugin for **DeepSeek Harness (DSH)** (`>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0`; the second range is required because semver excludes prereleases unless the comparator set carries the same version tuple, Node `>=24`, pure ESM JavaScript `.mjs`):
 
 | Layer | Name | Prompt Injection Behavior | Storage under `dataRoot/<scope>/` |
 |---|---|---|---|

@@ -38,6 +38,53 @@ import {
 const WORKQ = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const pkg = JSON.parse(readFileSync(join(WORKQ, "package.json"), "utf8"));
 
+// #c83851：version 等值判据的期望值来源。`docs/releases/` 的文件名就是发版号，
+// 发版时「新增 vX.Y.Z.md + 改 package.json」是同一步；任何一边漏改都会让下方用例变红，
+// 因此不需要在测试里再硬编码一份版本数字。
+const RELEASES_DIR = join(WORKQ, "docs", "releases");
+
+function parseReleaseFile(name) {
+  const match = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?\.md$/.exec(name);
+  if (!match) return null;
+  return {
+    version: `${match[1]}.${match[2]}.${match[3]}${match[4] ? `-${match[4]}` : ""}`,
+    nums: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] ? match[4].split(".") : [],
+  };
+}
+
+function comparePrerelease(left, right) {
+  if (left.length === 0 || right.length === 0) return right.length - left.length; // 正式版 > 同号预发布
+  for (let i = 0; i < Math.min(left.length, right.length); i += 1) {
+    if (left[i] === right[i]) continue;
+    const leftNumeric = /^\d+$/.test(left[i]);
+    const rightNumeric = /^\d+$/.test(right[i]);
+    if (leftNumeric && rightNumeric) return Number(left[i]) - Number(right[i]);
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    return left[i] < right[i] ? -1 : 1;
+  }
+  return left.length - right.length;
+}
+
+function compareReleaseVersions(left, right) {
+  for (let i = 0; i < 3; i += 1) if (left.nums[i] !== right.nums[i]) return left.nums[i] - right.nums[i];
+  return comparePrerelease(left.pre, right.pre);
+}
+
+const latestRelease = existsSync(RELEASES_DIR)
+  ? readdirSync(RELEASES_DIR).map((name) => parseReleaseFile(name)).filter(Boolean).sort(compareReleaseVersions).at(-1) ?? null
+  : null;
+
+test("package.json：version 等于 docs/releases 最新发版记录（#c83851）", () => {
+  assert.ok(latestRelease, "docs/releases must contain at least one vX.Y.Z.md release record (the expected-version source)");
+  assert.equal(pkg.version, latestRelease.version,
+    `package.json version (${pkg.version}) must equal the newest release record docs/releases/v${latestRelease.version}.md; bump both in the same change`);
+  const doc = readFileSync(join(RELEASES_DIR, `v${latestRelease.version}.md`), "utf8");
+  const heading = doc.split(/\r?\n/).find((line) => line.trim() !== "");
+  assert.equal(heading, `# v${latestRelease.version}`,
+    `docs/releases/v${latestRelease.version}.md must lead with "# v${latestRelease.version}"`);
+});
+
 // 树形态判定（R6）：两个跨槽生产文件是否已在树内。owner 合并树 = true。
 const hasPFilesInTree = existsSync(join(WORKQ, "src", "plugin", "controller.mjs"))
   && existsSync(join(WORKQ, "src", "plugin", "protocol.mjs"));
@@ -71,7 +118,8 @@ const pSubmission = findLatestPSubmission();
 
 test("package.json：包名/版本/license 如实标注（公开发布态）", () => {
   assert.equal(pkg.name, "dsh-shiori");
-  // 版本号以 package.json 为真源，这里只校验 semver 形状（发版不用再改测试；允许 -beta.N 这类预发布后缀）
+  // 这里只校验 semver 形状（允许 -beta.N 这类预发布后缀）；version 的等值判据在下方
+  // #c83851 用例——期望值读自 docs/releases 最新发版记录，不在此硬编码第二份。
   assert.match(pkg.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
   assert.equal(pkg.private, undefined, "publishing requires the private flag to be gone");
   assert.equal(pkg.license, "CC-BY-NC-SA-4.0", "license is CC BY-NC-SA 4.0, matching the LICENSE file");
@@ -84,8 +132,11 @@ test("package.json：包名/版本/license 如实标注（公开发布态）", (
 // 留旧串会自相矛盾）。旧窄范围 ">=0.2.1-rc.2 <0.3.0" 踩 semver 的预发布排除规则
 // （比较器集中没有同 [major,minor,patch] 元组的预发布比较器时，任何预发布版本都不
 // 匹配），实测 satisfies('0.2.2-rc.1', 旧范围) === false，rc 构建被静默排除
-// （DSH contributing.md 明确警告）。|| 右支补 0.2.2 预发布元组；上界用 <0.3.0-0
-// 同时挡住 0.3.0 与其全部预发布（0.3.0-rc.*）。
+// （DSH contributing.md 明确警告）。|| 右支补 0.2.2 预发布元组。
+// 0.3.0 及其预发布（0.3.0-rc.*）仍被拒，但这不归功于上界的 -0：左支比较器组里
+// 没有 [0,3,0] 元组的预发布比较器，按同一条预发布排除规则，0.3.0-* 直接不匹配
+// （实测去掉 -0 并同步改常量后既有用例仍全绿）；右支 <-0 只是显式写出上界，
+// -0 不承担阻挡作用、行为无害，保留它让上界语义一眼可读。
 // 包本身零 dependencies（verify-package 强制 peers only），装包环境不保证有
 // semver：可用则对五组版本做真实 satisfies 判定；不可用则退化为下方
 // 「范围字符串逐字相等」断言（它恒在，两种环境都兜住）。
@@ -113,6 +164,8 @@ test("package.json：dsh peer/engines/compatibility 五处统一复合范围并�
     ["0.2.2-rc.1", true],
     ["0.2.2", true],
     ["0.2.0", false],
+    ["0.3.0-0", false],
+    ["0.3.0-rc.1", false],
     ["0.3.0", false],
   ]) {
     assert.equal(satisfies(version, DSH_RANGE), expected, `satisfies(${version}, dsh range) must be ${expected}`);

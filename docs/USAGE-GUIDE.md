@@ -38,7 +38,7 @@ dsh plugin --profile <名称> add /绝对路径/dsh-shiori-<版本>.tgz
 
 ### 前置条件
 
-- Node `>=24`，DSH `>=0.2.1-rc.2 <0.3.0`，`pnpm` 在 PATH 上（`dsh plugin` 把参数转发给 profile 内的 pnpm）。
+- Node `>=24`，DSH `>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0`（复合串：semver 预发布排除规则要求 0.2.2 预发布单独列比较器），`pnpm` 在 PATH 上（`dsh plugin` 把参数转发给 profile 内的 pnpm）。
 - 与 `dsh-soul-md` **不能同时启用**：两者都提供 `soul_read` / `memory_append` 等 9 个同名工具，宿主的工具唯一提供者校验会直接拒绝。停用其中一个，或换独立 profile。
 
 ### `desktop` profile 的特殊性

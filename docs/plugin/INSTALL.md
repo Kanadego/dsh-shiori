@@ -4,7 +4,7 @@
 
 ## 前置条件
 
-- Node `>=24`，DSH `>=0.2.1-rc.2 <0.3.0`，`pnpm` 在 PATH 上。
+- Node `>=24`，DSH `>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0`（复合串：semver 预发布排除规则要求 0.2.2 预发布单独列比较器），`pnpm` 在 PATH 上。
 - 若同时启用 `dsh-soul-md`：两者提供 9 个同名工具（`soul_read` / `memory_append` 等），宿主「工具唯一提供者」校验会拒绝。先在原 profile 停用 soul-md，或使用独立 profile。
 
 ## 安装（npm）
