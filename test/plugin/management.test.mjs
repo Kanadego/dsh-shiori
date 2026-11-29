@@ -3465,3 +3465,82 @@ test("债 #d88507 R4 归一化升级：多行/尾逗号/注释形状不假红，
   assert.notEqual(createManagementParamList(injected), "deps",
     "deps 后追加 readdirImpl = fsp.readdir 必须仍判红（判别力不得弱化）");
 });
+
+// 债 A（#a2c539）：executePlan 的 TOCTOU 热读计数缝。R2 加固把「已比较过的
+// livePolicy 快照」直接喂 createForgetExecutor，堵住「比较读一次、factory 再读
+// 一次」之间的微窗口（该窗口内变更 policy 会绕过 REVISION_CONFLICT 前置诊断、
+// 落执行器 INVALID_INPUT）。但把 policy: livePolicy 改回二次热读后 79 条用例
+// 仍全绿——加固缺判据。本用例用「热读调用计数」缝钉死读取次数：
+// analyze 之后武装计数（armed），此后每次 currentLiveForgetting() 计一次数，
+// 第 3 次热读（进入时 reads>=2）返回 POLICY_B。固定实现 executePlan 恰好热读
+// 2 次（requireModule 模块闸 1 次 + policy 逐字段比较 1 次），快照直喂执行器，
+// 执行成功、真实归档；「二次热读」变异实现会出现第 3 次热读拿到 POLICY_B，
+// 执行器 factory policy ≠ plan.policy → INVALID_INPUT，两条断言（err === null
+// 与 reads === 2）同时变红。分界数字与探针 D:/AIagent/out/probe-toctou.mjs
+// 实测一致（固定 reads=2 errCode=none；二次热读 reads=3 errCode=INVALID_INPUT）。
+test("债 #a2c539：executePlan 热读次数固定=2（比较后的快照直喂执行器），二次热读变异必红", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori-p5-mgmt-toctou-"));
+  // 清理有界重试（仓内约定，同 controller.test.mjs tempRoots）：并行下 Windows
+  // 后台写句柄未释放时单次 rm 偶发 ENOTEMPTY 记红；fs.rm 内建退避只对
+  // EBUSY/EMFILE/ENFILE/ENOTEMPTY/EPERM 重试，清理不是断言，判据零改动。
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
+  const future = new Date(Date.now() + 90 * 24 * 3600 * 1000);
+  const POLICY_A = { baseHalfLifeDays: 30, maxHalfLifeDays: 240, archiveScore: 0.25 };
+  const POLICY_B = { baseHalfLifeDays: 45, maxHalfLifeDays: 240, archiveScore: 0.3 };
+  let armed = false;
+  let reads = 0;
+  const flipAt = 2;
+  const forgettingRef = {
+    get() {
+      const policy = (!armed || reads < flipAt) ? POLICY_A : POLICY_B;
+      if (armed) reads += 1;
+      return { enabled: true, autoMode: "suggest", policy };
+    },
+    set() {},
+  };
+  const bindings = fakeBindingsFactory();
+  const controller = await createShioriPluginController(fakeCtx(), {
+    mode: "active", allowActive: true,
+    dataRoot: path.join(base, "data"), stateRoot: path.join(base, "state"),
+    ownerId: "local", defaultPersona: "amber",
+    organize: { enabled: true },
+    forgetting: { enabled: true },
+    liveRefs: { forgetting: forgettingRef },
+  }, { bindings, now: () => future, testSeam: { nowIso: () => future.toISOString() } });
+  await controller.start();
+  const trusted = { session: { id: "s-panel" }, source: "panel-rpc" };
+  await controller.management.executeTool(trusted, {
+    name: "spark_save",
+    args: { title: "旧临时", content: "临时 workaround。", triggers: ["旧临时词"], vitality: "ephemeral" },
+  });
+
+  // ① analyze 生成计划（此刻未武装，热读不计数，policy 恒 A）。
+  const analyzed = await controller.management.analyze(trusted, { kind: "forgetting", operationId: "toctou-an" });
+  const planSummary = analyzed.plans.find((p) => p.kind === "forgetting");
+  assert.ok(planSummary, "analyze 必须产出 forgetting 计划");
+
+  // ② 武装计数缝后直接执行：武装期间第 3 次热读才返回 POLICY_B——固定实现
+  // （快照）碰不到它；二次热读变异实现会把它喂进执行器 factory。
+  armed = true;
+  reads = 0;
+  let execError = null;
+  let executed = null;
+  try {
+    executed = await controller.management.executePlan(trusted, {
+      planId: planSummary.planId, planDigest: planSummary.planDigest,
+      operationId: "toctou-ex", confirmed: true,
+    });
+  } catch (error) {
+    execError = error;
+  }
+  assert.equal(execError, null,
+    `快照实现必须执行成功（二次热读变异会拿到第 3 读的 POLICY_B 抛 INVALID_INPUT）：${execError ? `${execError.code} ${execError.message}` : ""}`);
+  assert.equal(reads, 2,
+    `executePlan 热读次数必须固定为 2（requireModule 模块闸 + policy 比较），实际 ${reads}——出现第 3 次热读即「二次热读」变异（TOCTOU 窗口回归）`);
+  assert.ok(executed?.result, "执行返回真实结果");
+  const cold = await controller.management.executeTool(trusted, {
+    name: "memory_search", args: { query: "临时", includeArchived: true },
+  });
+  assert.ok(cold.matches.some((m) => m.state === "archived"), "执行必须真实归档");
+  await controller.stop();
+});

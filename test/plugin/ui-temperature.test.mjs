@@ -19,9 +19,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 
 import { createUiHarness } from "./ui-harness.mjs";
 import { DEFAULT_TEMPERATURE_PARAMS, PARAM_SPECS } from "../../src/forgetting/params.mjs";
+import { createShioriPluginController } from "../../src/plugin/controller.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WORKQ = join(HERE, "..", "..");
@@ -655,5 +658,152 @@ test("最近变更：温度审计与整理执行记录合并成时间流（倒�
     assert.equal(panel.findAll('[data-role="timeline-org-undo"]').length, 1, "审计行不带撤销按钮");
   } finally {
     panel.unmount();
+  }
+});
+
+// ── 0.5 债 B（#c3a542①）：保存 → RPC → 审计条目 → 读取，端到端 ──────────────
+// 上方既有用例全部是 SYNTHETIC：makeDsh 假 RPC 自造审计条目（保存只断言「调过
+// recordTemperatureChange」、时间线只吃静态夹具），设置页审计迁到「最近变更」后，
+// 「保存设置 → 产生审计条目 → 时间线/审计读取拿到该条目」这条真实链路没有端到端
+// 判据。本用例把整条链换成真实实现，除宿主 settings 命名空间（configScope，宿主
+// 侧资产）与 RPC 传输层（dsh.call 直连）外全部真实：
+//   真实 controller（temp 盘根，真实 topic-activity 账本落盘）
+//   + 真实 management RPC（recordTemperatureChange 的 live 逐键比对 / operationId
+//     幂等去重 / 服务端自有账 diff / appendTemperatureAudit 落账全真）
+//   + UI 走真实 client/index.js 保存流程（scope.mutate → 快照确认 → RPC → 刷新）
+//   读取端两端都验：真实 getTemperatureSettings.audit 读回同一条（内容与保存动作
+//   一一对应），并挂真实「最近变更」页（壳层 loadOrgStream → 两个真实 RPC）渲染
+//   出同一条。改坏链路任一环（落账环 / 读取环）本用例必红（变异已验）。
+// 宿主形状的 configScope 与 liveRefs.temperature 热读引用（{ get }）对齐生产接线：
+// 面板 scope.mutate 保存后宿主就地更新引用值、不重载插件（controller.mjs 同款口径）。
+function e2eCtx() {
+  return { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} };
+}
+
+function e2eBindingsFactory() {
+  const factory = () => ({
+    registerSystemSection() { return true; },
+    registerAssembleWaterfall() { return true; },
+    registerPreStep() { return true; },
+    subscribeSessionEvents() { return true; },
+    async registerTool() { return true; },
+    async loadCreateUserMessage() { return (i) => ({ id: "m", role: "user", content: i.content, source: i.source }); },
+    disposeAll() { return { disposed: true, errors: [] }; },
+    get diagnostics() { return { registeredSections: [], registeredTools: [], waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+  factory.registered = { preStep: null, sessionEvents: null, waterfall: null, sections: [], tools: [] };
+  return factory;
+}
+
+test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审计账本落账 → 审计读取与时间线拿到同一条", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "shiori-ui-temp-e2e-"));
+  // 清理有界重试（仓内约定，同 controller.test.mjs tempRoots）：并行下 Windows
+  // 后台写句柄未释放时单次 rm 偶发 ENOTEMPTY 记红；fs.rm 内建退避只对
+  // EBUSY/EMFILE/ENFILE/ENOTEMPTY/EPERM 重试，清理不是断言，判据零改动。
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
+  const future = new Date(Date.now() + 90 * 24 * 3600 * 1000);
+
+  // 宿主侧 settings 命名空间（configScope 真实形状：getSnapshot / mutate(ops)）。
+  const hostSettings = { revision: 1, temperature: clone(DEFAULT_TEMPERATURE_PARAMS) };
+  const hostScope = {
+    getSnapshot: () => ({
+      status: "ready",
+      revision: hostSettings.revision,
+      value: { temperature: clone(hostSettings.temperature) },
+    }),
+    mutate: async (ops) => {
+      for (const op of ops) {
+        if (op.op === "set" && op.path[0] === "temperature") hostSettings.temperature = clone(op.value);
+      }
+      hostSettings.revision += 1;
+      return true;
+    },
+  };
+
+  const controller = await createShioriPluginController(e2eCtx(), {
+    mode: "active", allowActive: true,
+    dataRoot: join(base, "data"), stateRoot: join(base, "state"),
+    ownerId: "local", defaultPersona: "amber",
+    organize: { enabled: true },
+    forgetting: { enabled: true },
+    liveRefs: { temperature: { get: () => hostSettings.temperature } },
+  }, { bindings: e2eBindingsFactory(), now: () => future, testSeam: { nowIso: () => future.toISOString() } });
+  await controller.start();
+
+  // 真实 dsh：call 直连真实 management RPC（panel-rpc 可信上下文），configScope
+  // 给宿主 settings 命名空间。缺方法显式抛错（诊断性，不静默吞）。
+  const rpcCalls = [];
+  const dsh = {
+    call: async (method, sessionId, payload) => {
+      const handler = controller.management[method];
+      if (typeof handler !== "function") {
+        const error = new Error(`e2e dsh: management 没有方法 ${method}（真实链路缺口）`);
+        error.code = "UNSUPPORTED";
+        throw error;
+      }
+      rpcCalls.push({ method, payload: clone(payload ?? {}) });
+      return handler({ session: { id: sessionId }, source: "panel-rpc" }, payload ?? {});
+    },
+    configScope: () => hostScope,
+    listSessions: async () => [{ sessionId: "session-e2e" }],
+  };
+
+  const panel = await mountBudgets(dsh);
+  try {
+    // 表单当前值来自真实服务端 current（装配默认 = DTO 默认值）。
+    assert.equal(inputValue(panel, "coolThreshold"), String(TEMPERATURE_DTO.defaults.coolThreshold),
+      "初始当前值经真实 getTemperatureSettings 读回");
+    assert.ok(panel.change('input[data-temp-input="coolThreshold"]', "30"), "改 coolThreshold=30");
+    // 真实 RPC 是真 fs I/O：SYNTHETIC 用例的缺省 8 轮 flush 不够等它落地，这里加轮。
+    await settle(panel, { rounds: 24 });
+    assert.ok(panel.find('[data-role="temperature-preview"]'), "真实 simulateTemperature 预览出现（空库回放不报错）");
+
+    assert.ok(panel.click('[data-role="temperature-save"]'), "保存可点");
+    await settle(panel, { rounds: 24, advanceMs: 350 });
+
+    // 保存动作：真实 recordTemperatureChange RPC 收到已写入的目标值；保存当刻
+    // 零计划调用（口径与既有用例一致）。
+    const recordCall = rpcCalls.find((call) => call.method === "recordTemperatureChange");
+    assert.ok(recordCall, "保存走真实 recordTemperatureChange RPC");
+    assert.equal(recordCall.payload.params.coolThreshold, 30, "RPC 参数=已写入的目标值");
+    assert.equal(rpcCalls.filter((call) => call.method === "executePlan" || call.method === "listCandidates").length, 0,
+      "保存当刻 executePlan/listCandidates 零调用");
+
+    // 回执端：真实回执 recorded:true（live 比对通过、diff 出 1 项变更）。
+    const saved = panel.textOf('[data-role="temperature-saved"]');
+    assert.ok(saved.includes("已保存并记录审计（1 项变更）"), `真实回执文案，实际：${saved}`);
+    assert.equal(inputValue(panel, "coolThreshold"), "30", "保存后表单经真实刷新显示新值");
+
+    // 审计读取端：从真实账本读回这条条目，内容与保存动作一一对应。
+    const dto = await controller.management.getTemperatureSettings(
+      { session: { id: "session-e2e" }, source: "panel-rpc" }, {});
+    assert.equal(dto.audit.length, 1, "真实账本恰好落 1 条 settings_change");
+    assert.equal(dto.audit[0].operationId, recordCall.payload.operationId, "operationId 与本次保存同源");
+    assert.equal(dto.audit[0].scopeId, "amber");
+    assert.equal(dto.audit[0].at, future.toISOString(), "条目时间来自服务端 now");
+    assert.deepEqual(dto.audit[0].changes, [
+      { key: "coolThreshold", from: DEFAULT_TEMPERATURE_PARAMS.coolThreshold, to: 30 },
+    ], "审计条目内容与保存动作对应（唯一改动键；旧值取服务端自有账/默认值，新值取 live）");
+    assert.equal(dto.current.coolThreshold, 30, "current 是宿主已写入的目标值");
+
+    // 时间线读取端：真实「最近变更」页（壳层 loadOrgStream → getTemperatureSettings
+    // + getAutoStatus 两个真实 RPC）渲染出同一条审计条目。
+    const panelTl = await harness.mount({ tab: "timeline", dsh });
+    await settle(panelTl, { rounds: 16 });
+    try {
+      const stream = panelTl.find('[data-role="timeline-org-stream"]');
+      assert.ok(stream, "最近变更页渲染合并流");
+      const text = panelTl.textOfEl(stream);
+      assert.ok(text.includes("冷却线：" + DEFAULT_TEMPERATURE_PARAMS.coolThreshold + " → 30（coolThreshold）"),
+        "时间线拿到刚才保存产生的那条审计条目（键级变更逐字渲染）");
+      const auditRow = panelTl.findAll('[data-role="timeline-org-row"]')
+        .find((el) => el.getAttribute("data-kind") === "audit");
+      assert.ok(auditRow, "审计行存在（data-kind=audit）");
+    } finally {
+      panelTl.unmount();
+    }
+  } finally {
+    panel.unmount();
+    await controller.stop();
   }
 });
