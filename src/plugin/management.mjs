@@ -898,8 +898,8 @@ export function createManagement(deps) {
       // level=1/2 走 clusterProjection。deliveries/deliveryStats 三条路径口径一致。
       if (payload?.level !== undefined) {
         // clusterProjection 的返回体自带 schemaVersion/level/scopeId（纯函数独立成契约），
-        // 这里只取 clusters/total（level=1）与 cluster/nodes/edges（level=2）三项出线，
-        // wire 形状仍以本文件声明的 outputSchema 为准。
+        // 这里只取 clusters/total/clusterEdges（level=1）与 cluster/nodes/edges（level=2）
+        // 出线，wire 形状仍以本文件声明的 outputSchema 为准。
         // cluster 只在 level=2 时生效（level=1 是簇概览，cluster 无意义——哪怕带了也忽略，
         // 保证 {level:1, cluster:"任意"} 一定返回 clusters/total 齐全的 level=1 形状）。
         // level=2 没带 cluster：不崩，按未知簇退化为空视图（key 为空串必不命中）。
@@ -917,6 +917,9 @@ export function createManagement(deps) {
             level: 1,
             clusters: projection.clusters,
             total: projection.total,
+            // 0.5 簇间连线：level=1 恒出数组（无跨簇边时为空数组），
+            // 形状与排序由 clusterProjection 保证（weight 降序、同 weight 按 key）。
+            clusterEdges: Array.isArray(projection.clusterEdges) ? projection.clusterEdges : [],
             deliveries,
             deliveryStats,
           };

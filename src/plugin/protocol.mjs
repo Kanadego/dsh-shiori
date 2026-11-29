@@ -278,6 +278,18 @@ const getGraphClusterItem = {
   },
   required: ["key", "label", "count", "samples"],
 };
+// level=1 的簇间连线：source/target 为两端簇 key（source 恒为字典序较小者），
+// weight 为两簇之间 projectGraph 无向边的条数（同簇边/自环不计，故 ≥ 1）。
+const getGraphClusterEdgeItem = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    source: nonEmptyString,
+    target: nonEmptyString,
+    weight: { type: "integer", minimum: 1 },
+  },
+  required: ["source", "target", "weight"],
+};
 // level=2 顶部的簇头：key/label 与 level=1 同口径；未知簇 count=0、nodes/edges 空。
 const getGraphClusterHeader = {
   type: "object",
@@ -574,7 +586,9 @@ export const MANAGEMENT_METHODS = Object.freeze({
         },
         {
           // level=1 分簇概览：clusters 按数量降序、同数量按 key 字典序；
-          // samples 最多 3 个标题；total = 全部入簇卡数。
+          // samples 最多 3 个标题；total = 全部入簇卡数。clusterEdges 恒出
+          // （无跨簇边时为空数组）：两端簇 key 的无序对聚合 weight，source 取
+          // 字典序较小者，排序 weight 降序、同 weight 按 source/target 字典序。
           type: "object",
           additionalProperties: false,
           properties: {
@@ -582,10 +596,11 @@ export const MANAGEMENT_METHODS = Object.freeze({
             level: { enum: [1] },
             clusters: { type: "array", items: getGraphClusterItem },
             total: { type: "integer", minimum: 0 },
+            clusterEdges: { type: "array", items: getGraphClusterEdgeItem },
             deliveries: getGraphDeliveries,
             deliveryStats: getGraphDeliveryStats,
           },
-          required: ["scope", "level", "clusters", "total", "deliveries", "deliveryStats"],
+          required: ["scope", "level", "clusters", "total", "clusterEdges", "deliveries", "deliveryStats"],
         },
         {
           // level=2 簇内视图：节点形状与全量一致（仍带命中字段）；边只保留

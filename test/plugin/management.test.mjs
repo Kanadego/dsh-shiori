@@ -2392,10 +2392,11 @@ test("S7 getGraph：level=1 分簇概览（clusters/total 出线、无 nodes/edg
   assert.equal(full.nodes.find((n) => n.id === "g3").degree, 0, "g3 孤立节点度=0");
   assert.equal(full.nodes.find((n) => n.id === "g4").degree, 0, "g4 孤立节点度=0");
 
-  // ② level=1：clusters/total 出线，nodes/edges 不出线；投递账与吞吐统计不丢。
+  // ② level=1：clusters/total/clusterEdges 出线，nodes/edges 不出线；投递账与吞吐统计不丢。
   const l1 = await build().getGraph(trusted, { level: 1 });
   assert.deepEqual(Object.keys(l1).sort(),
-    ["clusters", "deliveries", "deliveryStats", "level", "scope", "total"], "level=1 响应形状");
+    ["clusterEdges", "clusters", "deliveries", "deliveryStats", "level", "scope", "total"], "level=1 响应形状");
+  assert.deepEqual(l1.clusterEdges, [], "level=1 恒出 clusterEdges（本夹具跨簇边为 0 → 空数组）");
   assert.equal(l1.level, 1);
   assert.equal(l1.total, 4);
   assert.deepEqual(l1.clusters.map((c) => [c.key, c.count]), [

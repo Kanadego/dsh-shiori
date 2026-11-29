@@ -4065,6 +4065,16 @@ window.__ModuleLoader__.load({
         return clusterView ? clusterPositionsOf(visibleClusters) : {};
         // eslint 禁：graph 引用稳定即可，簇布点不需要细粒度依赖
       }, [clusterView ? graph : null]);
+      // 0.5 簇间连线：level=1 的 clusterEdges（服务端已按 weight 降序）。weight
+      // 为 0 / 字段缺失 / 端点不在当前可见簇集时不画；旧响应没有该字段 →
+      // 空数组，簇视图与改动前一致（零连线）。端点坐标复用簇圆布点，不另算。
+      var clusterEdgeLines = clusterView && Array.isArray(graph.clusterEdges)
+        ? graph.clusterEdges.filter(function (edge) {
+            return edge && Number(edge.weight) > 0
+              && clusterPositions[String(edge.source)] !== undefined
+              && clusterPositions[String(edge.target)] !== undefined;
+          })
+        : [];
       // level=2 面包屑簇名：优先用响应里的 cluster.label（未分类簇给固定文案）。
       var clusterLabel = activeCluster !== null && graph && graph.cluster && typeof graph.cluster.label === "string"
         ? graph.cluster.label
@@ -4191,6 +4201,23 @@ window.__ModuleLoader__.load({
         },
           h("svg", { className: "dshi_graphSvg", viewBox: "0 0 " + GRAPH_VIEW_W + " " + GRAPH_VIEW_H },
             h("g", { transform: "translate(" + view.x + "," + view.y + ") scale(" + view.k + ")" },
+              // 0.5 簇间连线画在簇圆下层：weight 映射线宽与透明度（单调、可测），
+              // 只连两端都在可见簇集里的边；level=2 的节点/边渲染不动。
+              clusterEdgeLines.map(function (edge) {
+                var from = clusterPositions[String(edge.source)];
+                var to = clusterPositions[String(edge.target)];
+                var weight = Number(edge.weight);
+                return h("line", {
+                  key: "ce:" + String(edge.source) + "->" + String(edge.target),
+                  className: "dshi_edge",
+                  "data-role": "cluster-edge",
+                  x1: from.x, y1: from.y, x2: to.x, y2: to.y,
+                  style: {
+                    strokeWidth: Math.min(4, 1 + Math.log2(weight) * 0.6),
+                    strokeOpacity: Math.min(0.9, 0.35 + weight * 0.12)
+                  }
+                });
+              }),
               visibleClusters.map(function (cluster) {
                 var position = clusterPositions[String(cluster.key)] || { x: GRAPH_VIEW_W / 2, y: GRAPH_VIEW_H / 2 };
                 var count = Number(cluster.count) > 0 ? Number(cluster.count) : 0;

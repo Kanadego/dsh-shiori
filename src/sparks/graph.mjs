@@ -289,7 +289,8 @@ export function projectGraph({ scopeId, records, aliases = null } = {}) {
 // ── 0.4-S7 两级聚类投影（闪回图谱方案 B）───────────────────────────────────
 //
 // 30 张卡的全图首屏是一团线，两级视图把「看图」拆成两步：首屏只画簇圆
-// （level=1），点开某个簇再画簇内的节点与连线（level=2）。簇的划分规则只有
+// （level=1，0.5 起附簇间加权连线 clusterEdges），点开某个簇再画簇内的节点与
+// 连线（level=2）。簇的划分规则只有
 // 一条：卡片的主实体（entities[0]，与客户端聚类着色同源）；没有实体的卡
 // 归入 __unclustered__（未分类）。本函数是纯函数：零副作用、不读盘、同一
 // 输入输出逐字节一致（排序全部走 compareStrings / 既有 id 排序）。
@@ -336,9 +337,13 @@ function clusterLabelOf(key) {
  * @param {Map<string, string>|null} [input.clusterOverrides] 人工分簇覆盖
  *   （aliases.mjs loadClusterOverrides 产物，cardId → 簇名；null = 无覆盖）。
  * @returns {object}
- *   level 1：{ schemaVersion, level: 1, scopeId, clusters, total }。clusters 按数量降序、
- *   同数量按 key 字典序；每簇 { key, label, count, samples }，samples 最多 3 个标题
- *   （按 id 序取，只有非空字符串标题计入）。
+ *   level 1：{ schemaVersion, level: 1, scopeId, clusters, total, clusterEdges }。
+ *   clusters 按数量降序、同数量按 key 字典序；每簇 { key, label, count, samples }，
+ *   samples 最多 3 个标题（按 id 序取，只有非空字符串标题计入）。
+ *   clusterEdges 为簇间连线聚合：projectGraph 的每条无向边按两端节点的簇 key
+ *   （人工覆盖优先，与 clusters 同口径）折叠；同簇边（含自环）不计；按无序对
+ *   聚合 weight，source 取字典序较小者；排序 weight 降序、同 weight 再按 source、
+ *   target 字典序。
  *   level 2：{ schemaVersion, level: 2, scopeId, cluster: { key, label, count }, nodes, edges }。
  *   nodes 形状与 projectGraph 的节点一致（复用其投影与过滤逻辑，degree 按本视图
  *   出线边集重算）；edges 保留至少一端在簇内的边——0.5-5C 起跨簇边（指向簇外）
@@ -386,12 +391,34 @@ export function clusterProjection({ scopeId, records, cluster, aliases = null, c
     }
     const clusters = [...byKey.values()]
       .sort((a, b) => b.count - a.count || compareStrings(a.key, b.key));
+    // 0.5 簇间连线：把 projectGraph 的无向边按两端簇 key 折叠为加权连线。
+    // 同簇边（含自环）不是簇间关系，不计入；两端簇 key 相同即跳过。
+    const nodeById = new Map(projection.nodes.map((node) => [node.id, node]));
+    const pairWeights = new Map(); // "min\u0000max" -> { source, target, weight }
+    for (const edge of projection.edges) {
+      const sourceKey = keyOf(nodeById.get(edge.source));
+      const targetKey = keyOf(nodeById.get(edge.target));
+      if (sourceKey === targetKey) continue;
+      const [lo, hi] = compareStrings(sourceKey, targetKey) <= 0
+        ? [sourceKey, targetKey]
+        : [targetKey, sourceKey];
+      const pairKey = `${lo}\u0000${hi}`;
+      const existing = pairWeights.get(pairKey);
+      if (existing === undefined) {
+        pairWeights.set(pairKey, { source: lo, target: hi, weight: 1 });
+      } else {
+        existing.weight += 1;
+      }
+    }
+    const clusterEdges = [...pairWeights.values()]
+      .sort((a, b) => b.weight - a.weight || compareStrings(a.source, b.source) || compareStrings(a.target, b.target));
     return {
       schemaVersion: CLUSTER_PROJECTION_SCHEMA_VERSION,
       level: 1,
       scopeId,
       clusters,
       total: projection.nodes.length,
+      clusterEdges,
     };
   }
 

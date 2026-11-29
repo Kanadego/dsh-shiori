@@ -1460,3 +1460,96 @@ test("债 #989e51·B4 .dshi_personaDefaultRow 同行对齐：控件统一 28px +
   }
 });
 
+// ---------------------------------------------------------------------------
+// 0.5 簇间连线 clusterEdges：GraphTab 的 level=1 簇圆视图按 clusterEdges 在簇
+// 圆之间画线（weight 映射线宽/透明度，端点复用簇圆布点）；clusterEdges 为空/
+// 缺失/weight=0/端点不在可见簇集时不画。口径：渲染树断言（stub react 真实执行
+// GraphTab 组件函数，喂合成 level=1 响应；非浏览器实机）。
+// GraphTab useState 顺序：graph / error / selected / view / hoverId / search /
+// searchMiss / tabGuard / activeCluster。
+// ---------------------------------------------------------------------------
+
+function graphTabPresetStates(graph) {
+  return [graph, null, null, { x: 0, y: 0, k: 1 }, null, "", false, { sessionId: "session-A", gen: 0 }, null];
+}
+
+async function mountGraphTabForClusterEdges() {
+  const host = makeStatefulReact();
+  const mod = registrations[0].factory((name) => (name === "react" ? host.react : zod));
+  let renderSlot = null;
+  await mod.apply({
+    remote: { $mount: async () => async () => {} },
+    slots: {
+      inject: (name, fn) => fn(),
+      register: (meta, render) => { renderSlot = render; return () => {}; },
+    },
+  });
+  const sectionVNode = renderSlot({ entryKey: "dsh-shiori" });
+  host.states.length = 0;
+  host.states.push("graph", "session-A", "", null, { mode: "active" });
+  host.cursor.v = 0;
+  const sectionTree = sectionVNode.type(sectionVNode.props);
+  const tab = flattenVNode(sectionTree).find((n) => n && typeof n.type === "function" && n.type.name === "GraphTab");
+  assert.ok(tab, "GraphTab reached through real slot render");
+  return { host, tab };
+}
+
+function renderGraphTab(host, tab, graph) {
+  host.states.length = 0;
+  host.states.push(...graphTabPresetStates(graph));
+  host.cursor.v = 0;
+  return tab.type({ dsh: { call: async () => ({}) }, sessionId: "session-A" });
+}
+
+function graphLevel1Fixture(clusterEdges) {
+  const graph = {
+    scope: "amber",
+    level: 1,
+    clusters: [
+      { key: "项目甲", label: "项目甲", count: 3, samples: ["卡一", "卡二", "卡三"] },
+      { key: "项目乙", label: "项目乙", count: 2, samples: ["卡四", "卡五"] },
+    ],
+    total: 5,
+    deliveries: [],
+    deliveryStats: { rounds: 0, totalDelivered: 0, uniqueCards: 0 },
+  };
+  if (clusterEdges !== undefined) graph.clusterEdges = clusterEdges;
+  return graph;
+}
+
+function clusterLinesOf(tree) {
+  return flattenVNode(tree).filter((n) => n && n.type === "line" && n.props && n.props["data-role"] === "cluster-edge");
+}
+
+test("0.5 簇间连线：clusterEdges 缺失/为空/weight=0/端点不在可见簇集时不渲染连线", async () => {
+  const { host, tab } = await mountGraphTabForClusterEdges();
+  const missing = renderGraphTab(host, tab, graphLevel1Fixture()); // 旧响应：无 clusterEdges 字段
+  assert.equal(clusterLinesOf(missing).length, 0, "字段缺失 → 零连线（与改动前一致）");
+  const empty = renderGraphTab(host, tab, graphLevel1Fixture([]));
+  assert.equal(clusterLinesOf(empty).length, 0, "空数组 → 零连线");
+  const filtered = renderGraphTab(host, tab, graphLevel1Fixture([
+    { source: "项目甲", target: "项目乙", weight: 0 },  // weight 0：不画
+    { source: "项目甲", target: "幽灵簇", weight: 2 },  // 端点不在可见簇集：不画
+  ]));
+  assert.equal(clusterLinesOf(filtered).length, 0, "weight=0 与不可见端点都不画");
+  // 簇圆本身照常渲染（连线为空不影响首屏）。
+  assert.equal(flattenVNode(filtered).filter((n) => n.type === "circle").length, 2, "两个簇圆照常渲染");
+});
+
+test("0.5 簇间连线：有 clusterEdges 时按簇圆布点画线，weight 映射线宽与透明度", async () => {
+  const { host, tab } = await mountGraphTabForClusterEdges();
+  const tree = renderGraphTab(host, tab, graphLevel1Fixture([
+    { source: "项目甲", target: "项目乙", weight: 2 },
+  ]));
+  const lines = clusterLinesOf(tree);
+  assert.equal(lines.length, 1, "一条跨簇连线");
+  const line = lines[0];
+  // 两个簇按 count 降序布点：800/3 与 1600/3，纵坐标 230（确定性网格）。
+  assert.ok(Math.abs(line.props.x1 - 800 / 3) < 1e-9 && Math.abs(line.props.y1 - 230) < 1e-9,
+    "起点复用「项目甲」簇圆坐标");
+  assert.ok(Math.abs(line.props.x2 - 1600 / 3) < 1e-9 && Math.abs(line.props.y2 - 230) < 1e-9,
+    "终点复用「项目乙」簇圆坐标");
+  assert.equal(line.props.style.strokeWidth, 1.6, "weight=2 → 线宽 1.6（1 + log2(2)*0.6）");
+  assert.ok(line.props.style.strokeOpacity > 0 && line.props.style.strokeOpacity <= 0.9, "透明度随 weight 映射且在合理区间");
+});
+

@@ -501,3 +501,99 @@ test("clusterProjection rejects bad scopeId / non-array records / non-string clu
   assert.equal(codedOf(() => clusterProjection({ scopeId: SCOPE, records: [], cluster: 42 })).code, "INVALID_INPUT");
   assert.equal(codedOf(() => clusterProjection({ scopeId: SCOPE, records: [], cluster: {} })).code, "INVALID_INPUT");
 });
+
+// ── 0.5 簇间连线 clusterEdges（level=1）────────────────────────────────────
+// 口径：projectGraph 的每条无向边按两端节点簇 key（人工覆盖优先）折叠；同簇边/
+// 自环不计；按无序对聚合 weight，source 取字典序较小者；weight 降序、同 weight
+// 按 source/target 字典序。
+
+test("clusterProjection level=1：clusterEdges 按簇对聚合 weight、同簇边不计（三簇 A/B/C）", () => {
+  const records = [
+    // A 簇两张：a1→b1、a2→b2 两条跨簇 A-B；同簇边 a1→a2 不得计入。
+    mk("a1", { entities: ["a"], links: [{ target: "b1" }, { target: "a2" }] }),
+    mk("a2", { entities: ["a"], links: [{ target: "b2" }] }),
+    mk("b1", { entities: ["b"], links: [{ target: "c1" }] }), // 跨簇 B-C 一条
+    mk("b2", { entities: ["b"], links: [] }),
+    mk("c1", { entities: ["c"], links: [] }),
+  ];
+  const p = clusterProjection({ scopeId: SCOPE, records });
+  assert.deepEqual(p.clusterEdges, [
+    { source: "a", target: "b", weight: 2 },
+    { source: "b", target: "c", weight: 1 },
+  ], "恰好两条跨簇连线；同簇边不产生条目；weight 降序");
+});
+
+test("clusterProjection level=1：只有同簇边时 clusterEdges 为空数组（字段恒出）", () => {
+  const records = [
+    mk("x1", { entities: ["甲"], links: [{ target: "x2" }] }),
+    mk("x2", { entities: ["甲"], links: [] }),
+    mk("y1", { entities: ["乙"], links: [] }),
+  ];
+  const p = clusterProjection({ scopeId: SCOPE, records });
+  assert.ok(Array.isArray(p.clusterEdges), "level=1 恒出 clusterEdges 数组");
+  assert.deepEqual(p.clusterEdges, [], "同簇边不是簇间关系");
+  const single = clusterProjection({ scopeId: SCOPE, records: [mk("only")] });
+  assert.deepEqual(single.clusterEdges, [], "单簇无跨簇边");
+});
+
+test("clusterProjection level=1：clusterEdges 排序以 weight 降序优先（与 key 升序冲突时）", () => {
+  const records = [
+    mk("a1", { entities: ["a"], links: [{ target: "b1" }] }),
+    mk("b1", { entities: ["b"], links: [{ target: "c1" }] }),
+    mk("c1", { entities: ["c"], links: [] }),
+    mk("b2", { entities: ["b"], links: [{ target: "c2" }] }),
+    mk("c2", { entities: ["c"], links: [] }),
+  ];
+  // A-B 权重 1、B-C 权重 2：按 weight 降序 B-C 在前；若改成按 key 升序，A-B 会在前。
+  const p = clusterProjection({ scopeId: SCOPE, records });
+  assert.deepEqual(p.clusterEdges, [
+    { source: "b", target: "c", weight: 2 },
+    { source: "a", target: "b", weight: 1 },
+  ], "weight 降序优先于 key 字典序");
+});
+
+test("clusterProjection level=1：同 weight 按 source/target 字典序；source 恒为较小 key", () => {
+  const records = [
+    // C→A 方向输入，输出必须规范化为 source=A（字典序较小者）。
+    mk("c1", { entities: ["c"], links: [{ target: "a1" }] }),
+    mk("a1", { entities: ["a"], links: [{ target: "b1" }] }),
+    mk("b1", { entities: ["b"], links: [] }),
+  ];
+  const p = clusterProjection({ scopeId: SCOPE, records });
+  assert.deepEqual(p.clusterEdges, [
+    { source: "a", target: "b", weight: 1 },
+    { source: "a", target: "c", weight: 1 },
+  ], "无序对规范化 + 同 weight 按 source/target 字典序");
+});
+
+test("clusterProjection level=1：clusterOverrides 改变归属后 clusterEdges 随之重算", () => {
+  const records = [
+    mk("x", { entities: ["a"], links: [{ target: "y" }] }),
+    mk("y", { entities: ["b"], links: [] }),
+  ];
+  const base = clusterProjection({ scopeId: SCOPE, records });
+  assert.deepEqual(base.clusterEdges, [{ source: "a", target: "b", weight: 1 }], "派生归属下的跨簇连线");
+  // y 被人工覆盖到 A：两端同簇 → 连线消失。
+  const merged = clusterProjection({ scopeId: SCOPE, records, clusterOverrides: new Map([["y", "a"]]) });
+  assert.deepEqual(merged.clusterEdges, [], "覆盖后同簇，不再有簇间连线");
+  // y 被覆盖到 C：连线改挂 A-C（与 clusters 同用的覆盖 keyOf 口径）。
+  const moved = clusterProjection({ scopeId: SCOPE, records, clusterOverrides: new Map([["y", "c"]]) });
+  assert.deepEqual(moved.clusterEdges, [{ source: "a", target: "c", weight: 1 }], "覆盖后端点簇 key 重算");
+});
+
+test("clusterProjection level=2：跨簇边照旧出线，且不产出 clusterEdges（不污染 level 2）", () => {
+  const records = [
+    mk("a1", { entities: ["a"], links: [{ target: "a2" }, { target: "b1" }] }),
+    mk("a2", { entities: ["a"], links: [] }),
+    mk("b1", { entities: ["b"], links: [] }),
+  ];
+  const p = clusterProjection({ scopeId: SCOPE, records, cluster: "a" });
+  assert.equal(p.level, 2);
+  assert.equal(Object.hasOwn(p, "clusterEdges"), false, "level=2 返回体不含 clusterEdges");
+  assert.deepEqual(p.nodes.map((n) => n.id), ["a1", "a2"]);
+  assert.deepEqual(p.edges, [
+    { source: "a1", target: "a2", rel: null, reciprocal: false },
+    { source: "a1", target: "b1", rel: null, reciprocal: false },
+  ], "簇内边与跨簇边都照旧出线");
+  assert.equal(p.nodes.find((n) => n.id === "a1").degree, 2, "degree 仍按 level=2 出线边集计算");
+});
