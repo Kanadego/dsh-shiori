@@ -558,6 +558,31 @@ export function sessionEvidenceFromExec(exec) {
 }
 
 /**
+ * 子代理判定（唯一口径，controller 四处注入门控共用：L0 人设段 / L1 记忆核心段 /
+ * assemble waterfall / L2 pre-step 投递）。
+ *
+ * 判据只有 agent.session.header（dsh-session SessionHeader）两个字段：
+ * - origin === "subagent"；或
+ * - delegationDepth 是 > 0 的整数（Number.isInteger 挡掉字符串/NaN/浮点）。
+ * header 缺失或形状异常一律 false（保守：照常注入，不因形状异常改变顶层行为）。
+ * 绝不读 header.parentSession：dsh-session types 注释明确「Presence alone does
+ * not classify a Session as a subagent」——普通 fork 历史也带该字段，拿它判定会误伤。
+ *
+ * 字段出处（宿主侧证据，判据变更前必核对）：dsh-subagent/lib/index.js:347-357 的
+ * childSessionMeta 写入 origin:'subagent' 与 delegationDepth；dsh-session 的
+ * SessionHeader 类型声明中两个字段均为 optional。本判定因此是 fail-open（字段
+ * 缺失按非子代理放行、照常注入）：顶层普通会话与旧形状 header 不受影响；若宿主
+ * 改写这两个字段的形状，先回来核对上述两处，再动本函数。
+ */
+export function isSubagentAgent(agent) {
+  const header = agent?.session?.header;
+  if (header === null || typeof header !== "object" || Array.isArray(header)) return false;
+  if (header.origin === "subagent") return true;
+  const depth = header.delegationDepth;
+  return Number.isInteger(depth) && depth > 0;
+}
+
+/**
  * 从 assemble/pre-step 的 agent 提取可信会话证据。
  */
 export function sessionEvidenceFromAgent(agent) {

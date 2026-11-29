@@ -93,7 +93,7 @@ import { registerShioriTypert, readOptionalCordisService } from "./typert-descri
 import {
   validateControllerSettings, pinScope, sessionEvidenceFromExec,
   sessionEvidenceFromAgent, rejectIdentityFields, NULL_PERSONA_SCOPE, scopeIdForPersona,
-  liveSettingsForScope, readLiveRefs, normalizeForgettingConfig,
+  liveSettingsForScope, readLiveRefs, normalizeForgettingConfig, isSubagentAgent,
 } from "./scope.mjs";
 import { TOOL_OUTPUT_SCHEMAS, renderToolOutput } from "./tool-schemas.mjs";
 import { validateRoots } from "../runtime/index.mjs";
@@ -387,6 +387,13 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       /** P0#3：下载完成后自动 rebuild 的触发次数（diagnostics().counters 可观测；
        *  同代次重复完成事件被触发闸拦下时不计数，「恰好一次」可断言）。 */
       autoRebuildAttempts: 0,
+      /** 子代理注入门控跳过计数（唯一口径 isSubagentAgent，scope.mjs）：每次
+       *  子代理会话在 waterfall（L0/L1）或 pre-step（L2）被门控跳过 +1。
+       *  同步 section provider（L0/L1 占位）不计数——一次子代理装配里 provider
+       *  可能被宿主调多次，计入会让该数随宿主调用次数抖动；waterfall/pre-step
+       *  才是「一轮」的权威入口。诊断可见面：diagnostics().counters 与
+       *  getStatus.diagnostics.subagentGateSkips。跳过的装配不计入 assemblies。 */
+      subagentGateSkips: 0,
     },
     /** 0.5 批次 5 · A 线：auto 冷却/恢复调度诊断（getStatus.diagnostics.auto 的
      *  数据源）。evaluations=成功评估次数；runs=执行轮数；applied/failedOps=逐条
@@ -1372,6 +1379,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   async function assembleWaterfall(assembly, context, next) {
     const result = await next();
+    // 子代理注入门控（唯一口径 isSubagentAgent，scope.mjs）：子代理会话不注入
+    // L0/L1——不 pinScope、不读 service、不写 sectionCache、不计 assemblies。
+    // 放在最前：子代理连 complete-shadow 探测都不参与（宿主每轮必经路径，
+    // 早退是纯内存判定，绝不打断 waterfall 链）；跳过只进 subagentGateSkips。
+    if (isSubagentAgent(context?.agent)) {
+      ctrl.diag.subagentGateSkips += 1;
+      return result;
+    }
     // B4：代际/禁用检查——stop 后或旧代的装配不再读业务（宿主每轮必经路径，
     // 本函数注册后可能与 stop 并发）。
     if (ctrl.banned || !ctrl.started) {
@@ -1735,6 +1750,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 0.5 批次 5 · A 线：auto 调度先行（fire-and-forget，绝不阻塞主回答；
     // L2 关闭时也照常调度）。详见 scheduleAutoEvaluationSafely 头注释。
     scheduleAutoEvaluationSafely(payload);
+    // 子代理注入门控（唯一口径 isSubagentAgent，scope.mjs）：子代理会话不做
+    // L2 扫描/召回，也不 createUserMessage 投递——auto 调度在上方已照常执行
+    // （既有调度行为不变），从这里原样放行 next()。preSteps 计数保持既有口径
+    // （在门控之前 +1），跳过只进 subagentGateSkips。
+    if (isSubagentAgent(payload?.agent)) {
+      ctrl.diag.subagentGateSkips += 1;
+      return next();
+    }
     if (!settings.l2.enabled) return next();
     if (ctrl.banned || !ctrl.started) return next();
     const evidence = sessionEvidenceFromAgent(payload?.agent);
@@ -2309,7 +2332,12 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // P1#8：diagnostics.roots 注入（wire 的 diagnostics 块 additionalProperties:true，
     // 纯增量）。逐根 mkdir 失败的结构化诊断（{root, path, reason, code}）——降级
     // 只读/内存态挂载的可见证据（空数组 = 两根就绪）。纯内存读 ctrl，不可能抛。
-    status.diagnostics = { ...(status.diagnostics ?? {}), roots: [...ctrl.rootDiagnostics] };
+    // 子代理门控计数同批注入（subagentGateSkips，纯内存），面板getStatus 可直接读。
+    status.diagnostics = {
+      ...(status.diagnostics ?? {}),
+      roots: [...ctrl.rootDiagnostics],
+      subagentGateSkips: ctrl.diag.subagentGateSkips,
+    };
     // F1b：diagnostics.semantic 注入（wire 的 diagnostics 块 additionalProperties:true，
     // 纯增量；不改方法数、不改描述符）。semanticDiagnostics 是纯内存投影，正常
     // 不可能抛；一旦抛（未来字段演化引入缺陷），这里显式把 reason 写进
@@ -2532,6 +2560,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         name: SECTION_PERSONA,
         order: SECTION_ORDER.persona,
         text: (context) => {
+          // 子代理门控（唯一口径 isSubagentAgent）：L0 人设段对子代理恒空串。
+          // 先于 sessionEvidenceFromAgent/pinScope/sectionCache——不得固定 scope、
+          // 不得读到其他会话缓存在同一 scope 下的占位文本。
+          if (isSubagentAgent(context?.agent)) return "";
           const evidence = sessionEvidenceFromAgent(context?.agent);
           if (evidence === null) return "";
           const scope = pinScope({
@@ -2548,6 +2580,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         name: SECTION_CORE,
         order: SECTION_ORDER.core,
         text: (context) => {
+          // 子代理门控：L1 记忆核心段，同 SECTION_PERSONA 口径（恒空串、不 pinScope、
+          // 不读 sectionCache）。
+          if (isSubagentAgent(context?.agent)) return "";
           const evidence = sessionEvidenceFromAgent(context?.agent);
           if (evidence === null) return "";
           const scope = pinScope({
