@@ -78,6 +78,47 @@ test("package.json：包名/版本/license 如实标注（公开发布态）", (
   assert.equal(pkg.type, "module");
 });
 
+// #d0705b：dsh peer/engines/compatibility 范围必须是预发布感知的复合串（reviewer
+// q-ecc0c414f21e5586 拍板五处一并统一：engines.dsh、3 个 @deepseek-ai/dsh-* peer、
+// dsh.compatibility.dsh——后者仓内不读、是宿主侧兼容门控声明，与 peer 同一失败模式，
+// 留旧串会自相矛盾）。旧窄范围 ">=0.2.1-rc.2 <0.3.0" 踩 semver 的预发布排除规则
+// （比较器集中没有同 [major,minor,patch] 元组的预发布比较器时，任何预发布版本都不
+// 匹配），实测 satisfies('0.2.2-rc.1', 旧范围) === false，rc 构建被静默排除
+// （DSH contributing.md 明确警告）。|| 右支补 0.2.2 预发布元组；上界用 <0.3.0-0
+// 同时挡住 0.3.0 与其全部预发布（0.3.0-rc.*）。
+// 包本身零 dependencies（verify-package 强制 peers only），装包环境不保证有
+// semver：可用则对五组版本做真实 satisfies 判定；不可用则退化为下方
+// 「范围字符串逐字相等」断言（它恒在，两种环境都兜住）。
+const DSH_RANGE = ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0";
+
+test("package.json：dsh peer/engines/compatibility 五处统一复合范围并实测预发布判定（#d0705b）", async () => {
+  for (const name of ["@deepseek-ai/dsh-system-prompt", "@deepseek-ai/dsh-tools", "@deepseek-ai/dsh-typert-protocol"]) {
+    assert.equal(pkg.peerDependencies?.[name], DSH_RANGE, `peerDependencies.${name} is the unified prerelease-aware range`);
+  }
+  assert.equal(pkg.engines?.dsh, DSH_RANGE, "engines.dsh carries the same unified range");
+  assert.equal(pkg.dsh?.compatibility?.dsh, DSH_RANGE, "dsh.compatibility.dsh (host-side gate) carries the same unified range");
+
+  let satisfies = null;
+  try {
+    const mod = await import("semver");
+    const semver = mod.satisfies ? mod : mod.default;
+    satisfies = semver?.satisfies ?? null;
+  } catch { /* 装包环境可能无 semver（包零 dependencies）→ 走逐字相等退化 */ }
+  if (!satisfies) {
+    assert.ok(true, "semver unavailable: range semantics degrade to the literal-equality assertions above (real satisfies runs wherever semver resolves)");
+    return;
+  }
+  for (const [version, expected] of [
+    ["0.2.1-rc.2", true],
+    ["0.2.2-rc.1", true],
+    ["0.2.2", true],
+    ["0.2.0", false],
+    ["0.3.0", false],
+  ]) {
+    assert.equal(satisfies(version, DSH_RANGE), expected, `satisfies(${version}, dsh range) must be ${expected}`);
+  }
+});
+
 test("package.json：npm test 显式纳入 test/plugin 且保留旧域脚本", () => {
   assert.ok(pkg.scripts.test.includes("test/plugin/*.test.mjs"), "npm test covers test/plugin");
   for (const domain of ["test/core", "test/host", "test/storage", "test/service", "test/integration", "test/runtime", "test/completion", "test/acceptance", "test/sparks", "test/organize", "test/forgetting"]) {

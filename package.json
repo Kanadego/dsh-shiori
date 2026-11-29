@@ -36,7 +36,7 @@
   },
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.2.1-rc.2 <0.3.0"
+    "dsh": ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -47,7 +47,7 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.2.1-rc.2 <0.3.0",
+      "dsh": ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0",
       "node": ">=24",
       "profiles": [
         "web",
@@ -80,9 +80,9 @@
     "test:p4": "node scripts/run-tests.mjs dev -- test/forgetting/*.test.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-system-prompt": ">=0.2.1-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.2 <0.3.0",
+    "@deepseek-ai/dsh-system-prompt": ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0",
     "@deepseek-ai/schemastery": "^3.18.4",
     "react": "^18.2.0 || ^19.0.0",
     "@huggingface/transformers": "^3.8.1"
