@@ -108,7 +108,21 @@ async function mountTimelineTab() {
   const runTabEffects = async () => {
     for (const fn of host.effects.splice(0)) await fn();
   };
-  return { host, renderTab, runTabEffects };
+  // 壳层注入器（#7b8fc0 ① 的验红通道）：用假 dsh 重渲真实 ShioriSection，
+  // 取出它注入给 TimelineTab 的 loadOrgStream 原函数——注入层的变异
+  //（改回 Promise.all 单错短路）会直接反映到这里产出的 rejection。
+  const shellInjector = (dsh) => {
+    host.cursor.v = 0;
+    host.runEffects.v = false;
+    const tree = sectionVNode.type(Object.assign({}, sectionVNode.props, { dsh }));
+    host.cursor.v = 0;
+    const node = flattenVNode(tree)
+      .find((n) => typeof n.type === "function" && n.type.name === "TimelineTab");
+    assert.ok(node, "shell-rendered TimelineTab reached");
+    assert.equal(typeof node.props.loadOrgStream, "function", "壳层给 TimelineTab 注入了 loadOrgStream");
+    return node.props.loadOrgStream;
+  };
+  return { host, renderTab, runTabEffects, shellInjector };
 }
 
 function findButtons(tree, label) {
@@ -495,4 +509,127 @@ test("F4 审计流：loadOrgStream reject → 渲染「审计暂不可读」错�
   const rowText = collectText(errRow);
   assert.ok(rowText.includes("审计暂不可读"), "文案含「审计暂不可读」");
   assert.ok(rowText.includes("RPC 载具失败"), "错误 message 原样透出（读失败 ≠ 没数据）");
+});
+
+// ---------------------------------------------------------------------------
+// h) 审计流两条失败原因 + 失败标题（#7b8fc0 ①②）
+//    变异验红口径（均实测）：
+//    ① 壳层注入改回 Promise.all（只留第一个 rejection）→「两路同时失败」用例红
+//       （第二路原因不进渲染树）；消费端只渲染 orgStream.error.message 单行也会红。
+//    ② 标题改回「（orgEntries.length 条）」→ 失败标题用例红（又出现「（0 条）」）。
+// ---------------------------------------------------------------------------
+
+// 壳层注入层：两路 RPC 都失败时，两路原因都要进渲染树（经真实注入函数收发）。
+test("F4 审计流：两路 RPC 同时失败 → 两条失败原因都渲染（注入层 allSettled 聚合）", async () => {
+  const { host, renderTab, runTabEffects, shellInjector } = await mountTimelineTab();
+  const rpcCalls = [];
+  const shellDsh = {
+    call: async (method) => {
+      rpcCalls.push(method);
+      if (method === "getTemperatureSettings") {
+        throw Object.assign(new Error("温度设置读取失败"), { code: "shiori/rpc" });
+      }
+      if (method === "getAutoStatus") {
+        throw Object.assign(new Error("整理状态读取失败"), { code: "shiori/auto" });
+      }
+      throw new Error("unexpected rpc " + method);
+    },
+  };
+  const injected = shellInjector(shellDsh);
+  const dsh = { call: async () => pageDto() }; // 主列表空：审计卡是唯一可见证据
+  let tree = renderTab(dsh, undefined, { loadOrgStream: injected });
+  await runTabEffects();
+  await flush();
+  tree = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream: injected });
+  assert.deepEqual(rpcCalls.slice().sort(), ["getAutoStatus", "getTemperatureSettings"], "两路 RPC 都真实发起");
+  const errRows = flattenVNode(tree)
+    .filter((n) => n.props && n.props["data-role"] === "temperature-audit-error")
+    .map((n) => collectText(n));
+  assert.equal(errRows.length, 2, "两路失败各渲一条错误行（不是一个 error 吞掉另一路）");
+  const joined = errRows.join("|");
+  assert.ok(joined.includes("温度设置") && joined.includes("温度设置读取失败"), "第一路原因在渲染树里");
+  assert.ok(joined.includes("整理执行") && joined.includes("整理状态读取失败"), "第二路原因在渲染树里");
+  assert.ok(joined.includes("审计暂不可读"), "仍以「审计暂不可读」呈现（不吞成没数据）");
+});
+
+// 标题层（#7b8fc0 ②）：失败时不再并列「（0 条）」；成功时条数照常。
+test("F4 审计流：失败时标题标「读取失败」且不带条数；成功时保留「（N 条）」", async () => {
+  const { host, renderTab, runTabEffects } = await mountTimelineTab();
+  const titleOf = (tree) => {
+    const card = flattenVNode(tree)
+      .find((n) => n.props && n.props["data-role"] === "timeline-org-stream");
+    assert.ok(card, "审计卡开卡（失败也要可见）");
+    const title = flattenVNode(card)
+      .find((n) => String(n.props && n.props.className || "").split(" ").includes("dshi_cardTitle"));
+    assert.ok(title, "审计卡标题存在");
+    return collectText(title);
+  };
+  const dsh = { call: async () => pageDto() };
+  // 失败：注入 reject 桩（消费端路径，与 F4 既有用例同构）
+  const loadOrgStream = async () => { throw Object.assign(new Error("RPC 载具失败"), { code: "shiori/carrier" }); };
+  let tree = renderTab(dsh, undefined, { loadOrgStream });
+  await runTabEffects();
+  await flush();
+  tree = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream });
+  const failTitle = titleOf(tree);
+  assert.ok(failTitle.includes("整理执行与设置审计"), "标题主体不变");
+  assert.ok(failTitle.includes("读取失败"), "失败时标题明示「读取失败」");
+  assert.ok(!/（\d+ 条）/.test(failTitle), "失败时标题不再出现「（0 条）」这类条数（读起来像没数据）");
+  // 成功：条数照常（审计 1 条 + 整理执行 0 条 → 1 条）
+  const okLoad = async () => [
+    { audit: [{ at: "2026-11-01T10:00:00.000Z", operationId: "audit-1", changes: [] }] },
+    { lastRuns: [] },
+  ];
+  let tree2 = renderTab(dsh, undefined, { loadOrgStream: okLoad });
+  await runTabEffects();
+  await flush();
+  tree2 = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream: okLoad });
+  assert.ok(titleOf(tree2).includes("（1 条）"), "成功时标题保留条数（不受失败分支影响）");
+});
+
+// 回归对照：单路失败仍单行可见；两路成功合并渲染条数正确（不退化）。
+test("F4 审计流：单路失败仍单行可见、双成功合并渲染且条数正确（#7b8fc0 回归对照）", async () => {
+  const { host, renderTab, runTabEffects, shellInjector } = await mountTimelineTab();
+  const env = { tempOk: true, autoOk: true };
+  const shellDsh = {
+    call: async (method) => {
+      if (method === "getTemperatureSettings") {
+        if (!env.tempOk) throw Object.assign(new Error("温度设置读取失败"), { code: "shiori/rpc" });
+        return { audit: [{ at: "2026-11-01T10:00:00.000Z", operationId: "audit-1", changes: [] }] };
+      }
+      if (method === "getAutoStatus") {
+        if (!env.autoOk) throw Object.assign(new Error("整理状态读取失败"), { code: "shiori/auto" });
+        return { lastRuns: [{ runId: "run-1", at: "2026-11-01T11:00:00.000Z", trigger: "manual", applied: 1 }] };
+      }
+      throw new Error("unexpected rpc " + method);
+    },
+  };
+  const injected = shellInjector(shellDsh);
+  const dsh = { call: async () => pageDto() };
+  // 单路失败（整理执行失败，温度设置成功）→ 仍一条错误行、原因原样透出
+  env.autoOk = false;
+  let tree = renderTab(dsh, undefined, { loadOrgStream: injected });
+  await runTabEffects();
+  await flush();
+  tree = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream: injected });
+  let errRows = flattenVNode(tree)
+    .filter((n) => n.props && n.props["data-role"] === "temperature-audit-error");
+  assert.equal(errRows.length, 1, "单路失败仍恰好一行错误（维持既有呈现）");
+  assert.ok(collectText(errRows[0]).includes("整理状态读取失败"), "原错误 message 原样透出");
+  // 双成功 → 审计 + 整理执行都渲染，标题条数 2
+  env.autoOk = true;
+  let tree2 = renderTab(dsh, undefined, { loadOrgStream: injected });
+  await runTabEffects();
+  await flush();
+  tree2 = renderTab(dsh, host.states[PANEL_STATES], { loadOrgStream: injected });
+  assert.equal(flattenVNode(tree2)
+    .filter((n) => n.props && n.props["data-role"] === "temperature-audit-error").length, 0, "双成功无错误行");
+  const rows = flattenVNode(tree2)
+    .filter((n) => n.props && n.props["data-role"] === "timeline-org-row");
+  assert.equal(rows.length, 2, "审计 1 条 + 整理执行 1 条都渲染");
+  const card = flattenVNode(tree2)
+    .find((n) => n.props && n.props["data-role"] === "timeline-org-stream");
+  const title = flattenVNode(card)
+    .find((n) => String(n.props && n.props.className || "").split(" ").includes("dshi_cardTitle"));
+  assert.ok(collectText(title).includes("（2 条）"), "成功时标题条数正确（2 条）");
 });

@@ -8020,11 +8020,24 @@ window.__ModuleLoader__.load({
         (orgEntries.length > 0 || (orgStream !== null && orgStream.error))
           ? h("div", { className: "dshi_card", "data-role": "timeline-org-stream" },
               h("div", { className: "dshi_row" },
-                h("span", { className: "dshi_cardTitle" }, "整理执行与设置审计（" + orgEntries.length + " 条）")),
+                // #7b8fc0 ②：失败时标题不带条数（「（0 条）」与「审计暂不可读」并列
+                // 读起来像「没数据」），改为明示「读取失败」。
+                h("span", { className: "dshi_cardTitle" }, "整理执行与设置审计（" + (orgStream.error ? "读取失败" : orgEntries.length + " 条") + "）")),
               h("div", { className: "dshi_hint" }, "整理执行记录与热度参数审计按时间倒序合并展示；只有整理执行（auto run）有既有撤销能力，审计只展示。"),
+              // #7b8fc0 ①：壳层注入两路 RPC 都失败时，聚合错误带 errors 数组
+              //（每项 {source,error}）——逐条渲染，两路失败原因都不缺席；
+              // 单路失败仍是单行错误（错误 message 原样透出）。
               orgStream.error
-                ? h("div", { className: "dshi_hint", "data-role": "temperature-audit-error" },
-                    "审计暂不可读：" + String(orgStream.error && orgStream.error.message ? orgStream.error.message : orgStream.error))
+                ? (Array.isArray(orgStream.error.errors) && orgStream.error.errors.length > 0
+                  ? orgStream.error.errors.map(function (fail, failIdx) {
+                      var failErr = fail && fail.error != null ? fail.error : fail;
+                      var failText = String(failErr && failErr.message ? failErr.message : failErr);
+                      var failSource = fail && typeof fail.source === "string" && fail.source !== "" ? fail.source + "：" : "";
+                      return h("div", { key: "org-err-" + failIdx, className: "dshi_hint", "data-role": "temperature-audit-error" },
+                        "审计暂不可读：" + failSource + failText);
+                    })
+                  : h("div", { className: "dshi_hint", "data-role": "temperature-audit-error" },
+                      "审计暂不可读：" + String(orgStream.error && orgStream.error.message ? orgStream.error.message : orgStream.error)))
                 : null,
               ErrorBox(orgUndoError),
               h("div", { className: "dshi_items" }, orgEntries.map(renderOrgRow)))
@@ -9292,11 +9305,36 @@ var personaScopeTarget = personaScopeExplicit
                     // 原样 reject——消费端把 rejection 渲染成「审计暂不可读」错误行
                     //（#46e4bd：不再 catch 吞错成 null，那会让失败区块静默消失，
                     // 用户分不清「没数据」还是「读失败」）。
+                    // #7b8fc0 ①：两路改用 allSettled 一起等，两路同时失败时把
+                    // 各自原因聚合成一条错误（errors 数组逐条渲染）；Promise.all
+                    // 只保留第一个 rejection，第二路失败原因对用户不可见。
                     loadOrgStream: function (sid) {
-                      return Promise.all([
+                      var orgSources = ["温度设置", "整理执行"];
+                      return Promise.allSettled([
                         props.dsh.call("getTemperatureSettings", sid, {}),
                         props.dsh.call("getAutoStatus", sid, {})
-                      ]);
+                      ]).then(function (settled) {
+                        var values = [];
+                        var failures = [];
+                        for (var si = 0; si < settled.length; si += 1) {
+                          if (settled[si] && settled[si].status === "fulfilled") {
+                            values[si] = settled[si].value;
+                          } else {
+                            failures.push({ source: orgSources[si], error: settled[si] && settled[si].reason });
+                          }
+                        }
+                        if (failures.length === 0) return values;
+                        // 单路失败维持既有语义：原错误原样 reject（code 不变）。
+                        if (failures.length === 1) throw failures[0].error;
+                        var combined = new Error("温度设置与整理执行两路数据均读取失败："
+                          + failures.map(function (fail) {
+                            var failErr = fail.error != null ? fail.error : fail;
+                            return fail.source + "：" + String(failErr && failErr.message ? failErr.message : failErr);
+                          }).join("；"));
+                        combined.code = "shiori/org-stream";
+                        combined.errors = failures;
+                        throw combined;
+                      });
                     }
                   }) : null));
     }
