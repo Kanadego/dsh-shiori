@@ -265,6 +265,34 @@ test("F2 面板：最近命中主排序键为 lastHitAt（高命中旧卡排后�
   assert.ok(rowTexts[2].includes("无时间高次卡"), "无 lastHitAt 者压尾（即便 hitCount 7）");
 });
 
+// 比较器第三层兜底（client/index.js:7443-7454）：lastHitAt 与 hitCount 都相同 → id 升序。
+// 变异验证：把 id 分支改成降序、删掉该层（返回 0）、或改按 title 排序 → 本用例红。
+test("F2 面板：最近命中 lastHitAt 与 hitCount 双平局按 id 升序（与插入序相反）", async () => {
+  const host = makeStatefulReact();
+  const sectionTree = await mountSection(host, ["flashbacks", "session-A", "", null, { mode: "active" }]);
+  const tab = findComponent(sectionTree, "FlashbacksTab");
+  assert.ok(tab, "FlashbacksTab reached through real slot render");
+  const same = new Date(Date.now() - 60_000).toISOString();
+  // 插入序 s-b → s-a → s-c 与 id 升序 s-a < s-b < s-c 相反；标题字母序 X < Y < Z 亦与
+  // id 升序相反（s-a→Z、s-b→Y、s-c→X），比较器误按 title 排序会渲染成 s-c/s-b/s-a 而红。
+  const nodes = [
+    { id: "s-b", title: "同刻卡Y", summary: null, vitality: "ephemeral", revision: 1, hitCount: 2, lastHitAt: same, createdAt: null },
+    { id: "s-a", title: "同刻卡Z", summary: null, vitality: "ephemeral", revision: 1, hitCount: 2, lastHitAt: same, createdAt: null },
+    { id: "s-c", title: "同刻卡X", summary: null, vitality: "ephemeral", revision: 1, hitCount: 2, lastHitAt: same, createdAt: null },
+  ];
+  host.states.length = 0;
+  host.states.push({ scope: "amber", nodes, edges: [], deliveries: [], deliveryStats: { rounds: 1, totalDelivered: 3, uniqueCards: 3 } }, { l2: true }, null);
+  host.cursor.v = 0;
+  const tree = tab.type({ dsh: { call: async () => ({}) }, sessionId: "session-A" });
+  const rows = flattenVNode(tree).filter((n) => n.props && n.props["data-role"] === "flashback-hit-row");
+  const rowTexts = rows.map((r) => collectText(r));
+  assert.equal(rowTexts.length, 3, "三张双平局卡全部渲染（不足一页）");
+  const text = collectText(tree);
+  assert.ok(text.includes("最近命中（3 张）"), "三张卡归入最近命中组");
+  assert.ok(rowTexts[0].includes("同刻卡Z") && rowTexts[1].includes("同刻卡Y") && rowTexts[2].includes("同刻卡X"),
+    "id 升序 s-a(Z) < s-b(Y) < s-c(X)：标题字母序与 id 序相反仍按 id 排");
+});
+
 // 0.5-13-4：合并页（闪回 = 图谱 + 命中）与图谱 460 画布 / 适应画布按钮。
 test("F2 合并页：图谱 460 画布 + 适应画布按钮；同页同时渲染图谱与最近命中", async () => {
   const host = makeStatefulReact();

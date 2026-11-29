@@ -202,11 +202,11 @@ test("assembleCompleteSystem requires listSections and rejects non-string render
 test("huge request bodies are rejected before capture", async () => {
   // 本用例只针对 8MiB 上限分支：requestTimeoutMs 还原默认 10000（task-9294f9cddcd3f3f0-s4，
   // #4e9294）。此前放大到 30s（task-d010d57ddfbc6d7f-s2，#8540fb）防的是「接收计时器在
-  // 极端并行饥饿下抢在上限分支之前触发、落 timeout 条目令诊断门控误红」；还原默认后实测
-  // 2 路并行连跑 20/20 全稳（8MiB 用例 26–61ms），12 核全饱和的并行饥饿对冲轮再 20/20
-  // （47–131ms），最差距默认 10s 超时仍有 >75 倍余量，放大属多余。且全量跑法
-  // （run-tests.mjs）本就把它放进 --test-concurrency=1 串行池。上限判据与该选项无关，
-  // 断言零改动。
+  // 极端并行饥饿下抢在上限分支之前触发、落 timeout 条目令诊断门控误红」；还原默认后复核
+  // 实测（单进程连跑 20/20 全稳）：8MiB 用例 22.9–155.9ms（中位 30.1），最差 155.9ms 对
+  // 默认 10s 超时约 64 倍余量，放大属多余。12 核全饱和的并行饥饿对冲轮本次未复核（未
+  // 复现），不作论据。且全量跑法（run-tests.mjs）本就把它放进 --test-concurrency=1 串行池。
+  // 上限判据与该选项无关，断言零改动。
   const capture = createLoopbackCapture();
   const { url } = await capture.start();
   try {
