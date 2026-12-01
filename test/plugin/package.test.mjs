@@ -38,20 +38,10 @@ import {
 const WORKQ = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const pkg = JSON.parse(readFileSync(join(WORKQ, "package.json"), "utf8"));
 
-// #c83851：version 等值判据的期望值来源。`docs/releases/` 的文件名就是发版号，
-// 发版时「新增 vX.Y.Z.md + 改 package.json」是同一步；任何一边漏改都会让下方用例变红，
-// 因此不需要在测试里再硬编码一份版本数字。
-const RELEASES_DIR = join(WORKQ, "docs", "releases");
-
-function parseReleaseFile(name) {
-  const match = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?\.md$/.exec(name);
-  if (!match) return null;
-  return {
-    version: `${match[1]}.${match[2]}.${match[3]}${match[4] ? `-${match[4]}` : ""}`,
-    nums: [Number(match[1]), Number(match[2]), Number(match[3])],
-    pre: match[4] ? match[4].split(".") : [],
-  };
-}
+// #c83851：version 等值判据的期望值来源。`CHANGELOG.md` 里最新的一条 `### vX.Y.Z` 标题
+// 就是发版号，发版时「在 CHANGELOG 顶部加一条 + 改 package.json」是同一步；任何一边漏改
+// 都会让下方用例变红，因此不需要在测试里再硬编码一份版本数字。
+const CHANGELOG_FILE = join(WORKQ, "CHANGELOG.md");
 
 function comparePrerelease(left, right) {
   if (left.length === 0 || right.length === 0) return right.length - left.length; // 正式版 > 同号预发布
@@ -71,18 +61,26 @@ function compareReleaseVersions(left, right) {
   return comparePrerelease(left.pre, right.pre);
 }
 
-const latestRelease = existsSync(RELEASES_DIR)
-  ? readdirSync(RELEASES_DIR).map((name) => parseReleaseFile(name)).filter(Boolean).sort(compareReleaseVersions).at(-1) ?? null
-  : null;
+// CHANGELOG 里的版本标题（`### v0.5.1 · 2026-12-01（…）`）就是发版号的唯一声明处。
+const RELEASE_HEADING_RE = /^#{2,4}\s+v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/gm;
 
-test("package.json：version 等于 docs/releases 最新发版记录（#c83851）", () => {
-  assert.ok(latestRelease, "docs/releases must contain at least one vX.Y.Z.md release record (the expected-version source)");
+function parseChangelogReleases(text) {
+  return [...text.matchAll(RELEASE_HEADING_RE)].map((match) => ({
+    version: `${match[1]}.${match[2]}.${match[3]}${match[4] ? `-${match[4]}` : ""}`,
+    nums: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] ? match[4].split(".") : [],
+  }));
+}
+
+const changelogText = existsSync(CHANGELOG_FILE) ? readFileSync(CHANGELOG_FILE, "utf8") : "";
+const latestRelease = parseChangelogReleases(changelogText).sort(compareReleaseVersions).at(-1) ?? null;
+
+test("package.json：version 等于 CHANGELOG 最新条目（#c83851）", () => {
+  assert.ok(latestRelease, "CHANGELOG.md must contain at least one \"### vX.Y.Z\" heading (the expected-version source)");
   assert.equal(pkg.version, latestRelease.version,
-    `package.json version (${pkg.version}) must equal the newest release record docs/releases/v${latestRelease.version}.md; bump both in the same change`);
-  const doc = readFileSync(join(RELEASES_DIR, `v${latestRelease.version}.md`), "utf8");
-  const heading = doc.split(/\r?\n/).find((line) => line.trim() !== "");
-  assert.equal(heading, `# v${latestRelease.version}`,
-    `docs/releases/v${latestRelease.version}.md must lead with "# v${latestRelease.version}"`);
+    `package.json version (${pkg.version}) must equal the newest CHANGELOG entry v${latestRelease.version}; bump both in the same change`);
+  assert.ok(changelogText.includes(`v${latestRelease.version}`),
+    `CHANGELOG.md must carry a heading for v${latestRelease.version}`);
 });
 
 // 树形态判定（R6）：两个跨槽生产文件是否已在树内。owner 合并树 = true。

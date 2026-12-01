@@ -222,7 +222,8 @@ export function checkTarball(root = ROOT) {
     if (!names.has(file)) problems.push(`tarball missing required file: ${file}`);
   }
   // scripts/ 与 test/ 现在是有意纳入的（包内可测）；仍禁止 phase/collab/备份/
-  // node_modules 混入，docs 只带 plugin 子目录。
+  // node_modules 混入。仓库文档（README / DESIGN / AGENTS / USAGE-GUIDE / CHANGELOG）
+  // 只有 README 与 CHANGELOG 随包发；docs/ 下的其余文档一律不进 tarball。
   for (const name of names) {
     if (/^(phase\d|collab|_backup|node_modules|docs\/(?!plugin))/i.test(name)) {
       problems.push(`tarball must not include: ${name}`);

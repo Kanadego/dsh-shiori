@@ -64,9 +64,8 @@
     "scripts",
     "test",
     "cordis.patch.yml",
-    "docs/plugin/INSTALL.md",
-    "docs/plugin/client.md",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

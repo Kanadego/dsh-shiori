@@ -1,287 +1,380 @@
 # dsh-shiori — 开发者设计与维护手册
 
-> **当前版本**：v0.5.0（0.5 批次 0–14 已合并；`package.json` 已为 0.5.0，发版记录见 `docs/releases/v0.5.0.md`）· **宿主兼容**：DSH `>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0`（右支补 0.2.2 预发布比较器，否则 semver 预发布排除规则会静默漏配）· **平台**：Windows / Linux / macOS
->
-> 本文档面向插件维护者与二次开发者，提供：**架构与核心功能全景**、**源码与双根磁盘文件索引**、**全量参数速查表**、以及 **状态/时间线审计与错误码排障指南**。
-
----
-
 ## 1. 核心架构与设计原则
+
+Shiori 是一个 Cordis 插件，不是一个独立服务。`index.mjs` 负责把宿主配置变成运行中的控制器，控制器再向宿主注册系统提示词段、工具与面板 RPC。理解项目可以先抓住这条链：
+
+```text
+宿主配置 → normalizePluginConfig / verifyPluginRoots → controller.start
+                                                   ├─ L0/L1 sections + assemble waterfall
+                                                   ├─ agent/pre-step（L2 投递与自动冷却）
+                                                   ├─ 19 个模型工具
+                                                   └─ 21 个管理 RPC + 浏览器面板
+```
+
+**设计目标不是把所有历史塞进上下文，而是让每一层以合适成本被看见。** 人设与核心每轮常驻，原子事实按命中召回，长专题保留索引、正文按需读取。持久数据与可重建状态分开，避免删缓存顺手删掉记忆。默认 `shadow` 让安装本身不等于接管写入。
 
 ### 1.1 四层记忆分工与双根隔离
 
-Shiori 把角色记忆按注入频率拆成四层，并将**长期业务数据**与**可再生运行状态**拆进两个互不嵌套的根目录：
+| 层                   | 回答的问题                     | 存储与进入上下文的方式                                                                    |
+| -------------------- | ------------------------------ | ----------------------------------------------------------------------------------------- |
+| L0 Persona           | “它是谁、应该如何说话？”       | `<dataRoot>/persona/<scopeId>.md`；active 时注册 `shiori:persona`，order `0`              |
+| L1 Core + Topic 索引 | “长期稳定的事实与入口是什么？” | `<dataRoot>/scopes/<scope>/core.md`；渲染时追加专题一句话索引；`shiori:core`，order `0.5` |
+| L2 Spark             | “这轮与哪个原子事实有关？”     | `<dataRoot>/sparks/scopes/<scope>/sparks.json`；pre-step 命中后作为附件投递               |
+| L3 Topic             | “某件事的完整经过是什么？”     | `<dataRoot>/scopes/<scope>/topics/<key>.md`；L1 只放索引，模型按需读取全文                |
 
-1. **四层记忆分工**
-   - **L0 人设卡（Persona）**：存放在宿主 `personas/<name>.md`，每轮常驻系统提示词最顶部（`shiori:persona`）。
-   - **L1 记忆核心与专题索引（Core + Index）**：`core.md` 正文加上自动派生的专题一句话目录，每轮常驻系统提示词（`shiori:core`）。
-   - **L2 闪回卡（Sparks）**：平时不占上下文；仅在用户当轮发言命中触发词或本地向量语义时，作为当轮附件临时浮回。
-   - **L3 专题档案（Topics）**：长篇资料与实操记录，平时只在 L1 露出标题与摘要，由模型按需调用 `memory_read(topic)` 展开。
-2. **双根物理隔离（`dataRoot` vs `stateRoot`）**
-   - **业务数据根（`dataRoot`）**：存放 `core.md`、`topics/*.md`、`sparks.json` 与写入事务日志，需要定期备份。
-   - **运行状态根（`stateRoot`）**：存放幂等重放账、L2 投递账、L1 快照回退缓存与本地向量索引；全部可由业务数据重建，删掉也能自愈。
+Core 正文与派生专题索引是**两个概念**：索引由渲染层生成，不是写进 `core.md` 的第二节。这样专题新增、归档和标题修改不会反复改写核心正文。
+
+两个根目录承担不同生命周期：
+
+- `dataRoot` 默认 `<DSH_HOME>/shiori-data`：人设、Core、专题、Spark、事务日志与模型缓存，是备份重点。
+- `stateRoot` 默认 `<DSH_HOME>/shiori-state`：工具重放账、L2 扫描/投递账、合法投影、候选、计划、向量索引等。可重建不等于无价值；要完整恢复现场，两个根一起备份。
+- `DSH_HOME` 未设置时回退 `~/.dsh`。两个 null 根各自补默认值，但最终真实路径不得相同或互相嵌套；校验会解析链接，避免词法路径不同、落盘却相同。
+
+**作用域不是模型自述的身份。** scope 由宿主会话证据决定，优先级是 `sessionPersonas > workspacePersonas（最长路径边界匹配）> defaultPersona > global`。工具传入的 `scope`、`root`、`ownerId` 等身份字段即使与可信值相同也拒绝。
 
 ### 1.2 三条核心铁律
 
-- **先来者可写，后来者自动只读（F7 座位心跳）**：当多个宿主（如 Web 与 Desktop）指向同一个 `dataRoot` 时，先启动的宿主持有写权；后启动的宿主自动进入只读模式（读与注入照常，写操作返回 `HOST_LOCKED`）。
-- **绝不静默截断**：L1 写入前必须通过完整快照预算校验，超限直接拒绝报错；外部手改文件导致超限时，自动回退到最近一次合法的 L1 快照，绝不暗中掐头去尾。
-- **身份与作用域由宿主绑定**：工具与面板请求一律不接受模型自传 `scope`；当前用哪张人设卡，完全由宿主按「会话绑定 → 工作区最长前缀匹配 → 默认人设卡 → `global`」顺序决定。
-
----
+1. **安全默认与显式授权。** 默认 `shadow`，不注册 L0/L1 注入、pre-step 投递和 19 个工具。`active` 还必须满足 `allowActive: true`。配置规范化本身不触盘，但 `apply()` 的根校验阶段仍会创建默认根，因此 shadow 不是“绝不写盘”；生产控制器的 shadow `start()` 也不进入 completion 锁创建。
+2. **不静默截断、不静默夹取、不静默改身份。** 超预算、版本冲突、非法参数都要留下明确错误。温度参数非法值报 `INVALID_INPUT`，不是偷偷改到边界。写入靠 CAS、`operationId` 重放与两阶段日志保护。
+3. **自动能力必须有界且可审计。** 冷却只允许 `archive-topic` / `unarchive-topic`，带条数上限、run 账与撤销；不自动 split、merge、rewrite、retention、pinned 或删组。`suggest` 只出清单，`auto` 才会在条件满足后直接执行，**不存在逐操作确认**。
 
 ## 2. 源码目录与数据落盘索引
 
 ### 2.1 源码结构（`src/` & `client/`）
 
-| 目录 / 文件 | 核心职责 |
-|---|---|
-| `index.mjs` | 插件主入口：声明配置 Schema、挂载控制器生命周期与 Web 面板 RPC 通道 |
-| `client/index.js` | 浏览器端原生 React 面板（单文件零构建，含总览、人设与核心、专题、闪回图谱、整理与遗忘、时间线） |
-| `src/core/` | 纯函数核心规则：预算与水位计算（`budget.mjs`）、配置校验（`config.mjs`）、L1 渲染（`render.mjs`）、命名校验（`keys.mjs`） |
-| `src/storage/` | L1/L3 文件仓库（`store.mjs`）：跨进程锁（`lockfile.mjs`）、两阶段事务日志（`journal.mjs`）、YAML 头解析（`frontmatter.mjs`） |
-| `src/service/index.mjs` | 组合 Core 与 Storage 的高层读写服务（提供 `read` / `mutate` / `search` / `listTopics`） |
-| `src/sparks/` | L2 闪回卡子系统：单文件存储（`store.mjs`）、字面匹配（`match.mjs`）、投递状态机（`delivery.mjs`）、关系图（`graph.mjs`）、8 个工具（`tools.mjs`，0.5-5C 起含 `spark_link` / `spark_unlink`） |
-| `src/semantic/` | 本地语义补召回：ONNX 模型懒加载推理（`local.mjs`）与派生句向量库（`store.mjs`） |
-| `src/organize/` | 记忆整理子系统：聚类与孤岛分析（`analyze.mjs`）、候选队列（`queue.mjs`）、受审计划执行器（`executor.mjs`） |
-| `src/forgetting/` | 双轨遗忘子系统：半衰期衰减计算（`decay.mjs`）、批量归档执行器（`executor.mjs`）、冷库只读检索（`cold-search.mjs`） |
-| `src/timeline/index.mjs` | 最近变更时间线：将 Core/Topic 事务日志与 Spark 操作账按时间倒序归并分页 |
-| `src/completion/index.mjs` | 上下文压缩探针状态存储：记录各会话的压缩世代（`epoch`）与消息扫描水位 |
-| `src/host/` | 宿主桥接层：11 个核心与专题工具（`tools.mjs`）、多宿主座位心跳（`seat.mjs`）、压缩事件探针（`compress-probe.mjs`） |
-| `src/plugin/` | 插件装配层：控制器主流程（`controller.mjs`）、配置归一化（`config.mjs`）、面板管理 API（`management.mjs` / `protocol.mjs`）、状态账本（`state.mjs`） |
+| 目录 / 文件                        | 先读什么、解决什么问题                                                                                                                                     |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `index.mjs`                        | 插件入口。`apply()` 串起配置规范化、真实根校验、旧模型缓存迁移、live refs、controller 与 RPC；先从这里看装配顺序                                           |
+| `client/index.js`                  | 单文件原生 React 面板。总览、人设与核心、专题记忆、专题整理、闪回、投递体检、最近变更、设置；无独立构建步骤                                                |
+| `src/plugin/controller.mjs`        | 运行主流程：active 注册、waterfall、pre-step、工具分派、语义重建、状态快照与诊断                                                                           |
+| `src/plugin/config.mjs`            | 配置 Schema、生产预算上限、水位派生、根规则与字段级校验；改默认值或配置路径先读这里                                                                        |
+| `src/plugin/scope.mjs`             | 可信 scope、persona 映射与 `isSubagentAgent`；身份、子代理门控问题集中在这里                                                                               |
+| `src/plugin/persona.mjs`           | L0 人设卡读写、revision 与最近有效投影                                                                                                                     |
+| `src/plugin/state.mjs`             | scope 状态账本；文件名使用 scopeId 的 UTF-8 hex                                                                                                            |
+| `src/plugin/protocol.mjs`          | 管理 RPC 输入输出契约；`client-rpc.mjs` 冻结客户端方法清单并在挂载时交叉断言                                                                               |
+| `src/plugin/management.mjs`        | 面板业务门面：状态、图谱、候选、计划、时间线、温度与销毁                                                                                                   |
+| `src/host/tools.mjs`               | L0/L1/L3 的 11 个模型工具；**输入参数以这里与 `src/sparks/tools.mjs` 为准**                                                                                |
+| `src/host/seat.mjs`                | 多宿主写权座位、心跳、回收；不是简单的进程启动顺序锁                                                                                                       |
+| `src/host/compress-probe.mjs`      | 会话压缩证据；`contextEpoch` 只由成功压缩证据推进                                                                                                          |
+| `src/core/`                        | `config.mjs` 基础默认与关系校验，`budget.mjs` 水位，`render.mjs` L1 渲染，`keys.mjs` 命名，`groups.mjs` 组管理纯逻辑，`errors.mjs` 稳定错误助手                  |
+| `src/storage/`                     | `store.mjs` 文件事务，`lockfile.mjs` 跨进程锁，`journal.mjs` 两阶段日志，`paths.mjs` 路径边界，`purge.mjs` 危险删除                                        |
+| `src/service/index.mjs`            | 组合 Core 与 Storage 的高层读写服务；`src/runtime/` 是另一套高层运行时装配器，不是生产 controller 主调用层                                                   |
+| `src/sparks/`                      | `store.mjs` 单文件卡库与 CAS；`match.mjs` 确定性 0/1 跳召回；`delivery.mjs` 扫描、投递与提交状态机；`graph.mjs` 图谱；`tools.mjs` 8 个工具                 |
+| `src/semantic/`                    | `local.mjs` 懒加载 ONNX，`store.mjs` 派生向量索引，`index.mjs` 召回编排；失败回退字面匹配                                                                  |
+| `src/organize/`                    | 候选分析、队列、受审计划与执行                                                                                                                             |
+| `src/forgetting/`                  | `params.mjs` 12 参数唯一源头，`decay.mjs` 衰减，`topic-temperature.mjs` 温度，`auto.mjs` 自动调度，`executor.mjs` 有界执行，`cold-search.mjs` 冷库只读检索 |
+| `src/timeline/`、`src/completion/` | 合并审计时间线；压缩世代与扫描水位                                                                                                                         |
+| `test/`                            | 按 core/host/storage/service/integration/runtime/completion/acceptance/sparks/organize/forgetting/plugin/semantic 分目录钉住契约                           |
 
 ### 2.2 业务数据根（`dataRoot`）文件清单
 
-推荐路径：`~/.dsh/shiori-data/`。
-
-| 相对路径 | 读写模块 | 用途说明 |
-|---|---|---|
-| `.shiori-lock` | `storage/lockfile.mjs` | Core 与 Topic 写入专用的跨进程文件锁 |
-| `.shiori-seats/<pid>-<id>.json` | `host/seat.mjs` | 多宿主座位心跳文件（每 2 秒刷新一次修改时间，用于选举唯一写者） |
-| `scopes/global/core.md` | `storage/store.mjs` | 全局共享 Core 记忆正文（当前人设无私有 `core.md` 时自动回落读它） |
-| `scopes/global/topics/<key>.md` | `storage/store.mjs` | 全局共享专题文件（与当前人设专题合并展示，同名时人设专题优先） |
-| `scopes/<scopeId>/core.md` | `storage/store.mjs` | 指定人设卡的私有 Core 记忆正文 |
-| `scopes/<scopeId>/topics/<key>.md` | `storage/store.mjs` | 指定人设卡的私有专题文件（含 YAML 头 `title` / `summary` / `archived`） |
-| `journal/<operationId>.json` | `storage/journal.mjs` | Core/Topic 两阶段提交事务日志（提交后长期保留，供崩溃恢复与时间线查询） |
-| `staging/<operationId>/` | `storage/store.mjs` | 写入事务暂存区（保存新内容与原文件备份，提交完成后自动删除） |
-| `state/current.json` | `storage/store.mjs` | 当前提交代序号 `{ generation }` |
-| `sparks/.shiori-lock` | `sparks/store.mjs` | Spark 卡片库专用的跨进程文件锁（与 Core/Topic 锁互不阻塞） |
-| `sparks/scopes/<scopeId>/sparks.json` | `sparks/store.mjs` | 单文件 Spark 数据库：包含卡片表 `records` 与写操作审计账 `ops` |
-| `scopes/<scopeId>/groups.json` | `core/groups.mjs` | Topic 组清单（0.4 S3）：组条目与版本哈希（CAS），组迁移 / 删除经 `group_manage` 工具执行 |
-| `models/<org>/<model>/` | `semantic/local.mjs` | 本地 ONNX 向量模型缓存（0.4-S5 起模型跟业务数据走：`semantic.local.cacheDir` 显式配置优先，留空兑现为 `<dataRoot>/models`） |
-
-> **注**：L0 人设卡存放在宿主 Profile 目录下的 `personas/<name>.md`，由 `src/plugin/persona.mjs` 直接读写并校验版本哈希。
+| 相对路径                              | 责任模块               | 说明                                                                                         |
+| ------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
+| `.shiori-lock`、`.shiori-lock.guard`  | `storage/lockfile.mjs` | Core/Topic 写锁与守卫；默认等待 10 秒、50ms 重试                                             |
+| `.shiori-seats/<pid>-<id>.json`       | `host/seat.mjs`        | 多宿主座位；心跳 2 秒、stale 6 秒、takeover 60 秒、release 4 秒                              |
+| `persona/<scopeId>.md`                | `plugin/persona.mjs`   | L0 人设；同目录 `.ops/<scopeId>/` 为操作账，`.state/<scopeId>.lastvalid.json` 为最近有效投影 |
+| `scopes/<scopeId>/core.md`            | `storage/store.mjs`    | L1 正文；无私有 core 时可回落 global                                                         |
+| `scopes/<scopeId>/topics/<key>.md`    | `storage/store.mjs`    | L3 正文，YAML 头含 `title` / `summary` / `archivedAt` / `archiveOrigin` / `retention` / `group` / `pinned` 等                |
+| `scopes/<scopeId>/groups.json`        | `storage/groups.mjs`   | Topic 组清单与版本哈希；结构校验等纯逻辑在 `core/groups.mjs`                       |
+| `journal/<operationId>.json`          | `storage/journal.mjs`  | Core/Topic 的 prepared → committing → committed 日志                                         |
+| `staging/<operationId>/`              | `storage/store.mjs`    | 新内容与原文件备份，提交后清理                                                               |
+| `state/current.json`                  | `storage/store.mjs`    | 当前提交 generation                                                                          |
+| `sparks/.shiori-lock`                 | `sparks/store.mjs`     | Spark 专用锁，与 Core/Topic 锁分开                                                           |
+| `sparks/scopes/<scopeId>/sparks.json` | `sparks/store.mjs`     | `records` 卡片表与 `ops` 写操作账                                                            |
+| `models/<org>/<model>/`               | `semantic/local.mjs`   | 本地模型；显式 `cacheDir` 优先，否则 `<dataRoot>/models`                                     |
 
 ### 2.3 运行状态根（`stateRoot`）文件清单
 
-推荐路径：`~/.dsh/shiori-state/`（其中 `<scopeHex>` 为 `scopeId` 的 UTF-8 十六进制编码）。
-
-| 相对路径 | 读写模块 | 用途说明 |
-|---|---|---|
-| `tool-ops/<scopeHex>.json` | `plugin/state.mjs` | 写工具幂等重放账（相同 `operationId` 重试时直接返回首次结果） |
-| `l2/<scopeHex>.json` | `plugin/state.mjs` | L2 闪回投递账本（记录已扫描消息、已投递卡片、命中次数与会话压缩世代） |
-| `projections/<scopeHex>.json` | `plugin/state.mjs` | 最近一次合法的 L1 渲染快照（供磁盘文件手改超限时安全回退） |
-| `waterline/<scopeHex>.json` | `plugin/state.mjs` | L1 字符水位低频采样历史（供面板绘制水位趋势） |
-| `queues/<scopeHex>.json` | `plugin/state.mjs` | 记忆整理候选队列快照（待审 / 已审 / 已忽略） |
-| `plans/<scopeHex>.json` | `plugin/state.mjs` | 整理与遗忘生成的待执行计划账本 |
-| `analyze-ops/<scopeHex>.json` | `plugin/state.mjs` | 面板触发分析操作的幂等重放账 |
-| `completion-state-<scope>.json` | `completion/index.mjs` | 上下文压缩探针持久化状态 |
-| `semantic/<scopeId>.json` | `semantic/store.mjs` | 本地模型生成的 Spark 句向量索引（支持在面板一键全量重建） |
-
----
+| 相对路径                        | 责任模块                | 说明                                             |
+| ------------------------------- | ----------------------- | ------------------------------------------------ |
+| `tool-ops/<scopeHex>.json`      | `plugin/state.mjs`      | 写工具幂等重放账                                 |
+| `l2/<scopeHex>.json`            | `plugin/state.mjs`      | L2 扫描、投递去重、命中计数与会话世代            |
+| `projections/<scopeHex>.json`   | `plugin/state.mjs`      | 最近合法 L1 投影，超限手改时安全回退             |
+| `waterline/<scopeHex>.json`     | `plugin/state.mjs`      | L1 水位低频采样                                  |
+| `queues/<scopeHex>.json`        | `plugin/state.mjs`      | 候选队列快照                                     |
+| `plans/<scopeHex>.json`         | `plugin/state.mjs`      | 带签名摘要的计划账；不要手改                     |
+| `analyze-ops/<scopeHex>.json`   | `plugin/state.mjs`      | 分析操作幂等账                                   |
+| `diagnostics/<scopeHex>.json`   | `plugin/state.mjs`      | scope 诊断记录                                  |
+| `topic-activity.jsonl`          | `storage/topic-activity.mjs` | 专题读取、修改、检索与参数变更事件账         |
+| `onboarding.json`               | `plugin/state.mjs`      | 整理向导的关闭、完成与提案标记                |
+| `auto-organize.json`            | `plugin/state.mjs`      | 自动冷却评估锚与 run 审计                       |
+| `completion-state-<encoded>.json` | `completion/index.mjs` | 压缩探针状态；encoded 为 `encodeURIComponent(scopeId)`，超长时为 SHA-256 hex |
+| `semantic/<scopeId>.json`       | `semantic/store.mjs`    | Spark 句向量索引，注意此处用原 scopeId，不是 hex |
+| `completion-lock-<encoded>.json` 及水位文件 | `completion/index.mjs` | 压缩与水位运行文件；controller 调用该模块      |
 
 ## 3. 核心流水线与子系统机制
 
+这一章解释“一轮对话如何用上记忆”以及“记忆如何安全地变化”。这里先说明顺序、取舍和失败时的行为，再在关键位置标出参数、常量与源码入口；完整配置表见第 4 章。
+
 ### 3.1 单轮对话记忆装配与闪回流水线
 
-每次用户在会话中发起一轮对话时，`src/plugin/controller.mjs` 按以下顺序工作：
+可以把一轮会话看成四个连续动作：**先确认是谁在用 → 再放入常驻记忆 → 接着挑出与当前问题有关的卡片 → 最后根据压缩结果决定哪些卡片可以再次出现**。
 
-```text
-[1. 解析可信作用域 (Scope)]
-       └─► 按「会话绑定 → 工作区最长路径匹配 → 默认人设卡 → global」锁定本轮 scopeId
-       │
-[2. 系统提示词瀑布流装配 (system-prompt/assemble)]
-       ├─► 注入 shiori:persona (order: 0)   ──► 读取 personas/<name>.md 作为 L0 人设卡
-       └─► 注入 shiori:core    (order: 0.5) ──► 拼装 L1（core.md 正文 + 合并后的 Topics 一句话索引）
-                                               （若磁盘文件被手改超硬顶，自动回退 projections/ 快照）
-       │
-[3. L2 闪回前置钩子 (agent/pre-step，仅 l2.enabled=true 时运行)]
-       ├─► 提取本轮新增的用户文本消息（过滤已扫描 eventId 与系统注入块）
-       ├─► 0 跳种子召回：先跑触发词字面匹配；若未满额且开启本地向量，再用余弦相似度补召回
-       ├─► 1 跳关系扩散：顺着种子卡的 links 与同实体标签向外扩一跳，按字符与张数预算截断
-       ├─► 同世代去重：过滤当前会话同一压缩世代（epoch）内已投递过的卡片
-       └─► 三阶段落账：写 pending → 注入【记忆卡·非用户发言】附件并记 accepted → 更新命中计数并记 committed
-       │
-[4. 会话运行与压缩探针]
-       └─► 若本轮触发了上下文压缩（compress 完成事件），自动推进该会话的 epoch，解锁此前已投递过的卡片
-```
+**先确认当前会话的可信身份**
+
+控制器从宿主提供的信息确定本轮使用哪一份记忆，而不是相信模型在请求里自报的身份。选择顺序是“会话指定的人设优先，其次匹配工作区，再用默认人设，最后回落到全局记忆”，分别对应 `sessionPersonas`、`workspacePersonas`、`defaultPersona` 与 `global`。工作区匹配遵循最长路径边界，避免把同一目录下的兄弟目录也当成同一个工作区。入口是 `src/plugin/scope.mjs`。
+
+如果宿主明确标记当前会话是子代理，后续的记忆注入与自动召回会跳过：不读取人设和核心，不写注入缓存，也不投递闪回卡。判定集中在 `isSubagentAgent()`：`header.origin === "subagent"`，或 `header.delegationDepth` 是大于 0 的整数。这个限制只针对记忆的自动注入与召回，**不阻止子代理主动调用记忆工具**。宿主没有提供子代理标记，或标记形状无法识别时，按普通会话处理，避免因为宿主版本差异改变顶层会话行为。
+
+**再装配每轮都能看到的内容**
+
+启用完整模式后，控制器向系统提示词注册两段内容：`shiori:persona` 的 order 为 `0`，`shiori:core` 的 order 为 `0.5`，即开头放人设，随后放记忆核心与专题索引。专题索引是读取专题时自动生成的目录，不是人工维护在核心正文里的第二份内容。
+
+如果核心文件被外部改得过大，控制器不会把超长内容硬塞进提示词，也不会静默截断，而是无条件使用 `projections/` 中最近一次合法保存的完整视图；如果连这份视图都没有或也已超限，就明确报告无法装配。这样优先保住已有上下文，同时让问题可见。`budgets.core.cacheLockFallback` 当前只是保留配置字段，生产装配路径没有读取它，不能把它当作回退开关。完整预算关系见 4.2。
+
+**接着挑选本轮值得想起的卡片**
+
+在模型生成回答之前，插件只检查本轮新增的用户正文。系统指令、助手回复、工具结果、历史消息和插件附件都不参与触发词匹配，避免记忆被注入内容反向唤醒。
+
+筛选分两步：
+
+1. **直接命中**：卡片必须属于当前记忆范围、仍在生效、没有被合并或替代。满足这些条件后，先保留全部字面命中，再从未 seen 的命中里按触发词挑选种子卡；已 seen 命中不占种子名额，但最多可选 3 张作为扩散锚点。匹配会统一文本形式，英文不区分大小写，单个英文词按完整单词判断；一张卡有多个触发词命中时，优先采用最长的那一个，长度相同按卡片编号排序。默认最多选 3 张种子卡。
+2. **向外看一跳**：从种子卡和本周期已经命中、但不再重复投递的卡片出发，寻找它们明确关联的卡片，或带有相同实体标签的卡片。明确关联优先于标签共现；一个标签如果出现得过于普遍，就不再用来扩散。默认最多补充 2 张关联卡。
+
+已投递的命中卡仍可作为扩散起点，但不占种子名额。因此，排在前面的旧卡片不会把后面尚未见过的新卡片全部挤掉。候选会先去重、稳定排序，再按名额截断，保证传入卡片的排列顺序不会改变最终结果。实现中的关键约束如下：
+
+| 机制             | 参数 / 常量                                       | 当前值                 |
+| ---------------- | ------------------------------------------------- | ---------------------- |
+| 单轮卡片总数上限 | `spark.maxCards`                                  | 5                      |
+| 种子卡上限       | `MAX_SEEDS`，配置项 `spark.seedCount`             | 3                      |
+| 关联卡上限       | `MAX_RELATED`，配置项 `spark.linkCount`           | 2                      |
+| 已命中锚点上限   | `MAX_ANCHORS`                                     | 3                      |
+| 泛化标签阈值     | `ENTITY_GENERALIZED_THRESHOLD`                    | 出现次数 >5 不扩散     |
+| 投递去重键       | `scopeId/sessionId/contextEpoch/sparkId/revision` | 整体比较，不做反向解析 |
+
+**最后记录投递，并等待下一次机会**
+
+一张卡从准备投递到真正送达，会经历 `pending → accepted → committed` 三个阶段。记录里同时保存所属记忆范围、会话、压缩周期、卡片及其版本。只要这些信息没有变化，同一周期就不会反复投递；卡片内容更新后，则可以被视为新版本再次投递。
+
+上下文成功压缩后，插件才推进该会话的 `contextEpoch`，让此前投递过的卡片重新获得机会。这里只认宿主提供的压缩成功证据，不能由召回模块自行猜测；失败、零块、无块证据与 metaConflict 都不会推进。
+
+以上逻辑集中在 `src/sparks/match.mjs` 与 `src/sparks/delivery.mjs`，压缩证据由 `src/host/compress-probe.mjs` 提供。诊断中的 `literalHitIds` 会保留所有字面命中的卡片编号，包括已 seen 命中，以及因名额限制未能投递的命中，便于区分“没有识别出来”和“识别了但没选中”。
+
+自动冷却的调度在顺序上不受子代理注入门控影响。如果关闭了闪回投递但开启了遗忘功能，模型调用前仍会观察可信用户轮次并判断是否该调度冷却，只是不投递闪回卡。调度仍要求本轮存在 `source.kind === "user"` 的消息、遗忘已开启、插件已启动且未被禁用；心跳或引擎室轮次不会触发。
 
 ### 3.2 关键子系统约定
 
-- **Core / Topic 两阶段写入与自愈（`src/storage/store.mjs`）**
-  - 写入流程：校验版本哈希（CAS）与渲染后总字数 → 新内容与旧备份写入 `staging/` → 记 `journal(prepared)` → 记 `journal(committing)` 并逐个原子替换文件 → 记 `journal(committed)` 并清理 `staging/`。
-  - 崩溃自愈：进程在任意步骤中断，下次启动会自动扫描未完成的 `journal`，安全回滚或补完提交；若替换前发现目标文件被外部手改，立即中止回滚，绝不覆盖用户手改内容。
-- **整理与遗忘的三步受审流（`src/organize/` & `src/forgetting/`）**
-  - 插件绝不在后台自动合并或删除卡片，所有整理与遗忘操作都必须经过：**① 分析生成候选 → ② 预览生成带签名摘要（`planDigest`）的不可变计划 → ③ 用户在面板点击确认执行**。
-  - **双轨遗忘规则**：`evergreen`（常青）卡片永久免疫衰减；`ephemeral`（短期）卡片按年龄与被调用次数（`useCount`）计算半衰期保持率，用得越多衰减越慢。归档后的冷卡仅退出日常触发池，仍可通过 `memory_search(includeArchived: true)` 随时找回。
-- **19 个模型工具分组（仅在 `active` 模式下注册；清单唯一权威 `src/plugin/tool-schemas.mjs:353` 的 `TOOL_NAMES`）**
-  - **L0 人设卡（2 个）**：`soul_read`、`soul_update`
-  - **L1 核心与 L3 专题（9 个）**：`memory_read`、`memory_search`、`memory_append`、`memory_rewrite`、`core_write`、`topic_append`、`topic_create`、`memory_list_topics`、`group_manage`
-  - **L2 闪回卡（8 个）**：`spark_save`、`spark_read`、`spark_update`、`spark_forget`、`spark_feedback`、`spark_graph`、`spark_link`、`spark_unlink`
+**写入与恢复：允许重试，也允许进程中途退出**
+
+写记忆时，插件先确认自己要修改的仍是刚才读到的版本，再检查写入后的完整内容是否超出预算。随后把新内容和原文件备份放进暂存区，开始记录事务，并逐步替换正式文件、提交结果、清理暂存内容。
+
+如果进程在中间退出，下次启动会检查未完成的事务，能够安全继续的就继续，需要回退的就回退。但若发现正式文件已经被外部修改，插件会停止恢复，而不是用旧备份覆盖用户的改动。
+
+同一次写入重试时，调用方可以复用一个操作编号，让服务端直接返回首次结果，避免重复保存。这个编号不是每次都必须手工提供；省略时服务端会生成，但**重试同一次写入时必须沿用原值**。
+
+**多宿主：共用目录时只允许一个写入者**
+
+写权不是简单按进程启动先后决定，而是比较仍存活宿主写入座位的时间；时间相同再比较实例编号，确保选择稳定。没有写权的宿主不会继续修改文件，而是转为只读并明确报告被占用。
+
+短暂的心跳延迟不会立刻触发夺权，否则一次普通卡顿就可能造成两个写入者。只有心跳持续异常、进程退出或编号被复用等情况下，才进入回收流程。若座位目录本身不可写，插件会降级运行，但此时“跨宿主只允许一个写入者”的保证已经减弱，必须通过诊断发现，不能当作仍然成立。
+
+实现位于 `src/host/seat.mjs`；具体等待时间见 4.3。
+
+**整理与遗忘：建议和自动执行是两条路**
+
+卡片的主动整理需要经过“提出候选 → 预览计划 → 用户确认执行”，不会在后台悄悄合并或删除。
+
+专题还有一条受控的自动路径：可以只记录和分析，可以只提出建议，也可以在条件满足后直接执行归档或还原。默认每轮最多处理 20 条，保留最近 50 次运行记录，并支持撤销。自动执行只允许改变专题的归档状态，不会改写正文、拆篇、合并或删除分组；用户手动归档的专题也不会被自动还原。
+
+卡片本身区分常青与短期两类。常青卡不随时间衰减，短期卡会根据年龄和使用次数逐渐失去活跃度。归档只是退出日常触发范围，需要时仍可通过冷搜索找回。
+
+**语义召回：增强匹配，但不成为单点故障**
+
+插件支持关闭语义召回、使用本地模型和预留外部接口三种配置；目前真正实现的是前两种，外部接口会明确报告尚未实现。
+
+本地模型按需加载，不阻塞插件启动。模型下载、加载或推理失败时，本轮退回触发词匹配，对话仍可继续。句向量索引是派生数据，丢失后可以重建；模型文件则不是，需要妥善保留。
+
+**管理面板：返回真实状态，不把降级说成成功**
+
+面板通过固定的一组管理方法读取状态、图谱、计划、温度与时间线。方法清单由协议、客户端和控制器共同校验，任何一侧漏改都会在挂载时暴露。
+
+生产影子模式仍挂载完整管理 RPC，但除状态诊断与 `getTemperatureSettings` 等明确放行的只读方法外，业务数据方法会被 active 守卫拒绝，因此不能浏览记忆正文。工具已经注册，也不代表磁盘写入一定可用；目录不可写等降级情况必须以实际诊断为准。
 
 ### 3.3 0.4 版增量（对齐实现）
 
-- **组管理与主组口径（0.4 P0#2，2026-11-14 用户拍板）**：`group_manage`（action=list/create/update/delete/repair）管理当前 scope 的 Topic 组；一个 topic 可挂多组，但**计数与成员浏览只认主组 `group[0]`**——工具侧组行计数只统计主组（`group_manage` 的 list 分支），面板组页成员列表只归属主组 `row.group[0] === key`（`client/index.js:5125、:5148` 两处过滤），避免多组 topic 在非主组重复计数。删除非空组必须给 `migrateTo`：组内 topic 在同一原子提交里改挂后再删组条目（`group_manage` 的 delete 分支、`src/core/groups.mjs` 的 `deleteGroup`）。`list` 另返回 `dangling` 字段：`topic.group` 里指向清单外组的条目；`action=repair` 走单次 CAS `mutate`（带 `operationId`）只摘这些悬空引用，返回 `cleaned`（实际摘除对数）/`remaining`（提交后重读清单算出的残余）；组清单为空或缺失而 topic 仍有挂载时以 `INVALID_STATE` 拒绝，绝不把全部挂载当悬空清空。
-- **S5 模型目录与自动重建（0.4 P0#3）**：模型缓存落点从 `<stateRoot>/semantic/models` 退役为 `<dataRoot>/models`（`semantic.local.cacheDir` 显式配置优先，空串兑现默认；`src/plugin/controller.mjs:237-253`）。显式 `cacheDir` 必须是绝对路径且不含 `..` 段，`localModelDir` 校验（`src/semantic/local.mjs:334-350`）。面板下载模型完成后**自动串一次向量重建**（同代次幂等，计数器 `autoRebuildAttempts` 经 diagnostics 可观测；`src/plugin/controller.mjs:1024-1056`）；`semantic_rebuild` / `semantic_download` 是保留名通道（dispatchTool 拦截，不占宿主工具名额，`src/plugin/controller.mjs:125-134,852`）。
-- **面板 rootsSource 契约（0.4 P0#1）**：`normalizePluginConfig` 在把 null 根改写为默认根**之前**计算来源标记 `rootsSource = { dataRoot: "explicit"|"default", stateRoot: "explicit"|"default" }`（profileRoot 派生根也属 default），随 settings 冻结下发（`src/plugin/config.mjs:707-710`），面板 `getStatus` 按字段原样回显，不再出现 `[object Object]`（`src/plugin/management.mjs:656-658`）。
-- **wire 11 → 21（0.4 S6 增 `destroyData` 到 11；0.5 批次 4 到 17；0.5 批次 5 到 21）**：面板 RPC 冻结为 `MANAGEMENT_METHODS` 的 **21 个**方法（`src/plugin/protocol.mjs:454`）。0.4 S6 新增 `destroyData`（卸载与焚毁：`confirm` 必须等于当前 dataRoot 原文，只删 dataRoot，stateRoot 与 DSH 配置不动；面板按钮与命令行 `bin/admin.mjs` 共用 `src/storage/purge.mjs` 同一份 fail-closed 校验与删除实现）到 11；0.5 批次 4 新增 `onboardingPreview` / `onboardingApply` / `onboardingMark` 与热度参数三方法 `getTemperatureSettings` / `simulateTemperature` / `recordTemperatureChange` 到 17；0.5 批次 5 新增 auto 冷却/恢复四方法 `getAutoStatus` / `runAutoEvaluation` / `applyAutoChanges` / `undoAutoRun` 到 21。`CONTRACT_METHODS`（`src/plugin/client-rpc.mjs:51`）、`DRAINED_MANAGEMENT_METHODS`（`src/plugin/controller.mjs:2104`，合法地少纯内存 `getStatus` 共 20 个，`methodSetMismatch` 断言防错位）与 client 侧 `RPC_METHODS`（`client/index.js:489`）已同步，挂载校验按 21 方法对齐。
-- **inert 退役（apply 路径）**：0.4-S1 起 `dataRoot`/`stateRoot` 为 null 时解析为 `<DSH_HOME>/shiori-data` / `<DSH_HOME>/shiori-state`（DSH_HOME 取环境变量，缺省 `~/.dsh`；`src/plugin/config.mjs:20-21,654-661,722-729`）——经插件 `apply` 挂载不再产生 inert 状态；`inert` 仅直构/嵌入方传 null 根时可达（`src/plugin/controller.mjs:195-199`）。
+- **组管理更完整**：现在可以列出、创建、修改、删除和修复专题分组。一个专题可以加入多个组，但计数与成员浏览只按第一组归属，避免重复统计。删除非空组时，成员迁移与删组在当前服务中作为同一个事务完成；只有对接旧服务时，才保留“先迁移、再删组”的兼容路径。
+- **模型缓存跟记忆数据走**：模型目录从运行状态根迁到业务数据根，旧缓存条目会被搬到新目录；迁移成功后写 marker，后续启动跳过，失败仅告警并允许下次重试。旧目录路径保留，但其中的旧内容可能已经搬走。显式指定缓存目录时，必须是绝对路径且不能包含上级目录跳转。模型下载完成后，会自动重建一次句向量索引。
+- **默认根来源可追溯**：配置在补全默认目录之前记录路径是用户指定还是自动生成，面板按原值展示，避免把内部对象直接显示给用户。
+- **管理方法扩展到 21 个**：0.4 增加数据销毁，0.5 又增加初始化、温度和自动冷却相关方法。数据销毁要求用户精确确认当前业务数据目录，只删除该目录，不触碰运行状态和宿主配置。
+- **影子之外不再有默认未配置态**：正常加载时，空目录配置会自动解析为默认双根；只有绕过正常加载流程的嵌入调用，才可能进入未配置状态。
 
 ### 3.4 0.5.1 版增量（对齐实现）
 
-- **子代理注入门控（0.5.1，`src/plugin/scope.mjs` 的 `isSubagentAgent`）**：只读 `agent.session.header` 的 `origin`（`=== "subagent"`）与 `delegationDepth`（正整数）；header 缺失或形状异常 fail-open 放行。四个门控点共用同一判定：`assembleWaterfall`、`preStepHandler`、L0 `shiori:persona` provider、L1 `shiori:core` provider——子代理不 pinScope、不读 service、不写 sectionCache、不召回闪回、不落 L2 账本。工具执行路径不受影响。诊断计数 `subagentGateSkips`（waterfall / pre-step 各计一次）。完整口径见 `docs/plugin/SUBAGENT-INJECTION.md`。
-- **图谱簇间加权连线（0.5.1，`clusterEdges`）**：`clusterProjection` 的 `level=1` 新增 `clusterEdges`——`projectGraph` 的无向边按两端节点簇 key 折叠，同簇/自环不计，按无序对聚合 `weight`、`source` 取字典序较小者，排序 `weight` 降序再 `source`/`target`；management wire 恒出数组，protocol `level=1` outputSchema 声明并进 `required`；客户端在簇圆下层按 `weight` 单调映射线宽与透明度，端点不在可见簇集或旧响应缺字段时零连线，`level=2` 渲染不变。
-- **侧边栏入口开关（0.5.1，`ui.sidebarEntry`）**：`Config` / `TOP_LEVEL_KEYS` / `normalizeUi` 与 controller 挂载白名单 `validateControllerSettings` 同口径；客户端 `readSidebarEntryFlag` 读宿主配置快照，仅 ready 且显式 `true` 才注册 `sidebar.panellist`，读不到一律按 `false`。不清空 main 槽位与详情页入口。
-
----
+- **子代理不再自动继承主会话记忆**：统一通过宿主标记识别子代理，跳过人设、核心与闪回的自动注入。判断只看子代理来源和委派深度，不把“存在父会话”当作依据，因为普通分叉会话也可能带有该字段。工具调用不受影响；自动冷却在顺序上不受该门控阻挡，但仍只观察可信用户轮次。
+- **图谱概览增加簇间关系**：在原有分组概览上，把卡片之间的关联汇总为分组与分组之间的连线，线条粗细表示关联数量。level 1 跳过同簇边；level 2 保留现有跨簇 incident edges，簇内详情不因本次概览增强而重写。旧响应缺少这项数据时不画线。
+- **侧边栏入口改为可选**：默认不注册侧边栏的记忆入口，需要显式开启并在插件重载后生效。该开关不改变主界面槽位，也不影响详情页入口。
 
 ## 4. 参数与配置去哪里查
 
-插件参数分为三层：**宿主基础与功能开关**、**容量预算与水位（`budgets`）**、以及 **源码内部常量**。
+参数分三层：**用户可配的宿主设置**、**容量与水位预算**、**源码内部常量**。新增字段必须同时考虑 Schemastery Schema、`TOP_LEVEL_KEYS`、字段级 normalize、controller 校验与面板；只改 Schema 会留下运行时第二套真相。
 
 ### 4.1 第一层：宿主基础与功能开关（`cordis.patch.yml` / 插件设置页）
 
-定义在 `src/plugin/config.mjs:228-298`：
+| 参数路径                             | 默认值                       | 语义与生效边界                                                            |
+| ------------------------------------ | ---------------------------- | ------------------------------------------------------------------------- |
+| `mode`                               | `"shadow"`                   | active 才注册工具与注入；装配期决策                                       |
+| `allowActive`                        | `false`                      | active 的显式确认                                                         |
+| `dataRoot` / `stateRoot`             | `null`                       | 各自补 `<DSH_HOME>/shiori-data` 与 `shiori-state`；真实路径不得相同或嵌套 |
+| `ownerId`                            | `"local"`                    | 部署配置中的可信单用户标识，模型不可传                                    |
+| `defaultPersona`                     | `null`                       | 默认人设；null 回落 global                                                |
+| `sessionPersonas`                    | `[]`                         | `{sessionId, persona}`；会话级最高优先级                                  |
+| `workspacePersonas`                  | `[]`                         | `{workspace, persona}`；绝对工作区路径，最长边界匹配                      |
+| `budgets`                            | 见 4.2                       | 标为 volatile，但运行插件多消费装配快照，不要假设保存即采用               |
+| `l2.enabled`                         | `false`                      | L2 自动投递总开关                                                         |
+| `l2.clustersVersion`                 | `1`                          | 图谱分簇规则版本；服务端现算，供消费方判断是否重算                        |
+| `organize.enabled`                   | `false`                      | 候选/计划/执行                                                            |
+| `forgetting.enabled`                 | `false`                      | 遗忘功能；显式 `includeArchived` 冷搜不受它限制                           |
+| `forgetting.autoMode`                | `"suggest"`                  | off/suggest/auto；只有 enabled 与调度条件满足才有自动行为                 |
+| `forgetting.policy.baseHalfLifeDays` | `30`                         | ephemeral 基础半衰期                                                      |
+| `forgetting.policy.maxHalfLifeDays`  | `240`                        | 使用次数加成后的上限                                                      |
+| `forgetting.policy.archiveScore`     | `0.25`                       | 保持率低于此值进入归档提议                                                |
+| `semantic.provider`                  | `"none"`                     | none/local/api；api 未实现                                                |
+| `semantic.local.model`               | `"Xenova/bge-small-zh-v1.5"` | 仓库 id，local 开启后按需下载                                             |
+| `semantic.local.dims`                | `512`                        | 必须与模型输出维度一致                                                    |
+| `semantic.local.dtype`               | `"fp32"`                     | fp32/fp16/q8；模型体积以实际下载制品为准                           |
+| `semantic.local.cacheDir`            | `""`                         | 空串用 `<dataRoot>/models`；非空必须绝对且无 `..` 段                      |
+| `semantic.local.mirror`              | `"https://hf-mirror.com/"`   | 非空下载镜像                                                              |
+| `semantic.minSimilarity`             | `0.55`                       | 实际校验 `(0, 1]`；Schema 描述中的 `0.01–1` 不是严格下界                  |
+| `semantic.api.endpoint` / `keyRef`   | `null` / `null`              | 预留契约；keyRef 是引用名，不存明文密钥                                   |
+| `temperature`                        | 见下表                       | 整块 volatile，面板先预览后应用；保存本身不触发 auto                      |
+| `ui.sidebarEntry`                    | `false`                      | 侧边栏入口，装配期生效                                                    |
 
-| 参数路径 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `mode` | `"shadow" \| "active"` | `"shadow"` | 运行模式：`shadow` 为只读影子；设为 `active` 才挂载工具与提示词注入 |
-| `allowActive` | `boolean` | `false` | 启用 `active` 模式的双重确认开关（`mode: "active"` 时必须设为 `true`） |
-| `dataRoot` | `string \| null` | `null` | 业务数据根目录绝对路径（不能与 `stateRoot` 相同或互相嵌套）；0.4-S1 起 `null` 在加载阶段自动解析为 `<DSH_HOME>/shiori-data` 并自动创建目录（`src/plugin/config.mjs:231`） |
-| `stateRoot` | `string \| null` | `null` | 运行状态根目录绝对路径（不能与 `dataRoot` 相同或互相嵌套）；0.4-S1 起 `null` 自动解析为 `<DSH_HOME>/shiori-state`（`src/plugin/config.mjs:232`） |
-| `defaultPersona` | `string \| null` | `null` | 默认人设卡名（对应 `personas/<name>.md`）；`null` 表示默认使用 `global` |
-| `sessionPersonas` | `Array<{sessionId, persona}>` | `[]` | 会话级人设卡指定列表（优先级最高） |
-| `workspacePersonas` | `Array<{workspace, persona}>` | `[]` | 工作区目录绑定的人设卡列表（按最长路径前缀匹配） |
-| `l2.enabled` | `boolean` | `false` | 是否开启每轮对话前的 L2 Spark 自动闪回投递 |
-| `organize.enabled` | `boolean` | `false` | 是否开启面板「记忆整理」分析、预览与执行功能 |
-| `forgetting.enabled` | `boolean` | `false` | 是否开启面板「双轨遗忘」分析、预览与归档功能 |
-| `forgetting.policy.baseHalfLifeDays` | `number` | `30` | `ephemeral` 短期卡片的基础半衰期天数 |
-| `forgetting.policy.maxHalfLifeDays` | `number` | `240` | 经使用次数加成后的最大半衰期天数上限 |
-| `forgetting.policy.archiveScore` | `number` | `0.25` | 保持率低于该分值时进入归档提议名单（范围 `0–1`） |
-| `semantic.provider` | `"none" \| "local" \| "api"` | `"none"` | L2 语义补召回方式：`none` 关闭；`local` 使用本地 ONNX 模型 |
-| `semantic.minSimilarity` | `number` | `0.55` | 本地语义补召回的余弦相似度门槛（范围 `0.01–1`） |
-| `semantic.local.model` | `string` | `"Xenova/bge-small-zh-v1.5"` | 本地向量模型的 HuggingFace 仓库 ID（首次开启时按需下载） |
-| `semantic.local.dims` | `number` | `512` | 向量维度（需与模型输出维度一致） |
-| `semantic.local.dtype` | `"fp32" \| "fp16" \| "q8"` | `"fp32"` | 模型推理精度（`fp32` 约 91MB；`q8` 约 23MB 速度最快） |
-| `semantic.local.cacheDir` | `string` | `""` | 模型缓存路径（0.4-S5 起留空使用 `<dataRoot>/models`；显式给出必须是绝对路径且不含 `..` 段，`src/semantic/local.mjs:334-350` 校验） |
-| `semantic.local.mirror` | `string` | `"https://hf-mirror.com/"` | 模型下载镜像站地址 |
-| `ui.sidebarEntry` | `boolean` | `false` | 是否注册侧边栏「记忆」入口；装配期生效，改动后需重载插件（0.5.1 · #0cf9c4） |
+**volatile 不等于立即改变运行策略。** 人设映射 live refs 下一次调用读取；温度与 forgetting 在执行层实时解包。budgets、mode、allowActive、defaultPersona 等仍受装配快照或重载边界约束，应以对应实现和测试为准。
+
+12 项温度参数唯一源头是 `src/forgetting/params.mjs` 的 `DEFAULT_TEMPERATURE_PARAMS` / `PARAM_SPECS`：
+
+| 参数                  | 默认 | 范围       | 含义                      |
+| --------------------- | ----:| ---------- | ------------------------- |
+| `s0Days`              | 30   | 7–90 天    | 新生 Topic 初始有效半衰期 |
+| `sMaxDays`            | 180  | 60–365 天  | 间隔巩固上限              |
+| `consolidateGain`     | 0.5  | 0–1        | 间隔巩固增益              |
+| `readAlpha`           | 0.35 | 0.1–0.6    | read 加热系数             |
+| `updatedFloor`        | 85   | 50–100     | 修改后的温度保底          |
+| `readDedupHours`      | 24   | 6–72 小时  | read 去重窗口             |
+| `coolThreshold`       | 25   | 10–40      | 冷却线                    |
+| `restoreThreshold`    | 50   | 30–80      | 恢复线                    |
+| `minCooldownDays`     | 30   | 7–90 天    | 最小冷却年龄              |
+| `minRestoreGraceDays` | 14   | 3–30 天    | 手动恢复保护期            |
+| `maxOpsPerRun`        | 20   | 1–50 整数  | 单轮最大执行条数          |
+| `evaluateEveryHours`  | 24   | 6–168 小时 | 距上次成功评估的周期      |
+
+交叉约束：`sMaxDays > s0Days`、`restoreThreshold >= coolThreshold + 10`、`minRestoreGraceDays <= minCooldownDays`。非法值不 clamp。
 
 ### 4.2 第二层：容量预算与水位参数（`budgets.*`）
 
-- **去哪里查定义与默认出厂值**：`src/core/config.mjs:9-27`（`DEFAULT_CONFIG`）
-- **去哪里查生产上限与水位派生**：`src/plugin/config.mjs:129-134`（`derivedWaterDefaults`）、`360-363`（`BUDGET_CEILINGS`）
-- **水位校验关系**：整体必须满足 `softAt <= targetChars < hardAt < hardCapChars`，以及 `seedCount + linkCount <= maxCards`。
+基础默认与关系校验在 `src/core/config.mjs/DEFAULT_CONFIG`；生产上限与水位派生的默认值在 `src/plugin/config.mjs/BUDGET_CEILINGS` 及 normalize。
 
-| 路径 | 默认值 | 生产上限 | 作用说明 |
-|---|---|---|---|
-| `budgets.persona.maxChars` | `12000` | `60000` | L0 人设卡允许的最大字符数 |
-| `budgets.core.hardCapChars` | `10000` | 无硬上限 | L1（`core.md` 正文 + 派生专题索引）硬顶字符数，超限拒绝写入 |
-| `budgets.core.targetChars` | `8000` | `< hardAt` | L1 整理目标字符数（必须落在软水位与硬水位之间） |
-| `budgets.core.softChars` | `7500` | `<= targetChars` | L1 软水位字符数（未显式配置时按 `hardCapChars × softRatio` 自动计算） |
-| `budgets.core.hardChars` | `9000` | `< hardCapChars` | L1 硬水位字符数（未显式配置时按 `hardCapChars × hardRatio` 自动计算） |
-| `budgets.core.softRatio` | `0.75` | `< hardRatio` | 软水位占硬顶的比例 |
-| `budgets.core.hardRatio` | `0.90` | `< 1.0` | 硬水位占硬顶的比例 |
-| `budgets.core.cacheLockFallback` | `false` | `boolean` | 磁盘文件被外部手改超硬顶时，是否静默使用 `projections/` 旧快照而不报错 |
-| `budgets.spark.maxChars` | `600` | `600` | 单轮 L2 闪回附件允许注入的最大总字符数 |
-| `budgets.spark.inlineMaxChars` | `100` | `100` | 单张 Spark 卡内联全文的字符上限（超过此长度只注入卡片摘要 `summary`） |
-| `budgets.spark.maxCards` | `5` | `5` | 单轮最多投递几张 Spark 卡 |
-| `budgets.spark.seedCount` | `3` | `3` | 0 跳直接命中（字面 + 语义）最多选入几张种子卡 |
-| `budgets.spark.linkCount` | `2` | `2` | 1 跳关系扩散最多补充几张关联卡 |
+| 路径                     | 默认  | 上限 / 关系                    | 作用                                     |
+| ------------------------ | -----:| ------------------------------ | ---------------------------------------- |
+| `persona.maxChars`       | 12000 | ≤60000                         | L0 最大字符                              |
+| `core.hardCapChars`      | 10000 | 正整数                         | L1 完整渲染硬顶                          |
+| `core.targetChars`       | 8000  | softChars ≤ target < hardChars | 整理目标                                 |
+| `core.softChars`         | 7500  | ≥1，≤target                    | 软水位；显式值优先                       |
+| `core.hardChars`         | 9000  | ≥2，>soft，<hardCapChars       | 硬水位；等于 hardCap 也拒绝              |
+| `core.softRatio`         | 0.75  | 0 < softRatio < hardRatio < 1  | 未给 softChars 时派生                    |
+| `core.hardRatio`         | 0.90  | 同上                           | 未给 hardChars 时派生                    |
+| `core.cacheLockFallback` | false | boolean                        | 保留字段；生产 L1 装配路径不读取，当前不影响投影回退       |
+| `spark.maxChars`         | 600   | ≤600                           | 单轮附件总字符                           |
+| `spark.inlineMaxChars`   | 100   | ≤100                           | 单卡全文；超出只给 summary               |
+| `spark.maxCards`         | 5     | ≤5                             | 单轮卡数                                 |
+| `spark.seedCount`        | 3     | ≤3                             | 种子数                                   |
+| `spark.linkCount`        | 2     | ≤2                             | 关联数；seedCount + linkCount ≤ maxCards |
+
+水位与 ratio 同时给定时，**softChars/hardChars 是权威**；ratio 由水位回推，避免双源真相。
 
 ### 4.3 第三层：源码内部硬编码常量（调优与排障查这里）
 
-| 常量名 | 当前值 | 所在文件与行号 | 说明 |
-|---|---|---|---|
-| `SEAT_HEARTBEAT_MS` | `2000` (2 s) | `src/host/seat.mjs:41` | 多宿主座位文件刷新修改时间的心跳间隔 |
-| `SEAT_STALE_MS` | `6000` (6 s) | `src/host/seat.mjs:42` | 座位心跳超时告警阈值（PID 仍存活时不夺权，防止短暂卡顿造成双写） |
-| `SEAT_TAKEOVER_MS` | `60_000` (60 s) | `src/host/seat.mjs:45` | PID 存活但心跳停止超 60 秒时，判定为系统 PID 复用并强制接管写权 |
-| `SEAT_RELEASE_MS` | `4000` (4 s) | `src/host/seat.mjs:47` | 先启动的宿主退出后，后启动宿主等待多久自动升格为可写 |
-| `MAX_KEY_CHARS` | `128` | `src/storage/paths.mjs:29` | Topic key、Scope ID 与 `operationId` 的最大字符长度 |
-| `ANALYZE_CANDIDATE_LIMIT` | `1000` | `src/plugin/management.mjs:66` | 单次记忆整理分析扫描的最大候选条数 |
-| `SEMANTIC_REBUILD_BATCH` | `20` | `src/plugin/controller.mjs:141` | 面板点击「重建向量」时每批计算向量的卡片张数（批间让出事件循环） |
-| `TIMELINE_JOURNAL_SCAN_LIMIT` | `4000` | `src/timeline/index.mjs:28` | 时间线单次按修改时间扫描的最新 journal 文件数上限 |
-
----
+| 常量                                        | 值        | 位置                    | 排障意义                         |
+| ------------------------------------------- | ---------:| ----------------------- | -------------------------------- |
+| `SEAT_HEARTBEAT_MS`                         | 2000ms    | `host/seat.mjs`         | 座位心跳                         |
+| `SEAT_STALE_MS`                             | 6000ms    | `host/seat.mjs`         | 心跳老化起点，不等于立即夺权     |
+| `SEAT_TAKEOVER_MS`                          | 60000ms   | `host/seat.mjs`         | PID 疑似复用的接管窗口           |
+| `SEAT_RELEASE_MS`                           | 4000ms    | `host/seat.mjs`         | 前座位退出后的升格等待           |
+| `MAX_KEY_CHARS`                             | 128       | `storage/paths.mjs`     | key/scope/operationId 长度边界   |
+| `MAX_SEEDS` / `MAX_RELATED` / `MAX_ANCHORS` | 3 / 2 / 3 | `sparks/match.mjs`      | 即使调用方传更大值也钳制         |
+| `ENTITY_GENERALIZED_THRESHOLD`              | 5         | `sparks/match.mjs`      | 出现次数 **>5** 的 entity 不扩散 |
+| `SEMANTIC_REBUILD_BATCH`                    | 20        | `plugin/controller.mjs` | 向量重建每批卡数                 |
+| `ANALYZE_CANDIDATE_LIMIT`                   | 1000      | `plugin/management.mjs` | 单次分析候选上限                 |
+| `TIMELINE_JOURNAL_SCAN_LIMIT`               | 4000      | `timeline/index.mjs`    | 时间线扫描 journal 上限          |
 
 ## 5. 状态、审计记录与错误码怎么看、怎么查
 
 ### 5.1 审计记录位置与常用查询命令
 
-Shiori 的所有写入操作都留有结构化账本：Core/Topic 变更记在 `<dataRoot>/journal/`，Spark 变更记在 `sparks.json` 的 `ops` 字段，也可直接在 Web 面板「时间线」页查看合并视图。
-
-**常用终端排查命令**：
+Core/Topic 看 `<dataRoot>/journal/`，Spark 看 `sparks.json` 的 `ops`，L2 看 `<stateRoot>/l2/<scopeHex>.json`，工具重放看 `tool-ops`。面板「最近变更」与「投递体检」是更方便的入口。
 
 ```bash
-# 1. 查当前哪个宿主进程占着写权座位（排查为什么报 HOST_LOCKED）
-cat ~/.dsh/shiori-data/.shiori-seats/*.json
+# 用实际路径替换默认根；查看多宿主座位
+ls -l ~/.dsh/shiori-data/.shiori-seats/
 
-# 2. 看最近 5 笔 Core / Topic 写入事务日志
-ls -t ~/.dsh/shiori-data/journal/*.json | head -n 5 | xargs tail -n +1
+# 最近的事务文件（文件名含 operationId，内部 phase 才是提交真相）
+ls -lt ~/.dsh/shiori-data/journal/ | head
 
-# 3. 查是否有未正常提交（非 committed）的残留事务
-grep -rn '"phase":' ~/.dsh/shiori-data/journal/ | grep -v '"committed"'
-
-# 4. 看某个 scope（如 amber）的 Spark 卡片总数与最近 5 次写操作记录
-node -e '
-  const db = JSON.parse(fs.readFileSync(process.env.HOME + "/.dsh/shiori-data/sparks/scopes/amber/sparks.json", "utf8"));
-  console.log("卡片总数:", Object.keys(db.records || {}).length);
-  console.log("最近操作:", Object.entries(db.ops || {}).slice(-5));
+# 查看某 scope 的 Spark 摘要（不要只凭 ops 推断卡片状态）
+node --input-type=module -e '
+  import fs from "node:fs";
+  const p = process.env.HOME + "/.dsh/shiori-data/sparks/scopes/amber/sparks.json";
+  const db = JSON.parse(fs.readFileSync(p, "utf8"));
+  console.log({ records: Object.keys(db.records ?? {}).length, ops: Object.keys(db.ops ?? {}).length });
 '
 
-# 5. 看 L2 闪回账本中的会话压缩世代（epoch）与累计投递包数
-node -e '
-  const hex = Buffer.from("amber", "utf8").toString("hex");
-  const l2 = JSON.parse(fs.readFileSync(process.env.HOME + "/.dsh/shiori-state/l2/" + hex + ".json", "utf8"));
-  console.log("会话世代:", l2.sessionEpochs, "已投递包数:", Object.keys(l2.committed || {}).length);
+# 查看 L2 会话世代账；scopeHex 是 UTF-8 hex
+node --input-type=module -e '
+  import fs from "node:fs";
+  const scope = "amber";
+  const hex = Buffer.from(scope, "utf8").toString("hex");
+  const p = process.env.HOME + "/.dsh/shiori-state/l2/" + hex + ".json";
+  const db = JSON.parse(fs.readFileSync(p, "utf8"));
+  console.log({ sessionEpochs: db.sessionEpochs, committed: Object.keys(db.committed ?? {}).length });
 '
 ```
 
-### 5.2 标准错误码（`Error.code`）全量速查字典
+**排障纪律**：优先读 `error.code` 与 `error.details`（如 `details.reason`、`details.file`、`details.ioCode`），不要把本地化 message 当稳定接口。写失败与写后刷新失败要分开判断，不能把刷新异常报成写入失败。
 
-Shiori 所有异常均带有稳定的 `error.code` 属性，按场景分类如下：
+### 5.2 常用错误码（`Error.code`）速查字典
 
 #### A. 写入冲突、容量超限与参数校验
-| `error.code` | 触发原因 | 排障与处理办法 |
-|---|---|---|
-| `REVISION_CONFLICT` | **乐观锁冲突**：传入的 `expectedRevision`（或候选队列版本号）与磁盘当前版本不一致 | 先重新调用 `memory_read()`、`soul_read()` 或 `spark_read()` 拿到最新 `revision`，再基于新内容重提修改 |
-| `BUDGET_REJECTED` / `BUDGET_EXCEEDED` | **字数超硬顶**：写入后完整 L1（`core.md` + 专题索引）超过 `hardCapChars`，或 L0 人设卡超过 `persona.maxChars` | 把 `core.md` 里的长篇实操记录拆进 `topics/` 专题，或在设置里调大 `hardCapChars`（注意同步调整 `targetChars`） |
-| `INVALID_INPUT` | **入参不合法**：字段类型不对、传入了未定义的额外字段、尝试在工具参数里传 `scope`、或专题名触碰了 Windows 保留字/特殊字符 | 对照报错信息里的字段名修正参数；专题名不要用 `core`、`CON`/`NUL` 或斜杠等路径字符 |
-| `NOT_FOUND` | **目标不存在**：对还不存在的专题调了 `topic_append`，或查询了不存在的 `sparkId` / `planId` | 新建专题必须先调 `topic_create`；查 Spark 卡时确认当前会话所在的人设作用域是否正确 |
+
+| `error.code`                          | 原因                                     | 处理                                                   |
+| ------------------------------------- | ---------------------------------------- | ------------------------------------------------------ |
+| `REVISION_CONFLICT`                   | expectedRevision 或队列版本落后          | 重读最新 revision 与正文，再基于新内容修改             |
+| `BUDGET_REJECTED`                  | L0/L1/L2 超预算                          | 下沉专题、压缩卡片或调整水位；不要绕过预算直接覆盖文件 |
+| `BUDGET_EXCEEDED`                  | 当前仅保留在协议错误码词表，未发现运行时抛出点 | 不要以它为实际写入错误的唯一判据；优先处理 BUDGET_REJECTED |
+| `INVALID_INPUT`                       | 类型、必填项、未知键、路径或交叉关系错误 | 按字段名与 details 修正；不要猜 message 子串           |
+| `NOT_FOUND`                           | 专题、卡片或计划不存在                   | 专题先 create；确认 scope 与对象类型                   |
 
 #### B. 多宿主锁、挂载模式与权限拦截
-| `error.code` | 触发原因 | 排障与处理办法 |
-|---|---|---|
-| `HOST_LOCKED` | **从属宿主只读保护**：已有更早启动的另一个 DSH 实例（如同时开了 Desktop 和 Web）占着写权座位 | 关掉先启动的那个 DSH 实例，等待约 4 秒后本实例会自动升格为可写；或者直接在先启动的实例上修改 |
-| `LOCK_BUSY` | **文件写锁争用超时**：等待 `.shiori-lock` 超过 10 秒仍未拿到锁 | 检查是否有卡死的 Node 进程占着锁；若持锁进程已退出，锁模块会在下次操作时自动接管并把旧锁改名为 `.residue-*` |
-| `NOT_CONFIGURED` | **未配置双根路径**：仅直构/嵌入方路径可达——0.4-S1 起 `apply` 挂载时 `dataRoot`/`stateRoot` 为 `null` 会自动解析为 `<DSH_HOME>/shiori-data` / `<DSH_HOME>/shiori-state`，不再产生 inert；直构传 null 根才进入 `inert`（`src/plugin/controller.mjs:195-199`） | 在设置中填好 `dataRoot` 与 `stateRoot` 的绝对路径（或交由默认根解析），并开启 `mode: "active"` 与 `allowActive: true` |
-| `UNSUPPORTED` | **功能开关未开或处于只读模式**：在 `shadow` 模式下调了写接口，或未开启 `organize.enabled` / `forgetting.enabled` 就调用了分析与计划接口 | 将 `mode` 切到 `"active"`，并在设置里打开对应的子系统开关 |
-| `UNAUTHORIZED` | **受审计划未授权或已过期**：调用 `executePlan` 时缺少面板确认标记，或计划生成后底层卡片已被改过 | 回到面板重新点一次「预览计划」，拿到最新的 `planId` 与 `planDigest` 后再点确认执行 |
+
+| `error.code`     | 原因                           | 处理                                                                                          |
+| ---------------- | ------------------------------ | --------------------------------------------------------------------------------------------- |
+| `HOST_LOCKED`    | 其他座位持有写权               | 在写权宿主操作，或关闭它并等待 release 窗口                                                   |
+| `LOCK_BUSY`      | 文件锁等待超时                 | 查持锁进程与锁年龄；不要在有活动写者时手删锁                                                  |
+| `NOT_CONFIGURED` | 嵌入路径未配置根               | 正常 apply 会补默认根；检查直构/嵌入调用方                                                    |
+| `UNSUPPORTED`    | 功能关闭或 active 根不可写降级 | 检查 mode、allowActive、organize/forgetting 开关与根权限；19 工具注册不等于业务写路径一定可用 |
+| `UNAUTHORIZED`   | 数据销毁要求 owner principal        | 换用 owner 身份；不要通过 payload 伪造身份                       |
+| `AUTHORIZATION_REQUIRED` | 整理计划或向导执行被取消、授权被撤销 | 重新发起并确认最新计划，检查调用 signal 是否已中止           |
+
+管理 RPC 在业务层外还有传输错误码：`shiori/rpc-stopped`、`shiori/unauthorized`、`shiori/invalid-session`、`shiori/unsupported`；未分类异常会包装为 `INTERNAL`。这些码用于区分 RPC 停止、连接身份、宿主会话与方法可用性，不要与上面的业务错误码混为一谈。
 
 #### C. 磁盘状态与文件系统异常
-| `error.code` | 触发原因 | 排障与处理办法 |
-|---|---|---|
-| `INVALID_STATE` | **落盘数据格式损坏**：JSON 账本被截断、文件编码不是合法 UTF-8、或手改专题 Markdown 时破坏了顶部 YAML 头格式 | 看 `error.details.file` 指向哪个文件：若在 `stateRoot` 下可直接删掉该文件让插件自动重建；若在 `dataRoot` 下对照备份修复格式 |
-| `IO_ERROR` | **底层文件系统报错**：磁盘满（`ENOSPC`）、目录无写权限（`EACCES` / `EPERM`）等 | 检查磁盘剩余空间与目录权限（原始系统错误码保存在 `error.details.ioCode` 中） |
 
----
+| `error.code`           | 原因                                      | 处理                                                                     |
+| ---------------------- | ----------------------------------------- | ------------------------------------------------------------------------ |
+| `INVALID_STATE`        | 账本损坏、YAML/UTF-8 格式错误、状态不一致 | 看 details.file；stateRoot 派生状态可在备份后重建，dataRoot 对照备份修复 |
+| `IO_ERROR`             | ENOSPC、EACCES、EPERM 等                  | 查空间、权限与 details.ioCode                                            |
+| `SEMANTIC_UNAVAILABLE` | 语义依赖、模型完整性、磁盘或推理失败      | 当前召回回退字面；修复模型后重建索引                                     |
+| `NOT_IMPLEMENTED`      | 调用了预留能力，如 semantic.provider=api  | 改用 local 或等待实现，不要当作网络错误重试                              |
 
 ## 6. 高频故障排查速查表（Troubleshooting）
 
-| 现象 | 第一步查什么 | 根因判据与修复办法 |
-|---|---|---|
-| **修改 `hardCapChars` 后插件启动报错** | 看启动日志里的 `INVALID_INPUT` 提示 | • 报错 `core.targetChars must be < derived hardAt`：因为软硬水位默认按 `hardCapChars × 0.75 / 0.90` 算出，调小硬顶或调大 `targetChars` 时必须保证 `softAt <= targetChars < hardAt < hardCapChars` |
-| **面板顶部出现黄条，所有写操作报 `HOST_LOCKED`** | 面板「总览」页看只读诊断，或查 `<dataRoot>/.shiori-seats/` | • 同时运行了两个 DSH 进程（例如 Web 和 Desktop 共用同一个 `shiori-data`）<br>• 关掉先开的那个进程，等 4 秒即可恢复可写；若旧进程早已被强杀但 PID 恰好被系统其它进程复用，等满 60 秒会自动接管（也可手动删掉旧的 seat JSON 文件） |
-| **手改了 `core.md`，但对话里还是旧内容** | 打开面板「人设与核心」页看字符水位与告警 | • 手改后的 `core.md` 加上专题索引总字数超过了 `hardCapChars`，触发了 `projections/` 安全快照回退 → 删减字数或调大预算即可恢复<br>• 检查宿主是否同时开启了内置 `dsh-persona` 的 `complete: true` 覆盖了系统提示词段落 |
-| **存了 Spark 卡，但提到关键词没触发闪回** | 打开面板「闪回图谱」页看投递记录，或查配置 `l2.enabled` | • 设置里 `l2.enabled` 没开（默认为 `false`）<br>• 这张卡在**当前会话已经投递过一次**（同一压缩世代内不会重复塞同一张卡，等发生上下文压缩或新开会话就会重新触发）<br>• 卡片存进了别的 `scope`（例如存进了 `global`，但当前会话绑定的是 `amber`——Spark 卡在不同人设之间严格隔离，不混投） |
-| **开启本地语义召回（`local`）后没有模糊命中** | 打开面板「闪回图谱」页检查语义索引状态 | • 开启开关不会在启动时阻塞计算历史旧卡的向量 → 在面板点击 **「重建向量」** 按钮即可分批补齐<br>• 若模型下载失败，检查 `semantic.local.mirror`（默认 `https://hf-mirror.com/`）在本机网络是否可达 |
-| **开发改完代码怎么跑测试和发版前自检？** | 仓库根目录 `package.json` 的 `scripts` | • 跑全套单元测试：`npm test`<br>• 只跑插件与协议层测试：`npm run test:p5`<br>• 发版前检查导出文件与包结构：`npm run verify:package` |
+| 现象                         | 先查                                       | 判据与处理                                                                                           |
+| ---------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| 改 hardCap 后启动失败        | `INVALID_INPUT` 字段                       | 水位默认按 ratio 派生；保持 `softChars ≤ targetChars < hardChars < hardCapChars`                     |
+| 所有写操作 `HOST_LOCKED`     | 座位 JSON、诊断                            | 按 startedAt/instanceId 找持有者；关闭后等约 4 秒，PID 复用等 takeover 窗口                          |
+| 手改 core 后仍显示旧内容     | 水位与 projections                         | 完整渲染超硬顶会回退最近合法投影；也可检查宿主其他人设段覆盖                                         |
+| Spark 命中却不投递           | l2.enabled、scope、epoch、revision、投递账 | 同世代已 seen、卡归档/redirect、种子名额截断都会影响投递；literalHitIds 可区分“没识别”与“命中未入槽” |
+| local 没有模糊召回           | provider、模型、索引、阈值                 | 首次开启不必阻塞计算历史卡；点击重建。失败回退字面不等于语义已成功                                   |
+| 面板保存成功但策略没变       | 生效边界与诊断                             | volatile 只代表可热写；budgets/mode 等按装配快照，人设映射下一次调用读取                             |
+| shadow 下面板无正文或没有工具 | 模式与挂载路径                             | shadow 仍挂载管理 RPC，但业务数据方法被 active 守卫拒绝，且不注册 19 工具；先切 active 并重启，不要误判为安装失败                          |
+| 清除 dataRoot 后运行账还在   | 删除边界                                   | `destroyData` 只删 dataRoot；要清现场需另行处理 stateRoot，操作前确认路径                            |
