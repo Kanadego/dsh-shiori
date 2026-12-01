@@ -1143,16 +1143,35 @@ test("0.5 批次 4：temperature 的 volatile 引用对象被解包后照常校�
 
 // ---------------------------------------------------------------------------
 // 0.5 批次 16 · #0cf9c4：ui.sidebarEntry 侧边栏入口开关（默认 false 不注册）。
-// 装配期决策（不标 volatile）；config schema、normalize 白名单、scope 挂载入口
-// 三层同口径：缺省 false、显式 true 透传、非布尔/未知键 fail-closed。
+// 0.5.2 修复：ui 整块标记 volatile。宿主 dsh-settings 的 form 只投影 volatile
+// 子树（lib/index.js volatileForm + projectForm），未标记的段根本不会出现在
+// describe 的快照 value 里——0.5.1 的客户端因此永远读到 undefined，开关恒 false。
+// 下面四条断言锁住这条契约链：schema 标记 → 宿主投影出的值 → 服务端解包 → 校验。
 // ---------------------------------------------------------------------------
 
-test("#0cf9c4：Config schema 带 ui.sidebarEntry（默认 false，装配期生效、非 volatile）", () => {
-  const parsed = Config({});
-  assert.equal(parsed.ui.sidebarEntry, false, "schema 缺省 false");
-  assert.equal(isVolatilePath(Config, ["ui", "sidebarEntry"]), false,
-    "装配期开关不标 volatile（热写不会改变已注册槽位）");
-  assert.equal(Config({ ui: { sidebarEntry: true } }).ui.sidebarEntry, true, "显式 true 经 schema 透传");
+test("#0cf9c4：Config schema 的 ui 整块 volatile（宿主快照才会透出真实值）", () => {
+  // ① 宿主 describe 的投影判据：命名空间只要有一个 meta.volatile 字段就被收纳，
+  //    且 form 只包含 volatile 子树——ui 不标记就没有 ui 键。
+  assert.equal(Config.dict.ui.meta.volatile, true, "ui 段必须带 meta.volatile（否则快照里没有 ui）");
+  assert.equal(isVolatilePath(Config, ["ui", "sidebarEntry"]), true,
+    "ui.sidebarEntry 必须可写（宿主 write() 对非 volatile 路径直接拒绝）");
+  // ② schema 解析后被宿主替换成 cosmokit 引用对象，get() 给出真实值。
+  const off = configValue(Config({}).ui);
+  assert.equal(off.sidebarEntry, false, "schema 缺省 false");
+  const on = configValue(Config({ ui: { sidebarEntry: true } }).ui);
+  assert.equal(on.sidebarEntry, true, "显式 true 经 schema 透传");
+});
+
+test("#0cf9c4：服务端解包宿主引用对象后拿到真实 boolean（0.5.1 恒 false 的回归点）", () => {
+  // 宿主交过来的就是 cosmokit 引用对象（不是普通记录）：不解包会被 normalizeUi
+  // 当成「未知键」整块拒绝，或者（0.5.1）在客户端读不到 ui 键而恒判 false。
+  const refOn = Config({ ui: { sidebarEntry: true } }).ui;
+  assert.equal(typeof refOn.get, "function", "前提：schema 输出是引用对象");
+  assert.ok(VOLATILE_WRITE in refOn, "前提：引用对象带 cosmokit 写标记");
+  assert.equal(normalizePluginConfig({ ui: refOn }).ui.sidebarEntry, true, "真实值 true 必须透出");
+  assert.equal(normalizePluginConfig({ ui: Config({}).ui }).ui.sidebarEntry, false, "真实值 false 必须透出");
+  assert.equal(validateControllerSettings(normalizePluginConfig({ ui: refOn })).ui.sidebarEntry, true,
+    "解包后的值一路走到 controller 挂载入口");
 });
 
 test("#0cf9c4：normalizePluginConfig 缺省 false 落在输出里、显式 true 透传", () => {

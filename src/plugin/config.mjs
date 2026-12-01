@@ -303,12 +303,16 @@ export const Config = z.object({
   // 挡下）。写入后值落宿主配置层，真正生效点（评估/执行层消费）由批次 5 接线。
   temperature: temperatureObject().volatile().description("热度参数（§11.2.6 共 12 项，唯一源头 src/forgetting/params.mjs；宿主热提交，不重载插件；面板先预览后应用，保存当刻不触发任何 auto 执行）"),
   // 0.5 批次 16 · #0cf9c4：界面开关。sidebarEntry 控制侧边栏「记忆」入口是否注册，
-  // 默认 false（不注册）——入口只在插件重载时按宿主配置快照决定是否注册，属装配期
-  // 决策，不标 volatile（热提交不会改变已注册的槽位，避免「写成功但界面无变化」）。
+  // 默认 false（不注册）。
+  // volatile（0.5.2 修复）：宿主 dsh-settings 的 form 只投影 volatile 子树
+  // （lib/index.js volatileForm(schema) + projectForm），未标记的段根本不出现在
+  // describe 的 value 里，客户端拿到的是 undefined——0.5.1 的开关因此永远是 false。
+  // 标记后 ui 会出现在快照里、面板写入也放行；客户端订阅快照变化后热增删槽位，
+  // 不再需要重载插件。读取处经 unwrapVolatile 解包。
   ui: z.object({
     sidebarEntry: z.boolean().default(false)
-      .description("是否在侧边栏注册「记忆」入口（默认 false 不注册；修改后重载插件生效）"),
-  }).default({ sidebarEntry: false }).description("原生界面开关（装配期生效，需重载插件）"),
+      .description("是否在侧边栏注册「记忆」入口（默认 false 不注册；面板切换即时生效）"),
+  }).default({ sidebarEntry: false }).volatile().description("原生界面开关（宿主热提交；面板切换即时增删侧边栏入口）"),
 });
 
 // ---------------------------------------------------------------------------
@@ -788,8 +792,9 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
   // temperature 整块打了 volatile（0.5 批次 4 · A 线）：同样先解包，再经唯一源头
   // params.mjs 做范围 + 交叉校验（非法配置在此整体拒绝，不部分提交）。
   const temperature = normalizeTemperature(unwrapVolatile(raw.temperature));
-  // ui 段（#0cf9c4）：装配期界面开关，无需解包 volatile（字段未标记）。
-  const ui = normalizeUi(raw.ui);
+  // ui 段（#0cf9c4 / 0.5.2）：整块打了 volatile，宿主交过来的是 cosmokit 引用对象，
+  // 先解包再校验；未解包时 normalizeUi 会把引用对象当普通记录、按「未知键」拒绝。
+  const ui = normalizeUi(unwrapVolatile(raw.ui));
 
   return deepFreeze({
     mode,

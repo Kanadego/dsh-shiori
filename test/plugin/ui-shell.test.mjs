@@ -792,6 +792,74 @@ test("S2 门控：main 槽位抛错或缺失时不得注册 sidebar.panellist（
   }
 });
 
+// #0cf9c4 / 0.5.2：开关的运行时同步。apply 后订阅设置快照，false→true→false 经
+// slots disposer 即时增删 sidebar.panellist（0.5.1 只在装配期判一次，切换要重载插件，
+// 且因为宿主快照里没有 ui 键而恒判 false）。
+function liveConfigForms(initialUi, options = {}) {
+  const state = { revision: 1, ui: initialUi, listeners: new Set(), status: options.status || "ready" };
+  const scope = {
+    getSnapshot: () => ({ status: state.status, revision: state.revision, value: { ui: { ...state.ui } } }),
+    subscribe: (listener) => {
+      state.listeners.add(listener);
+      return () => state.listeners.delete(listener);
+    },
+  };
+  const notify = (ui) => {
+    if (ui !== undefined) state.ui = ui;
+    for (const listener of [...state.listeners]) listener();
+  };
+  return { state, scope, notify, configForms: { get: (ns) => (ns === "shiori" ? scope : undefined) } };
+}
+
+test("S2 运行时开关（0.5.2）：快照 false 不注册 / 变 true 即时注册 / 再变 false 释放 / 卸载后不再响应", async () => {
+  const live = liveConfigForms({ sidebarEntry: false });
+  const { calls, cleanup, disposed } = await mountCapturingSlots({ configForms: live.configForms });
+  try {
+    assert.deepEqual(
+      calls.map((c) => c.meta.name),
+      ["conversation.chat.assistant-actions", "main", "plugins.bundle.config"],
+      "默认 false：启动时不注册侧边栏入口",
+    );
+    assert.equal(live.state.listeners.size, 1, "apply 订阅了设置快照（只订阅一次）");
+    // 面板写值 / 宿主热提交 → 快照变化 → 即时注册（不用重载插件）。
+    live.notify({ sidebarEntry: true });
+    assert.deepEqual(
+      calls.map((c) => c.meta.name),
+      ["conversation.chat.assistant-actions", "main", "plugins.bundle.config", "sidebar.panellist"],
+      "快照 true → 运行时注册 sidebar.panellist（追加在既有注册之后，bundle.config 仍是收尾）",
+    );
+    const sidebar = calls.find((c) => c.meta.name === "sidebar.panellist");
+    assert.equal(sidebar.meta.id, "shiori", "运行时注册沿用同一份 meta（id=shiori）");
+    // 值没变的重复通知不重复注册（幂等）。
+    live.notify({ sidebarEntry: true });
+    assert.equal(calls.filter((c) => c.meta.name === "sidebar.panellist").length, 1,
+      "重复通知不重复注册");
+    // 关掉 → 释放注册 disposer，入口消失。
+    live.notify({ sidebarEntry: false });
+    assert.deepEqual(disposed, ["sidebar.panellist"], "快照 false → 释放 sidebar.panellist disposer");
+    assert.equal(calls.filter((c) => c.meta.name === "sidebar.panellist").length, 1,
+      "关闭只释放、不重复注册");
+    // 卸载后订阅断开：再通知不得重新注册。
+    await cleanup();
+    assert.equal(live.state.listeners.size, 0, "cleanup 移除设置订阅");
+    live.notify({ sidebarEntry: true });
+    assert.equal(calls.filter((c) => c.meta.name === "sidebar.panellist").length, 1,
+      "卸载后不再响应快照变化");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("S2 运行时开关（0.5.2）：宿主没有 subscribe 时保留启动期判定，不抛错", async () => {
+  // 旧宿主 / 合成测试只给 getSnapshot：行为退回 0.5.1 的装配期语义，且绝不因此变红。
+  const { calls, cleanup } = await mountCapturingSlots(
+    configFormsWith({ ui: { sidebarEntry: true } }),
+  );
+  await cleanup();
+  assert.ok(calls.some((c) => c.meta.name === "sidebar.panellist"),
+    "无 subscribe 时仍按启动期快照注册（不退化成恒 false）");
+});
+
 test("S2 样式：全屏容器 scope class 与侧边栏图标 CSS 声明存在（max-width/padding 覆盖窄卡片默认值；S2-4 上下留白）", async () => {
   const fake = makeFakeDocument();
   const previousDocument = globalThis.document;

@@ -238,9 +238,11 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 | `semantic.minSimilarity`             | `0.55`                       | 实际校验 `(0, 1]`；Schema 描述中的 `0.01–1` 不是严格下界                  |
 | `semantic.api.endpoint` / `keyRef`   | `null` / `null`              | 预留契约；keyRef 是引用名，不存明文密钥                                   |
 | `temperature`                        | 见下表                       | 整块 volatile，面板先预览后应用；保存本身不触发 auto                      |
-| `ui.sidebarEntry`                    | `false`                      | 侧边栏入口，装配期生效                                                    |
+| `ui.sidebarEntry`                    | `false`                      | 侧边栏入口；整块 volatile，面板切换即时增删槽位                            |
 
-**volatile 不等于立即改变运行策略。** 人设映射 live refs 下一次调用读取；温度与 forgetting 在执行层实时解包。budgets、mode、allowActive、defaultPersona 等仍受装配快照或重载边界约束，应以对应实现和测试为准。
+**volatile 不等于立即改变运行策略。** 人设映射 live refs 下一次调用读取；温度与 forgetting 在执行层实时解包。budgets、mode、allowActive、defaultPersona 等仍受装配快照或重载边界约束，应以对应实现和测试为准。`ui` 是例外：客户端只把快照里的 `ui.sidebarEntry` 当作侧边栏槽位的开关信号，订阅到变化就经 slots disposer 即时增删入口，不读装配期快照。
+
+**volatile 是宿主投影的前提（0.5.2）。** 宿主 `dsh-settings` 的 form 只投影 `meta.volatile` 的子树（`volatileForm(schema)` + `projectForm`），并且只收纳「至少一个 volatile 字段」的命名空间。未标记的段不会出现在 `describe` 的 value 里，客户端读到的就是 `undefined`——0.5.1 的 `ui` 正因此恒判 false。凡是要被面板读到或写入的段都必须整块标记；标记后值以 cosmokit 引用对象交给插件，读取处统一经 `unwrapVolatile` 解包。
 
 12 项温度参数唯一源头是 `src/forgetting/params.mjs` 的 `DEFAULT_TEMPERATURE_PARAMS` / `PARAM_SPECS`：
 

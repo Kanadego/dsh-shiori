@@ -92,6 +92,17 @@ dsh plugin --profile web add ./dsh-shiori-0.5.1.tgz
 <summary><b>v0.5.x</b></summary>
 
 <details open>
+<summary><b>v0.5.2</b></summary>
+
+### v0.5.2
+
+- **侧边栏开关修好了**：0.5.1 的 `ui.sidebarEntry` 一直是关的——宿主设置界面只透出可热更新的字段，`ui` 没被标记，客户端在快照里读不到这一项，写成 `true` 也不生效。
+- **在面板里切换**：设置 →「数据与卸载」里有开关，打开即时出现侧边栏“记忆”图标，关掉即时消失，不用重载插件；开关值存在插件配置里，重启后保留。
+- **失败会说话**：写入被宿主拒绝时卡片上直接显示错误码，不会假装成功。
+
+</details>
+
+<details>
 <summary><b>v0.5.1</b></summary>
 
 ### v0.5.1

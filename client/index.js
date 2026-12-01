@@ -6503,6 +6503,105 @@ window.__ModuleLoader__.load({
           level === "danger" ? "—— 已过硬闸：只减不增" : null));
     }
 
+    // #0cf9c4 / 0.5.2：「设置 → 数据与卸载」的侧边栏入口开关。
+    // 真值来自宿主设置快照的 ui.sidebarEntry（src/plugin/config.mjs 已整块标记
+    // volatile，快照里才有这个键）；写值走与温度/遗忘同一条 CAS 通道，成功后立即
+    // 重同步侧边栏槽位（slots disposer，运行时增删，不用重启 DSH）。
+    // 自带 hooks（忙态/错误/一次性反馈），不借用 BudgetsTab 与 StatusTab 的 state
+    // 下标——那两处的顺序被既有测试冻结，本卡只能追加在它们之后渲染。
+    function SidebarEntryPanel(props) {
+      var dsh = props.dsh;
+      var scope = null;
+      try {
+        scope = dsh && typeof dsh.configScope === "function" ? dsh.configScope() : undefined;
+      } catch (scopeError) { scope = undefined; }
+      var snapState = useState(null);
+      var snapshot = snapState[0];
+      var setSnapshot = snapState[1];
+      var busyState = useState(false);
+      var busy = busyState[0];
+      var setBusy = busyState[1];
+      var errorState = useState(null);
+      var error = errorState[0];
+      var setError = errorState[1];
+      var doneState = useState(null);
+      var done = doneState[0];
+      var setDone = doneState[1];
+      var readSnapshot = function () {
+        try {
+          return scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null;
+        } catch (snapError) { return null; }
+      };
+      useEffect(function () {
+        setSnapshot(readSnapshot());
+        if (!scope || typeof scope.subscribe !== "function") return undefined;
+        var unsub = null;
+        try {
+          unsub = scope.subscribe(function () { setSnapshot(readSnapshot()); });
+        } catch (subscribeError) {
+          setError({ code: "ui/scope", message: "订阅设置变化失败：" + ((subscribeError && subscribeError.message) || String(subscribeError)) });
+        }
+        return typeof unsub === "function" ? unsub : undefined;
+      }, []);
+      var live = snapshot || readSnapshot();
+      var ready = Boolean(live && live.status === "ready");
+      var enabled = sidebarEntryFlagOfSnapshot(live);
+      var toggle = async function () {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        setDone(null);
+        var next = !enabled;
+        try {
+          var written = await writeSidebarEntryFlag(scope, next);
+          if (written !== next) {
+            // 写成功但回读值对不上：不假装已生效，把两个值都摆出来。
+            setError({
+              code: "shiori/ui-sidebar-entry-unconfirmed",
+              message: "写入未确认生效：回读 ui.sidebarEntry=" + String(written) + "（期望 " + String(next) + "）。请重新打开本页核对。",
+            });
+            return;
+          }
+          var applied = dsh && dsh.sidebarEntry && typeof dsh.sidebarEntry.refresh === "function"
+            ? dsh.sidebarEntry.refresh()
+            : null;
+          if (applied && applied.error) {
+            setError(applied.error);
+            return;
+          }
+          setDone(next ? "已开启：侧边栏「记忆」入口已出现。" : "已关闭：侧边栏「记忆」入口已移除。");
+        } catch (writeError) {
+          setError({ code: (writeError && writeError.code) || "shiori/ui-sidebar-entry", message: (writeError && writeError.message) || String(writeError) });
+        } finally {
+          setBusy(false);
+        }
+      };
+      return h("div", { className: "dshi_card", "data-role": "sidebar-entry-card" },
+        h("div", { className: "dshi_row" },
+          h("span", { className: "dshi_cardTitle" }, "侧边栏入口"),
+          h("span", {
+            className: "dshi_badge" + (enabled ? "" : " dshi_badgeDim"),
+            "data-role": "sidebar-entry-state",
+          }, enabled ? "已开启" : "已关闭")),
+        h("div", { className: "dshi_hint" },
+          "开启后宿主侧边栏出现「记忆」图标，点它直接打开本面板；关闭后图标消失。切换立即生效，不用重启 DSH。"),
+        h("div", { className: "dshi_hint" },
+          "开关值存在插件配置 ui.sidebarEntry（宿主设置层随 profile 持久化，重启后保留）；默认关闭。"),
+        ready
+          ? h("div", { className: "dshi_row" },
+            h("button", {
+              className: "dshi_btn",
+              type: "button",
+              "data-role": "sidebar-entry-toggle",
+              disabled: busy,
+              onClick: toggle,
+            }, busy ? "切换中…" : enabled ? "关闭侧边栏入口" : "开启侧边栏入口"))
+          : h("div", { className: "dshi_hint", "data-role": "sidebar-entry-unavailable" },
+            "设置命名空间不可用（快照 status=" + String(snapshot && snapshot.status) + "）：暂时无法读取或改写这个开关。"),
+        done ? h("div", { className: "dshi_ok", "data-role": "sidebar-entry-done" }, done) : null,
+        ErrorBox(error));
+    }
+
     function BudgetsTab(props) {
       var scope = props.dsh.configScope();
       var state = useState(null);
@@ -7134,7 +7233,10 @@ window.__ModuleLoader__.load({
         danger: settingsPageNode("danger",
           h(fragment, null,
             h("div", { className: "dshi_hint" }, "这里的操作只动插件自己的记忆数据目录，日常用不到；平铺在这里是因为它本来就该能被找到，而不是藏在整理页的折叠里。"),
-            h(StatusTab, { dsh: props.dsh, sessionId: props.sessionId, view: "danger", onSessionUnavailable: props.onSessionUnavailable })))
+            h(StatusTab, { dsh: props.dsh, sessionId: props.sessionId, view: "danger", onSessionUnavailable: props.onSessionUnavailable }),
+            // #0cf9c4 / 0.5.2：侧边栏入口开关（非破坏性，放在危险卡之后渲染——
+            // 它自带 hooks，插在 StatusTab 之前会平移后者的 state 下标）。
+            h(SidebarEntryPanel, { dsh: props.dsh, sessionId: props.sessionId })))
       };
       return h(fragment, null,
         h("div", { className: "dshi_settingsSeg", "data-role": "settings-seg" },
@@ -9974,16 +10076,16 @@ var personaScopeTarget = personaScopeExplicit
         h("path", { d: "M12 6v14" }));
     }
 
-    // #0cf9c4：侧边栏「记忆」入口开关读宿主配置快照 ui.sidebarEntry。快照读不到
-    // （旧宿主 / 合成测试 / configForms 缺席 / 非 ready）一律按 false 处理——默认
-    // 不注册入口；只有显式 true 才注册。读快照必须防抛（冻结 ctx / 宿主接口形状
-    // 不符），读失败同样落到 false，绝不能挡住 apply。
-    function readSidebarEntryFlag(ctx) {
+    // #0cf9c4 / 0.5.2：侧边栏「记忆」入口开关读宿主配置快照 ui.sidebarEntry。
+    // 0.5.1 开关恒 false 的根因不在读法而在 schema：宿主 dsh-settings 的 form 只
+    // 投影 volatile 子树（lib/index.js volatileForm + projectForm），ui 没标
+    // volatile 时 describe 的 value 里根本没有 ui 键，这里读到的永远是 undefined。
+    // 0.5.2 起 ui 整块 volatile（src/plugin/config.mjs），快照里才有真实值。
+    // 快照读不到（旧宿主 / 合成测试 / configForms 缺席 / 非 ready）一律按 false
+    // ——默认不注册入口；只有显式 true 才注册。读快照必须防抛（冻结 ctx / 宿主
+    // 接口形状不符），读失败同样落到 false，绝不能挡住 apply。
+    function sidebarEntryFlagOfSnapshot(snap) {
       try {
-        var scope = ctx && ctx.configForms && typeof ctx.configForms.get === "function"
-          ? ctx.configForms.get("shiori")
-          : undefined;
-        var snap = scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null;
         var value = snap && snap.status === "ready" && snap.value && typeof snap.value === "object"
           ? snap.value
           : null;
@@ -9992,6 +10094,110 @@ var personaScopeTarget = personaScopeExplicit
       } catch (error) {
         return false;
       }
+    }
+
+    function sidebarEntryScopeOf(ctx) {
+      return ctx && ctx.configForms && typeof ctx.configForms.get === "function"
+        ? ctx.configForms.get("shiori")
+        : undefined;
+    }
+
+    function readSidebarEntryFlag(ctx) {
+      try {
+        var scope = sidebarEntryScopeOf(ctx);
+        return sidebarEntryFlagOfSnapshot(scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null);
+      } catch (error) {
+        return false;
+      }
+    }
+
+    // #0cf9c4 / 0.5.2：侧边栏入口的运行时增删——唯一注册/注销点。0.5.1 只在 apply
+    // 时按快照判一次，注册与否被冻结到插件重载；现在面板切换、宿主热提交都走
+    // 这里的 sync()，经 slots 的 disposer 即时增删（不重启 DSH）。
+    //   · main 槽位缺席（旧宿主）时不注册——避免留下点了没有落点的死按钮；
+    //   · 注销用注册时拿到的 disposer，释放失败不影响状态机（槽位随宿主销毁时
+    //     释放会抛，属预期）；
+    //   · 注册失败如实回 error，不吞成「已开启」。
+    function createSidebarEntryController(ctx, isWorkbenchReady) {
+      var disposer = null;
+      var registered = false;
+      function release() {
+        var fn = disposer;
+        disposer = null;
+        registered = false;
+        if (typeof fn !== "function") return;
+        try {
+          var out = fn();
+          if (out && typeof out.then === "function") out.catch(function () { /* 释放失败不阻断后续同步 */ });
+        } catch (error) { /* 同上：槽位已随宿主销毁 */ }
+      }
+      function sync(enabled) {
+        var want = enabled === true && isWorkbenchReady() === true;
+        if (!want) {
+          release();
+          return { registered: false, error: null };
+        }
+        if (registered) return { registered: true, error: null };
+        try {
+          var fn = ctx.slots.inject("sidebar.panellist", function () {
+            return ctx.slots.register(
+              { name: "sidebar.panellist", id: "shiori", order: 60, label: "记忆" },
+              function (slotProps) {
+                return h(ShioriIcon, slotProps || {});
+              });
+          });
+          if (typeof fn !== "function") {
+            return {
+              registered: false,
+              error: {
+                code: "shiori/sidebar-entry",
+                message: "宿主 sidebar.panellist 插槽没有返回释放函数，侧边栏入口未注册。",
+              },
+            };
+          }
+          disposer = fn;
+          registered = true;
+          return { registered: true, error: null };
+        } catch (error) {
+          return {
+            registered: false,
+            error: {
+              code: (error && error.code) || "shiori/sidebar-entry",
+              message: "注册侧边栏入口失败：" + ((error && error.message) || String(error)),
+            },
+          };
+        }
+      }
+      return {
+        sync: sync,
+        isRegistered: function () { return registered; },
+        dispose: release,
+      };
+    }
+
+    // #0cf9c4 / 0.5.2：面板开关的写值通道——宿主 settings 同一命名空间的 CAS 写入
+    // （与温度/遗忘共用 casMutate：冲突重试一次，仍失败如实抛），成功后回读快照
+    // 把真实值交给调用方核对。写失败绝不静默：调用方拿到 rejection 原文上屏。
+    async function writeSidebarEntryFlag(scope, next) {
+      if (!scope || typeof scope.getSnapshot !== "function" || typeof scope.mutate !== "function") {
+        var unavailable = new Error("设置快照不可用：宿主没有为该命名空间提供可写的 configForms scope。");
+        unavailable.code = "shiori/ui-scope";
+        throw unavailable;
+      }
+      var attempt = function () {
+        var snap = scope.getSnapshot();
+        if (!snap || snap.status !== "ready" || snap.revision === undefined || snap.revision === null) {
+          var notReady = new Error("设置快照未就绪（status=" + String(snap && snap.status) + "），无法写入 ui.sidebarEntry。");
+          notReady.code = "shiori/ui-scope";
+          throw notReady;
+        }
+        return scope.mutate([{ op: "set", path: ["ui", "sidebarEntry"], value: next }], snap.revision);
+      };
+      await casMutate(attempt, "shiori/ui-sidebar-entry-conflict",
+        function () { return "设置刚被其他窗口改动（revision 冲突），已自动重试一次仍未成功；请再点一次开关。"; },
+        true,
+        { readRevision: function () { return scopeRevisionOf(scope); } });
+      return sidebarEntryFlagOfSnapshot(scope.getSnapshot());
     }
 
     // ── 客户端入口：$mount → 槽位注册，全部 disposer 逆序释放 ────────────────
@@ -10073,18 +10279,30 @@ var personaScopeTarget = personaScopeExplicit
       // 点了没有落点的「记忆」死按钮——侧边栏入口只有面板槽位可用时才有意义。
       // #0cf9c4：再叠加 ui.sidebarEntry 开关（默认 false 不注册）；未注册时不产生
       // disposer、不留空槽位，main 槽位与详情页入口行为不变。
-      if (workbenchSlotReady && readSidebarEntryFlag(ctx)) {
+      // #0cf9c4 / 0.5.2：开关的运行时同步。首帧按快照判定一次（0.5.1 的装配期语义
+      // 不变，默认 false 不注册），之后订阅设置快照——面板开关写值 / 宿主热提交都会
+      // 触发重同步，经 slots disposer 即时增删入口，不用重启 DSH。
+      var sidebarCtl = createSidebarEntryController(ctx, function () { return workbenchSlotReady; });
+      var sidebarSync = sidebarCtl.sync(readSidebarEntryFlag(ctx));
+      var sidebarUnsubscribe = null;
+      var sidebarScope = sidebarEntryScopeOf(ctx);
+      if (sidebarScope && typeof sidebarScope.subscribe === "function") {
         try {
-          var sidebarDisposer = ctx.slots.inject("sidebar.panellist", function () {
-            return ctx.slots.register(
-              { name: "sidebar.panellist", id: "shiori", order: 60, label: "记忆" },
-              function (slotProps) {
-                return h(ShioriIcon, slotProps || {});
-              });
+          var unsubscribe = sidebarScope.subscribe(function () {
+            sidebarSync = sidebarCtl.sync(readSidebarEntryFlag(ctx));
           });
-          if (typeof sidebarDisposer === "function") disposers.push(sidebarDisposer);
-        } catch (sidebarSlotError) { /* 侧边栏槽位不可用：静默跳过 */ }
+          if (typeof unsubscribe === "function") sidebarUnsubscribe = unsubscribe;
+        } catch (sidebarSubscribeError) { /* 订阅不可用：保留启动期判定，不假装能热切换 */ }
       }
+      // 面板卡片的双向口：refresh() 立即按当前快照重同步（写值后主动核对，不依赖
+      // 订阅时序）并回 {registered,error}；isRegistered() 供诊断/测试观察真实状态。
+      api.sidebarEntry = {
+        refresh: function () {
+          sidebarSync = sidebarCtl.sync(readSidebarEntryFlag(ctx));
+          return sidebarSync;
+        },
+        isRegistered: function () { return sidebarCtl.isRegistered(); }
+      };
       var slotDisposer;
       try {
         slotDisposer = ctx.slots.inject("plugins.bundle.config", function () {
@@ -10102,6 +10320,13 @@ var personaScopeTarget = personaScopeExplicit
         if (typeof slotDisposer === "function") {
           try { await slotDisposer(); } catch (cleanupError) { /* 同上 */ }
         }
+        // #0cf9c4 / 0.5.2：先断开设置订阅，再释放侧边栏入口（否则释放期间还可能被
+        // 快照回调重新注册），最后走统一的逆序清理链。
+        if (typeof sidebarUnsubscribe === "function") {
+          try { sidebarUnsubscribe(); } catch (cleanupError) { /* 同上 */ }
+          sidebarUnsubscribe = null;
+        }
+        sidebarCtl.dispose();
         for (var k = disposers.length - 1; k >= 0; k--) {
           try { await disposers[k](); } catch (cleanupError) { /* 同上 */ }
         }
