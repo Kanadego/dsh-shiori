@@ -136,6 +136,12 @@ Shiori 把角色记忆按注入频率拆成四层，并将**长期业务数据**
 - **wire 11 → 21（0.4 S6 增 `destroyData` 到 11；0.5 批次 4 到 17；0.5 批次 5 到 21）**：面板 RPC 冻结为 `MANAGEMENT_METHODS` 的 **21 个**方法（`src/plugin/protocol.mjs:454`）。0.4 S6 新增 `destroyData`（卸载与焚毁：`confirm` 必须等于当前 dataRoot 原文，只删 dataRoot，stateRoot 与 DSH 配置不动；面板按钮与命令行 `bin/admin.mjs` 共用 `src/storage/purge.mjs` 同一份 fail-closed 校验与删除实现）到 11；0.5 批次 4 新增 `onboardingPreview` / `onboardingApply` / `onboardingMark` 与热度参数三方法 `getTemperatureSettings` / `simulateTemperature` / `recordTemperatureChange` 到 17；0.5 批次 5 新增 auto 冷却/恢复四方法 `getAutoStatus` / `runAutoEvaluation` / `applyAutoChanges` / `undoAutoRun` 到 21。`CONTRACT_METHODS`（`src/plugin/client-rpc.mjs:51`）、`DRAINED_MANAGEMENT_METHODS`（`src/plugin/controller.mjs:2104`，合法地少纯内存 `getStatus` 共 20 个，`methodSetMismatch` 断言防错位）与 client 侧 `RPC_METHODS`（`client/index.js:489`）已同步，挂载校验按 21 方法对齐。
 - **inert 退役（apply 路径）**：0.4-S1 起 `dataRoot`/`stateRoot` 为 null 时解析为 `<DSH_HOME>/shiori-data` / `<DSH_HOME>/shiori-state`（DSH_HOME 取环境变量，缺省 `~/.dsh`；`src/plugin/config.mjs:20-21,654-661,722-729`）——经插件 `apply` 挂载不再产生 inert 状态；`inert` 仅直构/嵌入方传 null 根时可达（`src/plugin/controller.mjs:195-199`）。
 
+### 3.4 0.5.1 版增量（对齐实现）
+
+- **子代理注入门控（0.5.1，`src/plugin/scope.mjs` 的 `isSubagentAgent`）**：只读 `agent.session.header` 的 `origin`（`=== "subagent"`）与 `delegationDepth`（正整数）；header 缺失或形状异常 fail-open 放行。四个门控点共用同一判定：`assembleWaterfall`、`preStepHandler`、L0 `shiori:persona` provider、L1 `shiori:core` provider——子代理不 pinScope、不读 service、不写 sectionCache、不召回闪回、不落 L2 账本。工具执行路径不受影响。诊断计数 `subagentGateSkips`（waterfall / pre-step 各计一次）。完整口径见 `docs/plugin/SUBAGENT-INJECTION.md`。
+- **图谱簇间加权连线（0.5.1，`clusterEdges`）**：`clusterProjection` 的 `level=1` 新增 `clusterEdges`——`projectGraph` 的无向边按两端节点簇 key 折叠，同簇/自环不计，按无序对聚合 `weight`、`source` 取字典序较小者，排序 `weight` 降序再 `source`/`target`；management wire 恒出数组，protocol `level=1` outputSchema 声明并进 `required`；客户端在簇圆下层按 `weight` 单调映射线宽与透明度，端点不在可见簇集或旧响应缺字段时零连线，`level=2` 渲染不变。
+- **侧边栏入口开关（0.5.1，`ui.sidebarEntry`）**：`Config` / `TOP_LEVEL_KEYS` / `normalizeUi` 与 controller 挂载白名单 `validateControllerSettings` 同口径；客户端 `readSidebarEntryFlag` 读宿主配置快照，仅 ready 且显式 `true` 才注册 `sidebar.panellist`，读不到一律按 `false`。不清空 main 槽位与详情页入口。
+
 ---
 
 ## 4. 参数与配置去哪里查
@@ -168,6 +174,7 @@ Shiori 把角色记忆按注入频率拆成四层，并将**长期业务数据**
 | `semantic.local.dtype` | `"fp32" \| "fp16" \| "q8"` | `"fp32"` | 模型推理精度（`fp32` 约 91MB；`q8` 约 23MB 速度最快） |
 | `semantic.local.cacheDir` | `string` | `""` | 模型缓存路径（0.4-S5 起留空使用 `<dataRoot>/models`；显式给出必须是绝对路径且不含 `..` 段，`src/semantic/local.mjs:334-350` 校验） |
 | `semantic.local.mirror` | `string` | `"https://hf-mirror.com/"` | 模型下载镜像站地址 |
+| `ui.sidebarEntry` | `boolean` | `false` | 是否注册侧边栏「记忆」入口；装配期生效，改动后需重载插件（0.5.1 · #0cf9c4） |
 
 ### 4.2 第二层：容量预算与水位参数（`budgets.*`）
 

@@ -139,6 +139,7 @@ dsh-shiori-admin destroy --data <path> [--yes]
 | `defaultPersona` | `null` | 默认人设卡名；`null` = 用 `global` 记忆 |
 | `sessionPersonas` | `[]` | `[{sessionId, persona}]`，优先级最高 |
 | `workspacePersonas` | `[]` | `[{workspace: 绝对路径, persona}]`，按最长路径边界匹配 |
+| `ui.sidebarEntry` | `false` | 是否注册侧边栏「记忆」入口；装配期生效，改动后需重载插件 |
 | `budgets` | 见下 | **volatile** 字段：面板保存是热提交，但插件用启动快照，**重启/重载后生效** |
 | `l2.enabled` | `false` | Spark 自动投递总开关 |
 | `organize.enabled` | `false` | 整理功能（候选分析 / 计划预览 / 执行）开关 |
