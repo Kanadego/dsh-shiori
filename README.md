@@ -75,7 +75,7 @@ dsh plugin --profile web add ./dsh-shiori-0.5.1.tgz
 
 Spark 卡按簇聚在「闪回」页，点开才看得到卡片与连线；平时它们不占上下文，命中触发词才会浮回对话。
 
-更多截图（人设与核心、专题记忆、专题整理、设置页）见 `screenshots.json`。
+更多截图（人设与核心、专题记忆、专题整理、设置页）见 `docs/screenshots`。
 
 ## 核心保障
 
