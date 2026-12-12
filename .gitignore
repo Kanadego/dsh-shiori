@@ -23,3 +23,6 @@ assets/
 /TEST-REPORT-*.md
 /_说明.md
 /docs/HANDOFF-TO-AMBER.md
+
+# 本地开发文档存档（不入库）
+/dev-docs/
