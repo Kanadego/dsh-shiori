@@ -29,7 +29,7 @@
 
 ## 2. 固定契约速查
 
-- 宿主兼容：Node `>=24`；DSH `>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0`。
+- 宿主兼容：Node `>=24`；DSH `>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`。
 - 入口：Cordis 具名导出，`name="shiori"`，`inject=["tools","systemPrompt"]`。
 - 默认 `shadow`；active 需 `mode=active` 且 `allowActive=true`。
 - 四层：L0 Persona、L1 Core + 派生索引、L2 Spark、L3 Topic。

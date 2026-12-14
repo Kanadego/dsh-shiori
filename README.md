@@ -2,7 +2,7 @@
 
 > DeepSeek Harness 的分层长期记忆插件：把记忆从对话流里搬出来，按「常驻核心 / 关键词闪回 / 按需长文」分层存放，满了下沉、旧了归档。
 
-[![host](https://img.shields.io/badge/DSH-0.2.1--rc.2%20%E2%80%93%200.2.2--rc.1-blue)](https://github.com/deepseek-ai/deepseek-harness)
+[![host](https://img.shields.io/badge/DSH-0.2.1--rc.2%20%E2%80%93%200.3.x-blue)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-shiori)](https://www.npmjs.com/package/dsh-shiori)
 [![downloads](https://img.shields.io/npm/dm/dsh-shiori)](https://www.npmjs.com/package/dsh-shiori)
 [![license](https://img.shields.io/badge/license-CC%20BY--NC--SA%204.0-green)](LICENSE)
@@ -104,6 +104,15 @@ Spark 卡按簇聚在「闪回」页，点开才看得到卡片与连线；平�
 <summary><b>v0.5.x</b></summary>
 
 <details open>
+<summary><b>v0.5.3</b></summary>
+
+### v0.5.3
+
+- **兼容 DSH 0.3.0**：宿主兼容范围扩展至 DSH 0.3.0 预发布系列，适配 0.3.0-rc.2。
+
+</details>
+
+<details>
 <summary><b>v0.5.2</b></summary>
 
 ### v0.5.2

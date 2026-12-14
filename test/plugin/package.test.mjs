@@ -131,14 +131,12 @@ test("package.json：包名/版本/license 如实标注（公开发布态）", (
 // （比较器集中没有同 [major,minor,patch] 元组的预发布比较器时，任何预发布版本都不
 // 匹配），实测 satisfies('0.2.2-rc.1', 旧范围) === false，rc 构建被静默排除
 // （DSH contributing.md 明确警告）。|| 右支补 0.2.2 预发布元组。
-// 0.3.0 及其预发布（0.3.0-rc.*）仍被拒，但这不归功于上界的 -0：左支比较器组里
-// 没有 [0,3,0] 元组的预发布比较器，按同一条预发布排除规则，0.3.0-* 直接不匹配
-// （实测去掉 -0 并同步改常量后既有用例仍全绿）；右支 <-0 只是显式写出上界，
-// -0 不承担阻挡作用、行为无害，保留它让上界语义一眼可读。
+// 第三支 >=0.3.0-rc.1 <0.4.0-0 接纳 0.3.0 预发布系列（0.3.0-rc.* 与 0.3.0 正式版）；
+// 前两支的 <-0 上界仍把 0.2.x 与 0.3.x 分开，0.4.0 及以后不会被误接纳。
 // 包本身零 dependencies（verify-package 强制 peers only），装包环境不保证有
 // semver：可用则对五组版本做真实 satisfies 判定；不可用则退化为下方
 // 「范围字符串逐字相等」断言（它恒在，两种环境都兜住）。
-const DSH_RANGE = ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0";
+const DSH_RANGE = ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0";
 
 test("package.json：dsh peer/engines/compatibility 五处统一复合范围并实测预发布判定（#d0705b）", async () => {
   for (const name of ["@deepseek-ai/dsh-system-prompt", "@deepseek-ai/dsh-tools", "@deepseek-ai/dsh-typert-protocol"]) {
@@ -163,8 +161,10 @@ test("package.json：dsh peer/engines/compatibility 五处统一复合范围并�
     ["0.2.2", true],
     ["0.2.0", false],
     ["0.3.0-0", false],
-    ["0.3.0-rc.1", false],
-    ["0.3.0", false],
+    ["0.3.0-rc.1", true],
+    ["0.3.0-rc.2", true],
+    ["0.3.0", true],
+    ["0.4.0", false],
   ]) {
     assert.equal(satisfies(version, DSH_RANGE), expected, `satisfies(${version}, dsh range) must be ${expected}`);
   }
