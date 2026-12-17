@@ -94,16 +94,54 @@ const diffEntry = {
   required: ["path", "oldText", "newText"],
 };
 
+// 仅管理面板可以提交整理意图。协议不接受前端提供的版本、补丁或作用域。
+const topicKeys = { type: "array", minItems: 1, items: nonEmptyString };
+const groupFields = {
+  title: nonEmptyString, summary: { type: "string" }, indexMode: { enum: ["folded", "expanded"] },
+};
+function adjustment(action, fields, required = Object.keys(fields)) {
+  return {
+    type: "object", additionalProperties: false,
+    properties: { kind: { enum: ["group-adjustment"] }, action: { enum: [action] }, ...fields },
+    required: ["kind", "action", ...required],
+  };
+}
+const target = { groupKey: nonEmptyString };
+const adjustmentSchemas = [
+  adjustment("edit-topic", {
+    topicKey: nonEmptyString, expectedVersion: { oneOf: [planDigest, { type: "null" }] },
+    title: nonEmptyString, summary: nonEmptyString, content: { type: "string" },
+  }),
+  adjustment("retention", { topicKeys, retention: { enum: ["standing", "historical"] } }),
+  adjustment("move", { topicKeys, ...target, adoptRetention: { type: "boolean" } }, ["topicKeys", "groupKey"]),
+  adjustment("attach", { topicKeys, ...target }),
+  adjustment("remove-all", { topicKeys }),
+  adjustment("create-and-move", { topicKeys, ...groupFields, adoptRetention: { type: "boolean" } }, ["topicKeys", "title", "summary"]),
+  adjustment("expand-all", {}),
+  adjustment("create-group", groupFields, ["title", "summary"]),
+  adjustment("update-group", { ...target, ...groupFields }, ["groupKey"]),
+  adjustment("delete-group", { ...target, migrateTo: nonEmptyString }, ["groupKey"]),
+  adjustment("pin", { topicKeys, pinned: { type: "boolean" } }),
+  adjustment("visibility", { topicKeys, indexVisibility: { enum: ["direct", "follow"] } }),
+  adjustment("lock", { topicKeys, groupLocked: { type: "boolean" } }),
+  adjustment("undo", { sourcePlanId: planId }),
+];
+
 const planView = {
   type: "object",
   additionalProperties: false,
   properties: {
     planId,
-    kind: { enum: ["organize", "forgetting"] },
+    kind: { enum: ["organize", "forgetting", "group-adjustment"] },
+    executable: { type: "boolean" },
+    l1Before: { type: "string" },
+    l1Preview: { type: "string" },
+    unchanged: { type: "array", items: nonEmptyString },
     // 真实计划类型（link / merge-topic / archive-topic）：kind 恒为
     // 家族名（organize / forgetting），客户端文案按 proposalKind 出。可选字段，
     // 老服务端与 forgetting 预览不带。
     proposalKind: { enum: ["link", "merge-topic", "archive-topic"] },
+    indexBudget: { type: "object", additionalProperties: true },
     planDigest,
     queueRevision: { oneOf: [queueRevision, { type: "null" }] },
     diff: { type: "array", items: diffEntry },
@@ -328,6 +366,7 @@ const onboardingProposalGroupItem = {
   properties: {
     key: nonEmptyString,
     title: nonEmptyString,
+    summary: { type: "string" },
     members: { type: "array", minItems: 1, items: nonEmptyString },
     defaultRetention: { enum: ["standing", "historical"] },
     // 逐条 retention 调整（可选）：键 = topic key，值 = retention 枚举；键/值级
@@ -368,8 +407,7 @@ const onboardingFlagShape = {
   ],
 };
 
-// onboardingPreview 的输出（状态模式与预览模式同形状：预览模式 proposal/preview
-// 非空、状态模式 preview 恒 null；proposal 在不需要触发或聚类无产出时为 null）。
+// 预览模式只返回 preview，proposal 为 null。状态模式 preview 为 null，可能附带 proposal。
 const onboardingStatusShape = {
   type: "object",
   additionalProperties: false,
@@ -419,6 +457,8 @@ const onboardingStatusShape = {
             // 目标组布局投影（renderL1 纯函数现算，零写入；生产 L1 渲染尚
             // 不传 groups，客户端文案如实标注，见 0.5 批次 4 评审二轮 R2）。
             l1Preview: { type: "string" },
+            l1Before: { type: "string" },
+            budget: { type: "object", additionalProperties: true },
             // 将被标 historical 的 topic（组默认或显式 override 生效者）。
             historical: {
               type: "array",
@@ -512,12 +552,34 @@ export const MANAGEMENT_METHODS = Object.freeze({
   },
 
   getMemoryView: {
-    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    inputSchema: { type: "object", additionalProperties: false, properties: {
+      cardRef: nonEmptyString, lookup: nonEmptyString, archivedSparks: { type: "boolean" },
+      review: { enum: ["normal", "all"] }, includeDirectory: { type: "boolean" }, topicKey: nonEmptyString, searchText: nonEmptyString } },
     outputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         scope: nonEmptyString,
+        topic: { type: "object", additionalProperties: true },
+        matches: { type: "array", items: nonEmptyString },
+        results: { type: "array", items: { type: "object", additionalProperties: true } },
+        archivedSparks: { type: "array", items: { type: "object", additionalProperties: true } },
+        directory: {
+          type: "object", additionalProperties: false,
+          properties: {
+            binding: planDigest,
+            expansion: {
+              type: "object", additionalProperties: false,
+              properties: { signature: planDigest, diagnostics: { type: "array", items: { type: "object", additionalProperties: true } } },
+              required: ["signature", "diagnostics"],
+            },
+            review: { type: "object", additionalProperties: true },
+            groups: { type: "array", items: { type: "object", additionalProperties: true } },
+            topics: { type: "array", items: { type: "object", additionalProperties: true } },
+            history: { type: "array", items: { type: "object", additionalProperties: true } },
+          },
+          required: ["groups", "topics", "history"],
+        },
         l0: {
           oneOf: [
             {
@@ -545,6 +607,8 @@ export const MANAGEMENT_METHODS = Object.freeze({
             chars: { type: "integer" },
             budget: { type: "integer" },
             hardCap: { type: "integer" },
+            lastAssembly: { enum: ["current", "fallback", "placeholder", "unavailable", "overridden", "unknown"] },
+            indexDiagnostics: { type: "array", items: { type: "object", additionalProperties: true } },
           },
           required: ["text", "body", "revision", "chars", "budget", "hardCap"],
         },
@@ -565,6 +629,7 @@ export const MANAGEMENT_METHODS = Object.freeze({
       properties: {
         // 0.4-S7 两级视图：缺省 = 全量兼容路径；1 = 分簇概览；2 = 簇内视图
         // （cluster 选簇，缺省按未知簇给空结果，不抛错）。wire 的 10 方法清单不变。
+        cardRef: nonEmptyString, relationsFor: nonEmptyString,
         level: { enum: [1, 2] },
         cluster: { type: "string" },
       },
@@ -577,6 +642,7 @@ export const MANAGEMENT_METHODS = Object.freeze({
           additionalProperties: false,
           properties: {
             scope: nonEmptyString,
+            relations: { type:"array", items:{type:"object",additionalProperties:true} },
             nodes: { type: "array", items: getGraphNodeItem },
             edges: { type: "array", items: getGraphEdgeItem },
             deliveries: getGraphDeliveries,
@@ -628,6 +694,7 @@ export const MANAGEMENT_METHODS = Object.freeze({
       additionalProperties: false,
       properties: {
         name: nonEmptyString,
+        cardRef: nonEmptyString, createCard: nonEmptyString,
         args: { type: "object", additionalProperties: true },
       },
       required: ["name"],
@@ -735,6 +802,9 @@ export const MANAGEMENT_METHODS = Object.freeze({
   previewPlan: {
     inputSchema: {
       oneOf: [
+        ...adjustmentSchemas.map(schema => ({
+          ...schema, properties: { ...schema.properties, expectedBinding: planDigest, expectedSignature: planDigest },
+        })),
         {
           type: "object",
           additionalProperties: false,
@@ -766,6 +836,8 @@ export const MANAGEMENT_METHODS = Object.freeze({
             kind: { enum: ["archive-topic"] },
             topicKey: nonEmptyString,
             archive: { type: "boolean" },
+            expectedBinding: planDigest,
+            expectedVersion: planDigest,
             operationId,
           },
           required: ["kind", "topicKey", "archive"],
@@ -783,6 +855,7 @@ export const MANAGEMENT_METHODS = Object.freeze({
         planId,
         planDigest,
         operationId,
+        content: { type: "string" },
         confirmed: { enum: [true] },
       },
       required: ["planId", "planDigest", "operationId", "confirmed"],
@@ -935,6 +1008,14 @@ export const MANAGEMENT_METHODS = Object.freeze({
     inputSchema: {
       oneOf: [
         {
+          type: "object", additionalProperties: false,
+          properties: {
+            decision: { enum: ["ignore", "restore"] }, suggestionId: planDigest,
+            expectedBinding: planDigest, review: { enum: ["normal", "all"] },
+          },
+          required: ["decision", "suggestionId", "expectedBinding", "review"],
+        },
+        {
           type: "object",
           additionalProperties: false,
           properties: {
@@ -957,7 +1038,7 @@ export const MANAGEMENT_METHODS = Object.freeze({
       type: "object",
       additionalProperties: false,
       properties: {
-        action: { enum: ["dismiss", "restart"] },
+        action: { enum: ["dismiss", "restart", "ignore", "restore"] },
         // 写后标记位（读回的归一化形状；损坏降级时为 null）。
         flag: onboardingFlagShape,
         // 写盘失败的诊断摘要；成功为 null。

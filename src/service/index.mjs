@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { buildIndexProjection } from '../core/index-projection.mjs';
 import { validateConfig, validateKey, renderL1, evaluateMutation } from '../core/index.mjs';
 // 0.5 批次 2 A 线：保留策略枚举与默认值引 core/topics.mjs 唯一权威（不复制常量）。
 import {
@@ -121,8 +122,10 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       // 继承现有保留策略，rewrite 不得静默丢掉用户手改的字段（数据损失防线）。
       meta: kind === 'topic' ? {
         title: item.title, summary: item.summary, updated: item.updated,
+        createdIn: item.createdIn, createdOn: item.createdOn, createdByHost: item.createdByHost, archiveRecord: item.archiveRecord,
         archivedAt: item.archivedAt, group: item.group ?? [], pinned: item.pinned ?? false,
         retention: item.retention, archiveOrigin: item.archiveOrigin,
+        indexVisibility: item.indexVisibility, groupLocked: item.groupLocked,
       } : null });
   }
   function parseToken(value, kind, key) {
@@ -153,6 +156,10 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
         && (!Array.isArray(t.meta.group) || t.meta.group.some((g) => typeof g !== 'string' || g.length === 0))) {
         fail('INVALID_INPUT', 'token metadata group must be an array of non-empty strings when present');
       }
+      if (t.meta.groupLocked !== undefined && typeof t.meta.groupLocked !== 'boolean') fail('INVALID_INPUT', 'invalid groupLocked in revision');
+      if (t.meta.indexVisibility !== undefined && !['direct', 'follow'].includes(t.meta.indexVisibility)) {
+        fail('INVALID_INPUT', 'invalid indexVisibility in revision');
+      }
       if (t.meta.pinned !== undefined && typeof t.meta.pinned !== 'boolean') {
         fail('INVALID_INPUT', 'token metadata pinned must be a boolean when present');
       }
@@ -179,8 +186,8 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       const scope = item?.scopeId ?? activeScopeId;
       if (revision !== t.sourceRevision || scope !== t.sourceScope) fail('REVISION_CONFLICT', 'visible source changed since read');
       if (t.projectionHash !== null) {
-        const s = await store.snapshot();
-        if (hash(renderL1({ coreText: s.core.text, topics: s.topics }).text) !== t.projectionHash) {
+        const s = await store.snapshot({ includeGroups: true });
+        if (hash(project(s).text) !== t.projectionHash) {
           fail('REVISION_CONFLICT', 'rendered core view changed since read');
         }
       }
@@ -189,6 +196,8 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
         // S3：group/pinned 也参与「源未变」判定——读后被第三方改组/改钉住，
         // 陈旧 token 一律冲突（数组按 JSON 序列化比较，顺序敏感与主组语义一致）。
         || JSON.stringify(item.group ?? []) !== JSON.stringify(t.meta.group ?? [])
+        || (item.groupLocked ?? false) !== (t.meta.groupLocked ?? false)
+        || (item.indexVisibility ?? 'follow') !== (t.meta.indexVisibility ?? 'follow')
         || (item.pinned ?? false) !== (t.meta.pinned ?? false)
         // 0.5 A 线：retention/archiveOrigin 同样参与「源未变」判定——读后被第三方
         // 改保留策略（含阶段 C 的 auto 冷却写 archiveOrigin）时陈旧 token 冲突，
@@ -210,14 +219,34 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       return { ...s.core, revision: tokenFor('core', s.core, s.generation, timestamp()) };
     });
   }
-  async function readCoreView() {
+  function project(s) {
+    return buildIndexProjection({ activeScopeId, coreText: s.core.text, topics: s.topics, groups: s.groups });
+  }
+  // 不使用带签发时间的 token 作快照签名。连未显示的组、被折叠的正文也参与复核。
+  function indexSignature(s) {
+    return hash(JSON.stringify([rootId, activeScopeId, s.generation, s.groupsRevision,
+      s.core.scopeId, s.core.revision, s.topics.map(t => [t.key, t.scopeId, t.revision])]));
+  }
+  async function readIndexSnapshot() {
+    const s = await store.snapshot({ includeGroups: true });
+    const at = timestamp();
+    return { activeScopeId, signature: indexSignature(s), groups: s.groups, groupsRevision: s.groupsRevision,
+      coreText: s.core.text, projection: project(s),
+      topicRevisions: Object.fromEntries(s.topics.map(t => [t.key, t.revision])),
+      topics: s.topics.map(t => ({ ...t, revision: tokenFor('topic', t, s.generation, at) })) };
+  }
+  async function readCoreView({ includeDirectory = false } = {}) {
     return store.withLock(async () => {
-      const s = await store.snapshot();
-      // Index is only derived here and in B's full candidate budget; never persisted.
-      const rendered = renderL1({ coreText: s.core.text, topics: s.topics }).text;
+      const s = await store.snapshot({ includeGroups: true });
+      const projection = project(s);
+      const { text: rendered, diagnostics } = projection;
       // body = 磁盘上的 core 正文（不含派生索引）。面板编辑必须写回 body，
       // 否则会把渲染出来的索引一起固化进 core（core_write 不剥离索引）。
-      return { text: rendered,
+      return { text: rendered, ...(diagnostics.length ? { indexDiagnostics: diagnostics } : {}),
+        ...(includeDirectory ? { directorySnapshot: { projection,
+          activeScopeId, signature: indexSignature(s), coreText: s.core.text, groups: s.groups, groupsRevision: s.groupsRevision, topics: s.topics,
+          topicRevisions: Object.fromEntries(s.topics.map(t => [t.key, t.revision])),
+        } } : {}),
         body: s.core.text,
         revision: tokenFor('core', s.core, s.generation, timestamp(), hash(rendered)), scopeId: s.core.scopeId };
     });
@@ -286,9 +315,9 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
   async function readPersona() {
     return personaAdapter ? personaAdapter.read() : { name: null, text: null };
   }
-  async function mutate(request) {
+  async function mutate(request, beforeCommit) {
     record(request, 'request'); noScope(request);
-    if (!Array.isArray(request.changes) || !request.changes.length) fail('INVALID_INPUT', 'changes must be nonempty');
+    if (!Array.isArray(request.changes) || (!request.changes.length && request.groups === undefined)) fail('INVALID_INPUT', 'changes must be nonempty without groups');
     const input = structuredClone(request); // freeze identity across awaits/caller mutation
     for (const c of input.changes) { record(c, 'change'); noScope(c); }
     const personas = input.changes.filter(c => c.kind === 'persona');
@@ -325,11 +354,17 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       }
       const base = { kind: c.kind, expectedRevision: token ? token.targetRevision : c.expectedRevision };
       if (c.kind === 'core') return { ...base, text: text(c.text, 'core text') };
+      if (c.indexPatch !== undefined) {
+        if (!token || token.sourceScope !== activeScopeId || 'topic' in c || 'text' in c) {
+          fail('INVALID_INPUT', '目录调整仅支持当前范围的已有专题');
+        }
+        return { ...base, key: c.key, indexPatch: c.indexPatch };
+      }
       record(c.topic, 'topic metadata'); noScope(c.topic);
       // S3：topic metadata 白名单扩 group/pinned（0.4 分组接线）；0.5 A 线再扩
       // retention/archiveOrigin（保留策略）。
-      if (Object.keys(c.topic).some(k => !['title', 'summary', 'updated', 'archivedAt', 'group', 'pinned', 'retention', 'archiveOrigin'].includes(k))) {
-        fail('INVALID_INPUT', 'topic metadata accepts title/summary/updated/archivedAt/group/pinned/retention/archiveOrigin only');
+      if (Object.keys(c.topic).some(k => !['title', 'summary', 'updated', 'archivedAt', 'group', 'pinned', 'indexVisibility', 'retention', 'archiveOrigin'].includes(k))) {
+        fail('INVALID_INPUT', 'topic metadata accepts title/summary/updated/archivedAt/group/pinned/indexVisibility/retention/archiveOrigin only');
       }
       // S3 形状校验：group 必须是非空字符串数组（null/undefined = 继承/清空语义
       // 见下方归一化）；pinned 必须是布尔。组 key 是否存在于 groups.json 由
@@ -337,6 +372,9 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       if (c.topic.group !== undefined && c.topic.group !== null
         && (!Array.isArray(c.topic.group) || c.topic.group.some((g) => typeof g !== 'string' || g.length === 0))) {
         fail('INVALID_INPUT', 'topic.group must be an array of non-empty strings when present');
+      }
+      if (c.topic.indexVisibility !== undefined && !['direct', 'follow'].includes(c.topic.indexVisibility)) {
+        fail('INVALID_INPUT', 'invalid topic.indexVisibility');
       }
       if (c.topic.pinned !== undefined && c.topic.pinned !== null && typeof c.topic.pinned !== 'boolean') {
         fail('INVALID_INPUT', 'topic.pinned must be a boolean when present');
@@ -374,7 +412,24 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       }
       if (isTopicCreate && !c.topic.title) fail('INVALID_INPUT', 'topic creation requires explicit topic.title');
       if (isTopicCreate && !c.topic.summary) fail('INVALID_INPUT', 'topic creation requires explicit topic.summary');
+      // 来自宿主工具上下文或已授权的面板计划。正文编辑不能重写创建来源。
+      const extra = {};
+      if (isTopicCreate && c.createdIn) {
+        extra.createdIn = text(c.createdIn, 'source session');
+        extra.createdOn = c.topic.updated;
+        extra.createdByHost = 'DSH';
+      } else if (token?.meta) {
+        for (const key of ['createdIn', 'createdOn', 'createdByHost']) {
+          if (token.meta[key] !== undefined) extra[key] = token.meta[key];
+        }
+      }
+      if (c.topic.archivedAt && c.topic.archivedAt !== token?.meta.archivedAt) {
+        extra.archiveRecord = c.topic.archivedAt;
+      } else if (c.topic.archivedAt !== null && token?.meta.archiveRecord) {
+        extra.archiveRecord = token.meta.archiveRecord;
+      }
       return { ...base, key: c.key, topic: {
+        ...(Object.keys(extra).length ? { extra } : {}),
         title: text(c.topic.title ?? token?.meta.title, 'title'),
         summary: text(c.topic.summary ?? token?.meta.summary, 'summary'),
         updated: text(c.topic.updated ?? token?.issuedAt, 'updated'), body: text(c.text, 'topic body'),
@@ -388,6 +443,8 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
         // 清空（group: [] / pinned: false）；数组/布尔 → 原样写入（组存在性由 store 校验）。
         group: c.topic.group === undefined ? (token?.meta.group ?? [])
           : c.topic.group === null ? [] : c.topic.group,
+        groupLocked: token?.meta.groupLocked,
+        indexVisibility: c.topic.indexVisibility ?? token?.meta.indexVisibility,
         pinned: c.topic.pinned === undefined ? (token?.meta.pinned ?? false)
           : c.topic.pinned === null ? false : c.topic.pinned,
         // 0.5 A 线继承语义（与 archivedAt/group/pinned 同款）：payload 未带 → 继承
@@ -409,8 +466,14 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       const expectedGeneration = input.expectedGeneration ?? tokens[0]?.generation;
       // Coordinator read and source-CAS occur under the SAME B per-root lock.
       // B itself owns active-file CAS, durable idempotency, journal and full budget.
+      const checkIndex = input.expectedIndexSignature === undefined ? undefined : snapshot => {
+        if (indexSignature(snapshot) !== input.expectedIndexSignature) {
+          fail('REVISION_CONFLICT', '目录已变更，请重新预览');
+        }
+      };
       const guard = async () => {
         await checkSources(tokens);
+        if (beforeCommit) await beforeCommit();
         for (const c of input.changes) {
           if (c.kind === 'core' && !(typeof c.expectedRevision === 'string' && c.expectedRevision.startsWith(PREFIX))) {
             const item = await store.readCore();
@@ -425,14 +488,22 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       const result = await guards.run(guard, () => store.commit({
         operationId: input.operationId,
         expectedGeneration,
+        ...(input.approvalDigest !== undefined ? { approvalDigest: input.approvalDigest } : {}),
+        ...(input.approvedAt !== undefined ? { approvedAt: input.approvedAt } : {}),
         changes,
         ...(input.groups !== undefined ? { groups: input.groups } : {}),
-      }));
-      // C writeReceipt reads changes[0].scope, not B's source fallback scope.
-      return { ...result, changes: result.changes.map(c => Object.fromEntries(
-        Object.entries({ ...c, scope: activeScopeId }).filter(([, value]) => value !== undefined),
-      )) };
+      }, checkIndex));
+      return scopedReceipt(result);
     });
   }
-  return Object.freeze({ readPersona, readCore, readCoreView, readTopic, listTopics, search, mutate });
+  function scopedReceipt(result) {
+    return { ...result, changes: result.changes.map(c => Object.fromEntries(
+      Object.entries({ ...c, scope: activeScopeId }).filter(([, value]) => value !== undefined),
+    )) };
+  }
+  async function readApprovedCommit(operationId, approvalDigest) {
+    const entry = await store.readApprovedCommit(operationId, approvalDigest);
+    return entry && { approvedAt: entry.approvedAt, result: scopedReceipt(entry.result) };
+  }
+  return Object.freeze({ readPersona, readCore, readCoreView, readIndexSnapshot, readTopic, listTopics, search, mutate, readApprovedCommit });
 }

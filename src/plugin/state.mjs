@@ -179,6 +179,25 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
     lockRoot: stateRoot,
   });
 
+  // 仅保存当前卡的建议指纹，不保存专题文本、摘要或其他卡的数据。
+  const suggestionLedger = scopeId => createLedger({
+    file: path.join(stateRoot, "suggestions", safeSegment(scopeId) + ".json"),
+    empty: () => ({ ignored: [] }), lockRoot: stateRoot,
+  });
+  const suggestionStore = {
+    async list(scopeId) {
+      return (await suggestionLedger(scopeId).read()).ignored;
+    },
+    async mark(scopeId, id, ignore, valid) {
+      await suggestionLedger(scopeId).mutate(previous => {
+        const ids = new Set(previous.ignored.filter(key => valid.has(key)));
+        if (ignore) ids.add(id);
+        else ids.delete(id);
+        return { ignored: Array.from(ids) };
+      });
+    },
+  };
+
   const queueLedger = (scopeId) => createLedger({
     file: path.join(stateRoot, "queues", `${safeSegment(scopeId)}.json`),
     empty: () => ({ snapshot: null }),
@@ -617,6 +636,7 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
           planDigest: entry.planDigest,
           queueRevision: entry.queueRevision ?? null,
           plan: structuredClone(entry.plan),
+          ...(entry.kind === "group-adjustment" ? { unchanged: structuredClone(entry.unchanged) } : {}),
           diff: structuredClone(entry.diff ?? []),
           changedItems: entry.changedItems ?? 0,
           summary: entry.summary ?? "",
@@ -648,11 +668,24 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
           superseded: p.supersededWith !== undefined,
         }));
     },
-    async markExecuted(scopeId, planId, operationId) {
+    async listAdjustments(scopeId, binding) {
+      const state = await plansLedger(scopeId).read();
+      return Object.values(state.plans)
+        .filter(p => p.kind === "group-adjustment" && p.executed && p.plan.binding === binding)
+        .sort((a, b) => b.receipt.generation - a.receipt.generation);
+    },
+    async markExecuted(scopeId, planId, operationId, receipt) {
       await plansLedger(scopeId).mutate((state) => {
         const entry = Object.hasOwn(state.plans, planId) ? state.plans[planId] : undefined;
         if (entry === undefined) {
           fail("NOT_FOUND", `plan "${planId}" not found`, { planId });
+        }
+        if (entry.kind === "group-adjustment") {
+          if (entry.executed && entry.executedWith === operationId) return state;
+          if (!receipt || entry.executed) fail("REVISION_CONFLICT", "整理记录已变化", { planId });
+          entry.receipt = structuredClone(receipt);
+          const source = entry.plan.undoOf;
+          if (source && Object.hasOwn(state.plans, source)) state.plans[source].undoneBy = planId;
         }
         entry.executed = true;
         entry.executedWith = operationId;
@@ -1052,5 +1085,5 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
     return { kind: "state-store", stateRoot };
   }
 
-  return { toolOpStore, l2Store, planStore, queueStore, onboardingStore, projectionStore, analyzeOpStore, waterlineStore, diagnosticsStore, autoStore, readWaterline: readWaterlineFor, diagnostics };
+  return { toolOpStore, l2Store, planStore, queueStore, onboardingStore, suggestionStore, projectionStore, analyzeOpStore, waterlineStore, diagnosticsStore, autoStore, readWaterline: readWaterlineFor, diagnostics };
 }

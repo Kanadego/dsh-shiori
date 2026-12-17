@@ -11,8 +11,8 @@
 //   灰=硬顶）与派生值断言；
 // - 滑条夹紧 / 联动用派生值断言（期望值由夹具 + 规则算出，不抄字面量）；
 // - 闪回卡片子页：5 个 budgets.spark 字段 + persona.maxChars 全部接线，与预算
-//   子页共用同一份草稿；后端没有的字段只留「待后端提供」灰字；
-// - 温度子页：12 项中文主名 + 符号名小字；
+//   子页共用同一份草稿；开关单独写入；
+// - 温度子页：12 项中文主名和说明，不显示内部符号；
 // - ErrorBox 两行口径不变：已知码人话在前 + 原文次要行；未知码只出原文。
 
 import { test } from "node:test";
@@ -49,18 +49,18 @@ const SETTINGS_PAGES = ["budget", "temp", "spark", "recall", "danger"];
 
 // 温度 12 项的中文主名（任务书对照表；测试内独立一份，面板改名必须同步这里）。
 const TEMPERATURE_LABELS = {
-  s0Days: "新主题半衰期（天）",
-  sMaxDays: "半衰期上限（天）",
-  consolidateGain: "巩固增益",
-  readAlpha: "读取加热系数",
-  updatedFloor: "改动后保底温度",
-  readDedupHours: "去重窗口（小时）",
-  coolThreshold: "冷却线",
-  restoreThreshold: "恢复线",
-  minCooldownDays: "最短冷却天数",
-  minRestoreGraceDays: "恢复后保护期（天）",
-  maxOpsPerRun: "每轮最多执行（条）",
-  evaluateEveryHours: "评估周期（小时）",
+  s0Days: ["新专题降到一半所需天数", "新建时为 100 分。天数越多，闲置时降温越慢。"],
+  sMaxDays: ["降温时间上限（天）", "多次使用会延缓降温。即使常用，降到一半最多也需要这么多天。"],
+  consolidateGain: ["使用后延缓降温的程度", "越大，隔一段时间再读或修改后，热度保持得越久。"],
+  readAlpha: ["阅读升温幅度", "每次有效阅读补回一部分热度。"],
+  updatedFloor: ["修改后的最低热度", "修改正文后，低于这个分数就升到这里，已经更高则保持原分。"],
+  readDedupHours: ["重复阅读间隔（小时）", "在这段时间内反复阅读同一专题，只升温一次。"],
+  coolThreshold: ["冷却线", "低于此分数才可能自动归档。调高后，更多专题容易变冷。"],
+  restoreThreshold: ["恢复线", "自动归档的专题达到这个分数才可能恢复，手动归档不受影响。"],
+  minCooldownDays: ["归档前观察期（天）", "新专题至少保留这么多天。使用记录积累不足时也会暂缓归档。"],
+  minRestoreGraceDays: ["恢复后保护期（天）", "刚恢复的专题在此期间不会再次自动归档。"],
+  maxOpsPerRun: ["每轮最多处理（篇）", "限制一次自动整理能归档或恢复的总篇数。"],
+  evaluateEveryHours: ["检查间隔（小时）", "距离上次成功检查至少这么久，才会再次自动检查。"]
 };
 
 // 真实占用（字符数）；占用条宽度 / 标记位置一律由它和草稿值派生。
@@ -82,6 +82,7 @@ function makeScope({ mutateReject } = {}) {
   const state = {
     revision: 1,
     value: {
+      l2: {enabled:false,clustersVersion:3},
       budgets: clone(FULL_BUDGETS),
       temperature: clone(DEFAULT_TEMPERATURE_PARAMS),
     },
@@ -93,6 +94,7 @@ function makeScope({ mutateReject } = {}) {
       state.mutateCalls.push({ ops: clone(ops), revision });
       if (mutateReject) throw mutateReject;
       for (const op of ops) {
+        if (op.path.join(".") === "l2.enabled") state.value.l2.enabled = op.value;
         if (op.op === "set" && op.path[0] === "budgets") state.value.budgets = clone(op.value);
       }
       state.revision += 1;
@@ -390,7 +392,7 @@ test("ErrorBox 两行口径不变：已知码人话在前 + 原文次要行；�
 // 闪回卡片子页
 // ---------------------------------------------------------------------------
 
-test("闪回卡片子页：5 个 budgets.spark 字段全接线（共用草稿），后端没有的只写「待后端提供」；persona.maxChars 只属预算页", async () => {
+test("闪回卡片子页：5 个 budgets.spark 字段全接线（共用草稿），无占位和重复说明；persona.maxChars 只属预算页", async () => {
   const { scope } = makeScope();
   const { dsh } = makeDsh({ scope });
   const panel = await mountSettings(dsh);
@@ -405,8 +407,8 @@ test("闪回卡片子页：5 个 budgets.spark 字段全接线（共用草稿）
     assert.equal(panel.find('[data-path="persona.maxChars"]'), null, "闪回卡片子页不再出现 L0 的 persona.maxChars");
     const text = panel.textOf('[data-role="settings-page-spark"]');
     assert.ok(text.includes("种子数 + 关联数不得超过单次最多卡片数"), "seedCount/linkCount 与 maxCards 的关系有说明");
-    const pending = panel.textOf('[data-role="spark-pending-backend"]');
-    assert.ok(pending.includes("待后端提供"), "后端没有的字段（回看天数）只写待后端提供");
+    assert.doesNotMatch(text,/待后端提供|回看天数/);
+    assert.equal(text.split("正文超过这个字数").length,2);
 
     // 13-5 去重：预算子页只留 L0/L1，L2 五个 spark 字段只在闪回卡片子页出现一次。
     await openPage(panel, "budget");
@@ -491,7 +493,24 @@ test("语义召回块：只保留设置页向量召回子页一处；专题整�
   }
 });
 
-test("温度子页：12 项中文主名 + 符号名小字（symbol 仍可见，单位取服务端 DTO）", async () => {
+test("闪回开关单独保存，保留分簇版本和未提交的预算修改", async () => {
+  const {scope,state} = makeScope();
+  const panel = await mountSettings(makeDsh({scope}).dsh);
+  try {
+    await openPage(panel,"spark");
+    changeInput(panel,"spark.maxChars","480");
+    await settle(panel);
+    for (const enabled of [true,false]) {
+      panel.click('[data-role="spark-toggle"]');
+      await settle(panel);
+      assert.deepEqual(state.value.l2,{enabled,clustersVersion:3});
+      assert.equal(inputValue(panel,"spark.maxChars"),"480");
+      assert.deepEqual(state.value.budgets,FULL_BUDGETS);
+    }
+  } finally {panel.unmount();}
+});
+
+test("温度子页：12 项中文说明，不显示内部名称", async () => {
   const { scope } = makeScope();
   const { dsh } = makeDsh({ scope });
   const panel = await mountSettings(dsh);
@@ -503,12 +522,10 @@ test("温度子页：12 项中文主名 + 符号名小字（symbol 仍可见，�
       const row = panel.find(`[data-temp-key="${key}"]`);
       assert.ok(row, "温度参数行：" + key);
       const rowText = panel.textOfEl(row);
-      assert.ok(rowText.includes(TEMPERATURE_LABELS[key]), key + " 中文主名：" + TEMPERATURE_LABELS[key]);
-      assert.ok(rowText.includes(key), key + " 符号名仍可见（缩成小字）");
-      const unit = PARAM_SPECS[key].unit;
-      if (unit) assert.ok(rowText.includes("（" + unit + "）"), key + " 单位来自 DTO");
-      const sym = panel.findAll("span").find((el) => panel.textOfEl(el).includes(key) && el.style && el.style.fontSize === "11px");
-      assert.ok(sym, key + " 符号名以小字（11px）展示");
+      for (const copy of TEMPERATURE_LABELS[key]) assert.ok(rowText.includes(copy), key + " 缺少 " + copy);
+      assert.ok(!rowText.includes(key));
+      assert.doesNotMatch(rowText,/无量纲|Topic|read |auto |Smax/);
+      assert.ok(rowText.includes("默认") && rowText.includes("范围"));
     }
   } finally {
     panel.unmount();

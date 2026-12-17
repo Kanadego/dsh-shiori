@@ -34,15 +34,20 @@ import {
 import { digestPlan as organizeDigestPlan, createOrganizerExecutor } from "../organize/executor.mjs";
 import { analyzeForgetting, normalizeForgetPolicy } from "../forgetting/decay.mjs";
 import { createForgetExecutor } from "../forgetting/executor.mjs";
-import { renderL1 } from "../core/render.mjs";
+import { buildIndexProjection } from "../core/index-projection.mjs";
+import { evaluateMutation } from "../core/budget.mjs";
 import { validateManagementPayload } from "./protocol.mjs";
+import { reviewDirectory } from "../organize/suggestions.mjs";
+import { adjustmentBinding, directoryForPanel, executeAdjustment, previewAdjustment } from "./group-adjustment.mjs";
 import { coreBudgetsOf } from "./config.mjs";
 import { createTimelineReader } from "../timeline/index.mjs";
 import { purgeDataRoot, PurgeSafetyError } from "../storage/purge.mjs";
-import { readGroups } from "../storage/groups.mjs";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { validateScopeId } from "../storage/paths.mjs";
 import { readTopicActivity, createTopicActivityLedger } from "../storage/topic-activity.mjs";
 // 0.5 批次 4 · B 线：回放模拟委托 forgetting/replay.mjs（它再委托 evaluateTopics）；
 // 参数唯一源头 params.mjs（校验 / diff / 审计事件纯构造）。
+import { modelToolAllowed } from "./tool-surface.mjs";
 import { simulateTemperature as simulateTemperaturePure } from "../forgetting/replay.mjs";
 // 0.5 批次 5 · A 线：auto 冷却/恢复。只读评估装配（topics/groups/账本）以
 // forgetting/auto.mjs 的 createAutoReplaySource 为唯一实现（simulateTemperature
@@ -58,7 +63,7 @@ import {
   normalizeTemperatureParams,
   validateTemperatureParams,
 } from "../forgetting/params.mjs";
-import { pinScope, sessionEvidenceFromRpc, rejectIdentityFields } from "./scope.mjs";
+import { liveSettingsForScope, pinScope, sessionEvidenceFromRpc, rejectIdentityFields } from "./scope.mjs";
 
 const MAIN_SESSION_ACTOR = "main-session";
 // analyzeCandidates 的候选上限（analyze.mjs 校验 1..1000）：organize 分析内部
@@ -360,6 +365,39 @@ export function createManagement(deps) {
     });
   }
 
+  // Only owner panels receive card references. A changed session, live binding or
+  // plugin lifetime invalidates them. Model tools cannot supply a target scope.
+  const cardKey = randomBytes(32);
+  function panelCards(scope, trusted, names) {
+    if (trusted?.principal?.kind !== "owner") fail("UNAUTHORIZED", "需要面板所有者权限");
+    const binding = adjustmentBinding(scope, trusted);
+    const config = liveSettingsForScope(settings);
+    const configured = [config.defaultPersona, ...config.workspacePersonas.map(row=>row.persona),
+      ...config.sessionPersonas.map(row=>row.persona)].filter(Boolean);
+    return [...new Set(["global", ...names, scope.scopeId, ...configured])].map(name => ({
+      name, ref: createHmac("sha256", cardKey).update(JSON.stringify([binding, name])).digest("hex"),
+    }));
+  }
+
+  async function resolveCard(scope, trusted, ref, create) {
+    if (ref === undefined && create === undefined) return scope;
+    const list = await listPersonaNames(settings.dataRoot);
+    const cards = panelCards(scope, trusted, list.names);
+    let name;
+    if (create !== undefined) {
+      assertHostWritable("createCard");
+      if (list.error) fail("INVALID_STATE", "无法核对现有卡名，请刷新后重试");
+      name = validateScopeId(create);
+      if (name.startsWith(".") || cards.some(c => c.name.toLowerCase() === name.toLowerCase()))
+        fail("INVALID_INPUT", "卡名已占用或不可用");
+    } else {
+      name = cards.find(c => c.ref === ref)?.name;
+      if (!name) fail("REVISION_CONFLICT", "人设或会话已变化，请刷新后重试");
+      validateScopeId(name);
+    }
+    return Object.freeze({ ...scope, persona: name === "global" ? null : name, scopeId: name });
+  }
+
   function requireModule(kind) {
     if (kind === "organize" && settings.organize.enabled !== true) {
       fail("UNSUPPORTED", "organize module is disabled by settings.organize.enabled=false", {});
@@ -407,17 +445,6 @@ export function createManagement(deps) {
   // 无可守护的中间态；等价保障 = 调用前 signal.aborted 前置核验（B-abort 同款）
   // + mutate 自身事务性 + hash 内容绑定。trustedContext 仍由 Q 层 owner 校验。
 
-  /** 组清单读取（读路径绝不写盘；缺失=未初始化 → 空清单 + revision null）。 */
-  async function readGroupsOrEmpty(scopeId) {
-    try {
-      const { revision, data } = await readGroups({ dataRoot: settings.dataRoot, scopeId });
-      return { revision, groups: data.groups };
-    } catch (error) {
-      if (error?.code === "NOT_FOUND") return { revision: null, groups: [] };
-      throw error;
-    }
-  }
-
   // ── 0.5 批次 4 · B 线：simulateTemperature 的只读数据源 ─────────────────────
   //
   // 硬约束：预览 RPC 必须零写入（不 appendRecord、不建目录、不碰 dataRoot）。
@@ -435,12 +462,26 @@ export function createManagement(deps) {
     return { events, skipped };
   }
 
+  async function suggestionInputs(snapshot) {
+    const budget = settings.budgets.core;
+    // 统计文件故障不应妨碍手动整理，也不可误报为“从未使用”。
+    const [activity, samples] = await Promise.all([
+      readEventsForReplay().catch(() => ({ events: [], skipped: 1 })),
+      state.readWaterline(snapshot.activeScopeId).catch(() => []),
+    ]);
+    return {
+      ...activity, samples, now: nowIso(), params: currentLiveTemperature(),
+      soft: budget.softChars ?? Math.floor(budget.hardCapChars * budget.softRatio),
+      ignored: await state.suggestionStore.list(snapshot.activeScopeId),
+    };
+  }
+
   /** 向导作用人群：当前 scope 可见 topic 的未归档行（归档=冷内容，不进向导）。 */
-  async function onboardingTopicsFor(scopeId, agent) {
-    const resources = await resourcesFor(scopeId, agent);
-    const rows = await resources.service.listTopics();
-    const unarchived = (Array.isArray(rows) ? rows : []).filter((row) => row?.archived !== true);
-    return { resources, unarchived };
+  async function onboardingTopicsFor(resources) {
+    const snapshot = await resources.service.readIndexSnapshot();
+    const unarchived = snapshot.topics.filter(row => row.archivedAt === undefined);
+    const groupsRead = { revision: snapshot.groupsRevision, groups: snapshot.groups };
+    return { unarchived, groupsRead, snapshot };
   }
 
   /** 提案生效后的每 topic 有效 retention：override > 组默认；未归组 topic 不在表内。 */
@@ -468,19 +509,24 @@ export function createManagement(deps) {
     });
   }
 
-  /**
-   * 预览装配（纯只读，零写入）：组目录投影（renderL1 现算「目标组布局」）、
-   * historical 清单（组默认或 override 生效者）、冷却候选（同集合平铺）、
-   * 展示 diff（groups.json 整表：当前清单 → 现有清单 + 新组；逐 topic 元数据）。
-   *
-   * R4（评审 P2-2）：生产 L1 渲染（service readCoreView）不传 groups——组行
-   * 尚未接入生产 L1。投影改为「既有组（含 0 成员、带原 summary）+ 提案组」的
-   * 组目录视图，客户端文案如实标注「目标组布局（0.5 B 线组目录，尚未接入 L1）」，
-   * 不再冒称「应用后 L1」；向导人群=未归档专题（成员归属按提案组），与
-   * group_manage list 的组行计数不是同一口径——list 是主组（t.group[0]）计数、
-   * 含已归档专题；memory_read 组目录又是另一口径（任意挂载位置 + 含归档）。
-   */
-  function buildOnboardingPreview(canonical, unarchived, currentGroups, coreText) {
+  function onboardingEntry(group, index) {
+    return {
+      key: group.key, title: group.title, order: (index + 1) * 10,
+      summary: group.summary ?? "",
+      ...(group.summary ? { indexMode: "folded" } : {}),
+      ...(group.defaultRetention === "historical" ? { retention: "historical" } : {}),
+    };
+  }
+
+  function approvalHash(proposal, snapshot) {
+    return createHash("sha256").update(stableForDiff({
+      algorithm: "index-v1", proposal: computeProposalHash(proposal),
+      signature: snapshot.signature, budget: settings.budgets.core,
+    })).digest("hex");
+  }
+
+  function buildOnboardingPreview(canonical, unarchived, snapshot) {
+    const { groups: currentGroups, coreText } = snapshot;
     const effective = effectiveRetentionMap(canonical);
     const groupByMember = new Map();
     for (const group of canonical.groups) {
@@ -489,58 +535,27 @@ export function createManagement(deps) {
     const rowByKey = new Map(unarchived.map((row) => [row.key, row]));
     // 假想 topic 行：挂组 + 生效 retention（renderL1 校验完整 topic 形状，
     // 逐字沿用 listTopics 行的 key/title/summary/scopeId/revision/updated）。
-    const hypothetical = unarchived.map((row) => {
+    const hypothetical = snapshot.topics.map((row) => {
       const groupKey = groupByMember.get(row.key);
       const nextGroup = groupKey !== undefined ? [groupKey] : (Array.isArray(row.group) ? row.group : []);
       return {
         ...row,
+        // 改挂共享专题时由 store 在 active scope 写入副本，预览须使用相同标签。
+        scopeId: groupKey === undefined ? row.scopeId : snapshot.activeScopeId,
         group: nextGroup,
         retention: effective.get(row.key)?.retention ?? row.retention,
       };
     });
-    // 假想组投影（renderL1 groups 形状）：members 只带 key/summary/pinned/archived。
-    // 既有组先入投影（R4：0 成员也要保留行，summary 用原值；成员按主组挂载
-    // row.group[0] === key 解析——与面板「组行计数只认主组」同口径），提案组
-    // 追加其后；按 key 去重（既有组优先）——完成态对旧提案重复预览时提案组
-    // 已在清单里，重复行会让 renderGroupLines 拒绝整个渲染。
-    const groupsProjection = [];
-    const seenProjectionKeys = new Set();
-    for (const entry of currentGroups) {
-      if (seenProjectionKeys.has(entry.key)) continue;
-      seenProjectionKeys.add(entry.key);
-      groupsProjection.push({
-        key: entry.key,
-        title: entry.title,
-        summary: entry.summary ?? "",
-        members: unarchived
-          .filter((row) => Array.isArray(row.group) && row.group[0] === entry.key)
-          .map((row) => ({
-            key: row.key,
-            summary: row.summary ?? "",
-            pinned: row.pinned === true,
-            archived: false,
-          })),
-      });
+    const existing = new Set(currentGroups.map(g => g.key));
+    for (const g of canonical.groups) {
+      if (snapshot.topics.some(t => t.key === g.key)) fail("INVALID_INPUT", "分组与专题标识冲突：" + g.key);
     }
-    for (const group of canonical.groups) {
-      if (seenProjectionKeys.has(group.key)) continue;
-      seenProjectionKeys.add(group.key);
-      groupsProjection.push({
-        key: group.key,
-        title: group.title,
-        summary: "",
-        members: group.members.map((member) => {
-          const row = rowByKey.get(member);
-          return {
-            key: member,
-            summary: row?.summary ?? "",
-            pinned: row?.pinned === true,
-            archived: false,
-          };
-        }),
-      });
-    }
-    const l1Preview = renderL1({ coreText, topics: hypothetical, groups: groupsProjection }).text;
+    const added = canonical.groups.map(onboardingEntry).filter(g => !existing.has(g.key));
+    const groups = [...currentGroups, ...added];
+    const l1Before = snapshot.projection.text;
+    const l1Preview = buildIndexProjection({ activeScopeId: snapshot.activeScopeId, coreText, topics: hypothetical, groups }).text;
+    const budget = evaluateMutation({ currentText: l1Before, candidateText: l1Preview,
+      config: coreBudgetsOf(settings.budgets) });
 
     // historical / 冷却候选：生效 retention = historical 的 topic（key 码点序）。
     const historical = unarchived
@@ -550,7 +565,7 @@ export function createManagement(deps) {
     const coolingCandidates = historical.map((row) => ({ key: row.key, title: row.title }));
 
     // 展示 diff：groups.json 整表（现有条目 → 现有条目 + 新组）+ 逐 topic 元数据。
-    // 新组条目与 apply 同形状（order 按 canonical 序 10/20/30；summary 空）。
+    // 预览和提交共享 onboardingEntry，避免目录和实际存盘的分组策略漂移。
     const diff = [];
     const topicChanges = [];
     for (const group of canonical.groups) {
@@ -573,20 +588,15 @@ export function createManagement(deps) {
     diff.push({
       path: "groups.json",
       oldText: stableForDiff(currentGroups),
-      newText: stableForDiff([...currentGroups, ...canonical.groups.map((group, index) => ({
-        key: group.key,
-        title: group.title,
-        summary: "",
-        order: (index + 1) * 10,
-        ...(group.defaultRetention === "historical" ? { retention: "historical" } : {}),
-      }))]),
+      newText: stableForDiff(groups),
     });
     for (const entry of topicChanges) diff.push(entry);
 
     const mountedTopics = topicChanges.length;
     const historicalCount = historical.length;
     return {
-      hash: computeProposalHash(canonical),
+      hash: approvalHash(canonical, snapshot),
+      l1Before, budget: { ...budget, hardCap: settings.budgets.core.hardCapChars },
       diff,
       changedItems: canonical.groups.length + mountedTopics,
       summary: `向导应用：新建 ${canonical.groups.length} 个组、挂载 ${mountedTopics} 个 topic、${historicalCount} 条标 historical（进冷却候选）`,
@@ -623,7 +633,7 @@ export function createManagement(deps) {
    * 新落库计划在 wire 上同为 organize 家族行。
    */
   function plansToWire(plans) {
-    return plans.map((p) => p.kind === "archive-topic"
+    return plans.filter(p => p.kind !== "group-adjustment").map((p) => p.kind === "archive-topic"
       ? { ...p, kind: "organize" }
       : p);
   }
@@ -681,6 +691,8 @@ export function createManagement(deps) {
           sections: !isInert && settings.mode === "active",
         },
         diagnostics: {
+          directoryVersion: 1, suggestionsVersion: 1,
+          coreSoftAt: settings.budgets.core.softChars ?? Math.floor(settings.budgets.core.hardCapChars * settings.budgets.core.softRatio),
           ownerId: settings.ownerId,
           generation: generation(),
           started: isStarted(),
@@ -729,11 +741,20 @@ export function createManagement(deps) {
       });
       status.scope = scope.scopeId;
       if (settings.mode !== "active") return status;
+      if (trustedContext?.principal?.kind === "owner" && !trustedContext.signal?.aborted) {
+        try { status.diagnostics.cards = panelCards(scope, trustedContext, personaList.names); }
+        catch (e) { if (e.code !== "AUTHORIZATION_REQUIRED") throw e; }
+      }
       const resources = await resourcesFor(scope.scopeId, evidence.agent);
       const [persona, view] = await Promise.all([
         resources.service.readPersona(),
         resources.service.readCoreView(),
       ]);
+      status.diagnostics.contextPreview = {
+        at:nowIso(), coreChars:typeof view?.body === "string" ? view.body.length : null,
+        indexChars:typeof view?.body === "string" && typeof view?.text === "string" ? view.text.length - view.body.length : null,
+        flash:deps.flashPreview?.(evidence.sessionId,scope.scopeId) ?? null,
+      };
       status.occupancy = {
         l0Chars: persona?.text?.length ?? 0,
         l1Chars: (view?.text ?? "").length,
@@ -747,12 +768,67 @@ export function createManagement(deps) {
     async getMemoryView(trustedContext, payload) {
       validateManagementPayload("getMemoryView", payload ?? {});
       requireActiveDataAccess("getMemoryView");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const live = await scopeFromTrustedContext(trustedContext);
+      const scope = await resolveCard(live, trustedContext, payload?.cardRef);
+      if (payload?.cardRef && Object.keys(payload).some(k => k !== "cardRef"))
+        fail("INVALID_INPUT", "跨卡预览只提供人设与核心正文");
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
+      const includeDirectory = payload?.includeDirectory === true || !!payload?.review;
+      const inspect = includeDirectory || !!payload?.lookup || payload?.topicKey !== undefined || payload?.searchText !== undefined;
+      const binding = inspect ? adjustmentBinding(scope, trustedContext) : null;
       const persona = await resources.service.readPersona();
-      const view = await resources.service.readCoreView();
+      const view = await resources.service.readCoreView({ includeDirectory: inspect });
+      const extra = {};
+      if (payload?.archivedSparks || payload?.lookup) {
+        const archived = await resources.sparkStore.listArchived();
+        if (payload.archivedSparks) extra.archivedSparks = archived.map(({ id, title, summary }) =>
+          ({ id, title: title || id, summary: summary || "" }));
+        if (payload.lookup) {
+          const q = payload.lookup.trim().toLowerCase();
+          if (!q) fail("INVALID_INPUT", "请输入搜索内容");
+          const results = [];
+          const match = (type, id, title, cold, ...parts) => {
+            const text = [title, ...parts, id].filter(Boolean).join(" · ");
+            const at = text.toLowerCase().indexOf(q);
+            if (at < 0) return;
+            const start = Math.max(0, at - 26);
+            results.push({ type, id, title, archived: !!cold,
+              excerpt: (start ? "…" : "") + text.slice(start, at + 74).toWellFormed() + (at + 74 < text.length ? "…" : "") });
+          };
+          match("soul", scope.scopeId, "人设卡", false, persona?.text);
+          match("core", "core", "核心记忆", false, view.body);
+          for (const t of view.directorySnapshot.topics) match("topic", t.key, t.title, t.archivedAt, t.summary, t.body);
+          for (const s of [...await resources.sparkStore.listActive(), ...archived])
+            match("spark", s.id, s.title || s.id, s.state === "archived", s.summary, s.content, s.triggers?.join(" "));
+          extra.results = results;
+        }
+      }
+      if (payload?.topicKey !== undefined) {
+        const row = view.directorySnapshot.topics.find(t => t.key === payload.topicKey);
+        if (!row) fail("NOT_FOUND", "该专题已不存在，请刷新");
+        extra.topic = {
+          key: row.key, title: row.title, summary: row.summary, content: row.body, binding,
+          version: row.revision, updated: row.updated, archivedAt: row.archivedAt ?? null,
+          origin: row.createdIn ? { session: row.createdIn, created: row.createdOn ?? null, harness: row.createdByHost ?? null } : null,
+          archiveKnown: row.archiveOrigin === "auto-inactive" || !!row.archivedAt && row.archivedAt === row.archiveRecord,
+          archiveOrigin: row.archiveOrigin, writableScope: row.scopeId === scope.scopeId,
+        };
+      }
+      if (payload?.searchText !== undefined) {
+        const q = payload.searchText.trim().toLowerCase();
+        extra.matches = view.directorySnapshot.topics.filter(t =>
+          [t.key, t.title, t.summary, t.body].some(v => v.toLowerCase().includes(q))
+        ).map(t => t.key);
+      }
+      const directory = includeDirectory ? directoryForPanel(view.directorySnapshot,
+        await state.planStore.listAdjustments(scope.scopeId, binding), binding) : null;
+      if (payload?.review) directory.review = reviewDirectory(view.directorySnapshot, {
+        ...await suggestionInputs(view.directorySnapshot), recheck: payload.review === "all",
+      });
       return {
         scope: scope.scopeId,
+        ...extra,
+        ...(directory ? { directory } : {}),
         l0: {
           text: persona?.text ?? null,
           revision: persona?.revision ?? null,
@@ -770,6 +846,8 @@ export function createManagement(deps) {
           chars: (view?.text ?? "").length,
           budget: settings.budgets.core.targetChars,
           hardCap: settings.budgets.core.hardCapChars,
+          ...(deps.indexAssembly ? { lastAssembly: deps.indexAssembly(sessionEvidenceFromRpc(trustedContext).sessionId, scope.scopeId) } : {}),
+          ...(view?.indexDiagnostics ? { indexDiagnostics: view.indexDiagnostics } : {}),
         },
       };
     },
@@ -778,7 +856,10 @@ export function createManagement(deps) {
     async getGraph(trustedContext, payload) {
       validateManagementPayload("getGraph", payload ?? {});
       requireActiveDataAccess("getGraph");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      if (payload?.level !== undefined && payload?.relationsFor !== undefined) {
+        fail("INVALID_INPUT", "查询卡片关联时不能同时指定分簇层级");
+      }
+      const scope = await resolveCard(await scopeFromTrustedContext(trustedContext), trustedContext, payload?.cardRef);
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
       const records = await resources.sparkStore.listActive();
       const { projectGraph, clusterProjection, normalizeGraphRecords } = await import("../sparks/graph.mjs");
@@ -935,7 +1016,21 @@ export function createManagement(deps) {
         };
       }
       const projection = projectGraph({ scopeId: scope.scopeId, records: normalized, aliases: aliasTable.table });
+      // The layout merges pairs and reorders endpoints. Return original directions on demand.
+      const relations = [];
+      if (payload?.relationsFor) {
+        const ids = new Set(projection.nodes.map(n=>n.id));
+        for (const row of records) {
+          if (!ids.has(row.id)) continue;
+          for (const link of row.links || []) {
+            if (!ids.has(link.target) || link.target === row.id) continue;
+            if (row.id === payload.relationsFor || link.target === payload.relationsFor)
+              relations.push({source:row.id,target:link.target,rel:link.rel || "related"});
+          }
+        }
+      }
       return {
+        ...(payload?.relationsFor ? { relations } : {}),
         scope: scope.scopeId,
         nodes: projection.nodes.map(nodeOut),
         edges: projection.edges.map(edgeOut),
@@ -962,7 +1057,23 @@ export function createManagement(deps) {
         });
       }
       requireActiveDataAccess("executeTool");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      if (settings.toolMode && !modelToolAllowed(settings.toolMode, payload.name)
+          && (trustedContext?.source !== "panel-rpc" || trustedContext?.principal?.kind !== "owner"))
+        fail("UNAUTHORIZED", "This operation requires the owner panel");
+      const live = await scopeFromTrustedContext(trustedContext);
+      if (payload.createCard !== undefined && (payload.cardRef !== undefined || payload.name !== "soul_update"
+          || payload.args?.expectedRevision !== null))
+        fail("INVALID_INPUT", "新建人设卡需要独立提交并校验不存在");
+      if (payload.cardRef && payload.name === "spark_forget" &&
+          (payload.args?.mode !== "archive" || payload.args?.expectedRevision == null))
+        fail("INVALID_INPUT","归档需提供当前卡片版本");
+      const graphWrite = ["spark_link","spark_unlink","spark_update","spark_feedback","spark_forget"].includes(payload.name);
+      if (payload.cardRef !== undefined && !graphWrite && !["soul_update", "core_write", "spark_read"].includes(payload.name))
+        fail("INVALID_INPUT", "此操作不能指定预览卡");
+      if (payload.cardRef && payload.name === "soul_update" && !Object.hasOwn(payload.args ?? {}, "expectedRevision"))
+        fail("INVALID_INPUT", "保存人设需要原版本");
+      const scope = await resolveCard(live, trustedContext, payload.cardRef, payload.createCard);
+      if (graphWrite && scope.scopeId !== live.scopeId) fail("UNAUTHORIZED","预览人设的闪回只读");
       return executeToolForScope(scope, payload.name, payload.args ?? {});
     },
 
@@ -1183,6 +1294,13 @@ export function createManagement(deps) {
       assertHostWritable("previewPlan");
       const scope = await scopeFromTrustedContext(trustedContext);
 
+      if (payload.kind === "group-adjustment") {
+        const binding = adjustmentBinding(scope, trustedContext);
+        const { service } = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
+        return previewAdjustment({ service, plans: state.planStore, scope, binding, now: nowIso,
+          input: structuredClone(payload), budgets: coreBudgetsOf(settings.budgets) });
+      }
+
       if (payload.kind === "forgetting") {
         requireModule("forgetting");
         const entry = await state.planStore.get(scope.scopeId, payload.planId);
@@ -1215,7 +1333,13 @@ export function createManagement(deps) {
         // 分派），不另开写接口。
         requireModule("organize");
         const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
-        const fresh = await resources.service.readTopic(payload.topicKey);
+        const snapshot = await resources.service.readIndexSnapshot();
+        if ((payload.expectedBinding !== undefined && payload.expectedBinding !== adjustmentBinding(scope, trustedContext))
+          || (payload.expectedVersion !== undefined && payload.expectedVersion !== snapshot.topicRevisions[payload.topicKey])) {
+          fail("REVISION_CONFLICT", "会话或专题已变化，请刷新后重试");
+        }
+        const fresh = snapshot.topics.find(t => t.key === payload.topicKey);
+        if (!fresh) fail("NOT_FOUND", "专题不存在", { key: payload.topicKey });
         if (fresh.scopeId !== scope.scopeId) {
           fail("INVALID_STATE", `topic "${payload.topicKey}" belongs to scope "${fresh.scopeId}", not "${scope.scopeId}"`, {
             topicKey: payload.topicKey,
@@ -1232,6 +1356,10 @@ export function createManagement(deps) {
           });
         }
         const target = payload.archive ? nowIso() : null;
+        const topics = snapshot.topics.map(t => t === fresh ? { ...t, archivedAt: target ?? undefined } : t);
+        const projected = buildIndexProjection({ activeScopeId: snapshot.activeScopeId, coreText: snapshot.coreText, groups: snapshot.groups, topics });
+        const indexBudget = evaluateMutation({ currentText: snapshot.projection.text, candidateText: projected.text,
+          config: coreBudgetsOf(settings.budgets) });
         const built = buildArchiveTopicPlan({
           scopeId: scope.scopeId,
           key: payload.topicKey,
@@ -1262,6 +1390,7 @@ export function createManagement(deps) {
           planId,
           kind: "organize",
           proposalKind: "archive-topic",
+          indexBudget,
           planDigest: built.digest,
           queueRevision: null,
           diff: built.diff,
@@ -1333,6 +1462,7 @@ export function createManagement(deps) {
           planId: payload.planId,
         });
       }
+      if (payload.content !== undefined && !entry.plan?.topicEdit) fail("INVALID_INPUT", "该计划不接受正文");
       if (entry.planDigest !== payload.planDigest) {
         fail("REVISION_CONFLICT", "planDigest does not match the stored plan (approval must bind content)", {
           planId: payload.planId,
@@ -1341,7 +1471,7 @@ export function createManagement(deps) {
       // M1：plan 一次性。已执行的 plan 拒绝重跑（同 plan 重跑会二次 merge/
       // archive）；执行器层的 operationId 幂等仅覆盖同一 operationId 的底层重放，
       // 不能替代管理层的「已执行」状态检查。
-      if (entry.executed === true) {
+      if (entry.executed === true && entry.kind !== "group-adjustment") {
         fail("REVISION_CONFLICT", `plan "${payload.planId}" was already executed (operationId ${entry.executedWith ?? "unknown"}); approve and preview a new plan instead`, {
           planId: payload.planId,
           executedWith: entry.executedWith ?? null,
@@ -1379,6 +1509,22 @@ export function createManagement(deps) {
       // （或注册前）已取消时，不进入 resourcesFor / executor，不 merge/归档。
       if (grant.revoked || trustedContext.signal?.aborted === true) {
         fail("AUTHORIZATION_REQUIRED", "executePlan cancelled before execution", { planId: payload.planId });
+      }
+
+      if (entry.kind === "group-adjustment") {
+        try {
+          const binding = adjustmentBinding(scope, trustedContext);
+          const { service } = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
+          const check = async () => {
+            const current = await scopeFromTrustedContext(trustedContext);
+            assertHostWritable("executePlan");
+            if (adjustmentBinding(current, trustedContext) !== binding || !await authorize(payload)) {
+              fail("AUTHORIZATION_REQUIRED", "会话或写入权限已变化，请重新预览");
+            }
+          };
+          return await executeAdjustment({ service, plans: state.planStore, scope, binding, entry,
+            payload, budgets: coreBudgetsOf(settings.budgets), check, record: appendTemperatureAudit });
+        } finally { grant.revoke(); }
       }
 
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
@@ -1615,8 +1761,9 @@ export function createManagement(deps) {
       validateManagementPayload("onboardingPreview", p);
       requireActiveDataAccess("onboardingPreview");
       const scope = await scopeFromTrustedContext(trustedContext);
-      const { resources, unarchived } = await onboardingTopicsFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
-      const groupsRead = await readGroupsOrEmpty(scope.scopeId);
+      const { snapshot, groupsRead, unarchived } = await onboardingTopicsFor(
+        await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent),
+      );
       const flagRead = await state.onboardingStore.read();
       const diagnosticsOut = { groupsRevision: groupsRead.revision };
       if (flagRead.error !== null) diagnosticsOut.flagError = flagRead.error;
@@ -1632,7 +1779,7 @@ export function createManagement(deps) {
         // 是本次现读的未归档行——topic 集合与提案不符即 INVALID_INPUT，面板刷新重提）。
         const canonical = validateOnboardingProposal(p.proposal);
         assertProposalCoversTopics(canonical, unarchived);
-        const coreView = await resources.service.readCoreView();
+
         return {
           scope: scope.scopeId,
           needed: verdict.needed,
@@ -1646,7 +1793,7 @@ export function createManagement(deps) {
           },
           flag: flagRead.flag,
           proposal: null,
-          preview: buildOnboardingPreview(canonical, unarchived, groupsRead.groups, coreView.body),
+          preview: buildOnboardingPreview(canonical, unarchived, snapshot),
           diagnostics: diagnosticsOut,
         };
       }
@@ -1654,7 +1801,7 @@ export function createManagement(deps) {
       // 状态模式：纯规则提案（仅 needed 时）；takenKeys 预置既有组 key——提案
       // key 恒不与既有组撞名（R5①：面板改不了 key，撞名即死路，提议源头规避）；
       // 哈希供面板在「以后再说」时随 onboardingMark 回传，与标记位比对。
-      const proposed = verdict.needed ? proposeGroupsPure(unarchived, { takenKeys: groupsRead.groups.map((g) => g.key) }) : [];
+      const proposed = verdict.needed ? proposeGroupsPure(unarchived, { takenKeys: [...groupsRead.groups, ...snapshot.topics].map((g) => g.key) }) : [];
       return {
         scope: scope.scopeId,
         needed: verdict.needed,
@@ -1693,23 +1840,24 @@ export function createManagement(deps) {
       if (trustedContext.signal?.aborted === true) {
         fail("AUTHORIZATION_REQUIRED", "onboardingApply cancelled before execution", { scopeId: scope.scopeId });
       }
-      const { resources, unarchived } = await onboardingTopicsFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
+      const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
       const canonical = validateOnboardingProposal(payload.proposal);
-      assertProposalCoversTopics(canonical, unarchived);
-      const recomputedHash = computeProposalHash(canonical);
-      if (recomputedHash !== payload.hash) {
-        fail("REVISION_CONFLICT", "hash does not match the proposal content (approval must bind content)", {
-          expectedHash: recomputedHash,
-        });
-      }
+      // 先验证原请求身份，再判断一个新提案现在能否执行。已提交的快照不能重新计算原 hash。
+      const approvalDigest = createHash("sha256").update(stableForDiff({
+        action: "onboardingApply", hash: payload.hash, proposal: canonical,
+      })).digest("hex");
+      const prior = await resources.service.readApprovedCommit(payload.operationId, approvalDigest);
       const flagRead = await state.onboardingStore.read();
+      if (prior) return finish(prior.result, prior.approvedAt, !!flagRead.flag?.completedAt);
+      const { snapshot, groupsRead, unarchived } = await onboardingTopicsFor(resources);
+      assertProposalCoversTopics(canonical, unarchived);
       if (flagRead.flag?.completedAt) {
         fail("INVALID_STATE", `onboarding wizard already completed at ${flagRead.flag.completedAt}（一次性；如需重整请用面板分组管理或重新初始化 stateRoot）`, {
           completedAt: flagRead.flag.completedAt,
         });
       }
 
-      const groupsRead = await readGroupsOrEmpty(scope.scopeId);
+
       // R9②/P2-8②：应用前复核 needsOnboarding 门槛，守住「≥5 且首启」语义——
       // 手造 proposal 经 RPC 对 3 个 topic 的 scope 建组在这里被拒（面板卡片本
       // 就只在 needed 时出现，这是服务端硬闸）。完成态已在上方一次性硬闸拦下，
@@ -1727,7 +1875,7 @@ export function createManagement(deps) {
       }
       // 新组条目：key 碰撞 fail-closed（R5①：提案侧已用 takenKeys 规避既有
       // 组 key，此处是并发/手造提案的兜底硬闸——文案给用户可执行出路）；order
-      // 按规范化 key 序 10/20/30…（确定性）；summary 空串（面板可后改）；组默认
+      // 按规范化 key 序 10/20/30…（确定性）；不填简介时保留展开；组默认
       // historical 写进组条目 retention（resolveRetention：topic 显式值覆盖组默认）。
       const existingKeys = new Set(groupsRead.groups.map((g) => g.key));
       const newEntries = canonical.groups.map((group, index) => {
@@ -1737,10 +1885,12 @@ export function createManagement(deps) {
             known: [...existingKeys].sort(),
           });
         }
-        const entry = { key: group.key, title: group.title, summary: "", order: (index + 1) * 10 };
-        if (group.defaultRetention === "historical") entry.retention = "historical";
-        return entry;
+        return onboardingEntry(group, index);
       });
+      const recomputedHash = approvalHash(canonical, snapshot);
+      if (recomputedHash !== payload.hash) {
+        fail("REVISION_CONFLICT", "提案、目录或预算已变更，请重新预览");
+      }
       const nextGroups = [...groupsRead.groups, ...newEntries];
 
       // topic changes：仅组成员（ungrouped 保持现状不动）；group 挂载必写；
@@ -1751,7 +1901,7 @@ export function createManagement(deps) {
       for (const group of canonical.groups) {
         for (const member of group.members) {
           const row = rowByKey.get(member);
-          const topicMeta = { group: [group.key] };
+          const topicMeta = { group: [group.key], updated: row.updated };
           const override = group.overrides !== undefined ? group.overrides[member] : undefined;
           if (override !== undefined) topicMeta.retention = override;
           changes.push({
@@ -1763,43 +1913,45 @@ export function createManagement(deps) {
           });
         }
       }
+      const approvedAt = nowIso();
       const mutateResult = await resources.service.mutate({
-        operationId: payload.operationId,
+        operationId: payload.operationId, approvalDigest, approvedAt,
         changes,
+        expectedIndexSignature: snapshot.signature,
         groups: { expectedRevision: groupsRead.revision, groups: nextGroups },
       });
 
-      // 应用成功 → completedAt + proposalHash。写盘失败只诊断不阻塞（§11.2.7）：
-      // 数据已落地；重试同 operationId 时 mutate journal 幂等返回原回执，completedAt
-      // 由该次重试补写——warning 如实说明，不把成功伪装成失败。
-      const completedAt = nowIso();
-      const flagResult = await state.onboardingStore.complete(completedAt, recomputedHash);
-      const historicalCount = canonical.groups.reduce((n, group) => {
-        for (const member of group.members) {
-          const override = group.overrides !== undefined ? group.overrides[member] : undefined;
-          if ((override ?? group.defaultRetention) === "historical") n += 1;
+      return finish(mutateResult, approvedAt, false);
+
+      async function finish(mutateResult, completedAt, marked) {
+        const flagResult = marked ? { ok: true } : await state.onboardingStore.complete(completedAt, payload.hash);
+        const historicalCount = canonical.groups.reduce((n, group) => {
+          for (const member of group.members) {
+            const override = group.overrides !== undefined ? group.overrides[member] : undefined;
+            if ((override ?? group.defaultRetention) === "historical") n += 1;
+          }
+          return n;
+        }, 0);
+        const out = {
+          applied: true,
+          operationId: payload.operationId,
+          hash: payload.hash,
+          createdGroups: canonical.groups.length,
+          mountedTopics: canonical.groups.reduce((n, g) => n + g.members.length, 0),
+          historicalCount,
+          result: { changes: mutateResult?.changes ?? [] },
+          completedAt,
+        };
+        if (flagResult.ok !== true) {
+          // R4（评审二轮）：文案只陈述事实，不承诺 UI 做不到的事——应用后卡片
+          // 收起（grouped），面板没有「重试同一请求」的入口；completedAt 缺失的
+          // 后果（一次性闸门以此为准）如实说明即可。
+          out.warning = `组与 retention 已写入；onboarding.json 写盘失败（${flagResult.error}）——completedAt 未记录，向导完成标记缺失（不影响已写入的数据）`;
+        } else if (flagResult.healed === true) {
+          out.warning = `检测到 onboarding.json 损坏，已备份为 ${flagResult.healedDetail} 并重建标记位（completedAt 已写入）`;
         }
-        return n;
-      }, 0);
-      const out = {
-        applied: true,
-        operationId: payload.operationId,
-        hash: recomputedHash,
-        createdGroups: newEntries.length,
-        mountedTopics: changes.length,
-        historicalCount,
-        result: { changes: mutateResult?.changes ?? [] },
-        completedAt,
-      };
-      if (flagResult.ok !== true) {
-        // R4（评审二轮）：文案只陈述事实，不承诺 UI 做不到的事——应用后卡片
-        // 收起（grouped），面板没有「重试同一请求」的入口；completedAt 缺失的
-        // 后果（一次性闸门以此为准）如实说明即可。
-        out.warning = `组与 retention 已写入；onboarding.json 写盘失败（${flagResult.error}）——completedAt 未记录，向导完成标记缺失（不影响已写入的数据）`;
-      } else if (flagResult.healed === true) {
-        out.warning = `检测到 onboarding.json 损坏，已备份为 ${flagResult.healedDetail} 并重建标记位（completedAt 已写入）`;
+        return out;
       }
-      return out;
     },
 
     /**
@@ -1812,6 +1964,21 @@ export function createManagement(deps) {
       validateManagementPayload("onboardingMark", payload);
       requireConfigured();
       assertHostWritable("onboardingMark");
+      if (payload.decision) {
+        requireActiveDataAccess("onboardingMark");
+        const scope = await scopeFromTrustedContext(trustedContext);
+        if (adjustmentBinding(scope, trustedContext) !== payload.expectedBinding) fail("REVISION_CONFLICT", "会话已切换");
+        const { service } = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
+        const snapshot = await service.readIndexSnapshot();
+        const inputs = await suggestionInputs(snapshot);
+        const review = reviewDirectory(snapshot, { ...inputs, recheck: payload.review === "all" });
+        if (!review.items.some(item => item.id === payload.suggestionId)) fail("REVISION_CONFLICT", "该建议已变化，请重新检查");
+        // 两种检查模式产生的候选可能不同，清理时保留任一模式仍可见的指纹。
+        const other = reviewDirectory(snapshot, { ...inputs, recheck: !review.recheck });
+        const valid = new Set([...review.items, ...other.items].map(item => item.id));
+        await state.suggestionStore.mark(scope.scopeId, payload.suggestionId, payload.decision === "ignore", valid);
+        return { action: payload.decision, flag: null, warning: null };
+      }
       // healed（R6②/P2-5）：坏 JSON 自愈成功也如实出 warning（备份文件名），
       // 不把「悄悄重建」伪装成无事发生。
       if (payload.dismiss === true) {
@@ -1904,7 +2071,7 @@ export function createManagement(deps) {
       const baseParams = currentLiveTemperature();
       validateTemperatureParams(baseParams);
       const { rows, skipped: skippedTopics } = await replaySource.readTopics(scope.scopeId);
-      const groups = await replaySource.readGroups(scope.scopeId);
+      const groups = await replaySource.readGroups(scope.scopeId, { strict: true });
       const { events } = await readEventsForReplay();
       const replayTopics = rows.map((row) => ({
         key: row.key,
@@ -1915,7 +2082,7 @@ export function createManagement(deps) {
         retention: row.retention,
         archiveOrigin: row.archiveOrigin,
         group: row.group,
-        // 字符数按正文长度注入（L1 净变化的预估口径，见 replay.mjs 头注释）。
+        // 迁移明细展示正文字数；下方另按目录计算 L1 变化。
         chars: typeof row.body === "string" ? row.body.length : 0,
       }));
       const replay = simulateTemperaturePure({
@@ -1926,6 +2093,18 @@ export function createManagement(deps) {
         params,
         baseParams,
       });
+      // 温度迁移仅作假设，不在模拟中写归档。正数表示常驻增加，不使用正文长度。
+      const transitions = new Map(replay.transitions.map(change => [change.key, change]));
+      const current = rows.map(row => ({ ...row, revision: "simulation" }));
+      const cold = tier => tier === "cold" || tier === "frozen";
+      const candidate = current.map(row => {
+        const change = transitions.get(row.key);
+        if (!change || cold(change.from) === cold(change.to)) return row;
+        if (cold(change.to)) return row.pinned ? row : { ...row, archivedAt: row.archivedAt ?? nowIso() };
+        return row.archiveOrigin === "auto-inactive" ? { ...row, archivedAt: undefined } : row;
+      });
+      const count = topics => buildIndexProjection({ activeScopeId: scope.scopeId, coreText: "", topics, groups }).chars;
+      replay.l1DeltaChars = count(candidate) - count(current);
       // 批次 8-4：跳过计数不再静默——坏 topic 文件 / 越根链接会让预览少算，
       // 有跳过时在返回里给出可读告警（可选字段，正常路径 wire 形状不变；
       // 协议见 protocol.mjs simulateTemperature.outputSchema.warning）。

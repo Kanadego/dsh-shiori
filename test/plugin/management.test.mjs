@@ -1244,6 +1244,7 @@ test("F7：只读宿主上面板写方法一律 HOST_LOCKED（含 executePlan）
       candidateId: "a".repeat(64), decision: "reviewed", expectedQueueRevision: 0, operationId: "op-ro-review",
     }],
     ["previewPlan", { kind: "forgetting", planId: "fp-missing" }],
+    ["previewPlan", { kind: "group-adjustment", action: "pin", topicKeys: ["t1"], pinned: true }],
     ["executePlan", { planId: "fp-missing", planDigest: "d".repeat(64), operationId: "op-ro-exec", confirmed: true }],
     // 0.5 批次 5 · A 线（评审 R1）：auto 两个写方法同口径——只读宿主（HOST_LOCKED）
     // 在 requireModule/engine 之前抛，与 executePlan 同一守门链。
@@ -1385,6 +1386,7 @@ test("archive-topic 全链：previewPlan → executePlan 落盘归档；恢复�
   });
   assert.equal(executed.result.status, "completed");
   assert.equal(executed.result.kind, "archive-topic");
+  assert.equal(preview.indexBudget.candidateChars, (await controller.management.getMemoryView(trusted, {})).l1.chars);
   assert.equal(executed.result.changedItems, 1);
 
   // 真实落盘：front-matter 出现 archivedAt
@@ -2981,7 +2983,8 @@ test("B线 simulateTemperature：只读预览（dataRoot/stateRoot 逐字节不�
   assert.ok(beta, "beta 应从 cool 迁到 cold");
   assert.equal(beta.from, "cool");
   assert.equal(beta.to, "cold");
-  assert.equal(sim.l1DeltaChars, 20, "beta 正文 20 字符迁入 cold");
+  assert.equal(sim.l1DeltaChars, "另有 1 篇冷专题，memory_search 可查".length - "- beta [global] — s".length,
+    "beta 从目录行变为首条归档提示，正文不计入 L1");
   // 与直接 evaluateTopics 逐条一致（同事件序列/参数）。
   const { evaluateTopics } = await import("../../src/forgetting/topic-temperature.mjs");
   const { toFormulaParams } = await import("../../src/forgetting/params.mjs");

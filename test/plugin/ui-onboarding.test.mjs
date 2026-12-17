@@ -17,7 +17,7 @@ import path from "node:path";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createShioriPluginController } from "../../src/plugin/controller.mjs";
+import { setupController } from "./onboarding-fixture.mjs";
 import { MANAGEMENT_METHODS, MANAGEMENT_METHOD_NAMES } from "../../src/plugin/protocol.mjs";
 import { createStateStore } from "../../src/plugin/state.mjs";
 import { CONTRACT_METHODS } from "../../src/plugin/client-rpc.mjs";
@@ -42,65 +42,6 @@ test("wire 21 方法（0.5 批次 5 A 线：+ auto 冷却/恢复四方法；规�
   // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法按声明顺序追加在末尾）。
   assert.deepEqual([...protocolKeys].slice(-4), ["getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"], "auto 四方法追加在 recordTemperatureChange 之后");
 });
-
-// ---------------------------------------------------------------------------
-// 管理级夹具（照 management.test.mjs 的 controller setup 口径，本文件独立复制）
-// ---------------------------------------------------------------------------
-
-function fakeBindingsFactory() {
-  const registered = { preStep: null, sessionEvents: null, waterfall: null, sections: [], tools: [] };
-  const factory = () => ({
-    registerSystemSection() { return true; },
-    registerAssembleWaterfall(h) { registered.waterfall = h; return true; },
-    registerPreStep(h) { registered.preStep = h; return true; },
-    subscribeSessionEvents(l) { registered.sessionEvents = l; return true; },
-    async registerTool() { return true; },
-    async loadCreateUserMessage() { return (i) => ({ id: "m", role: "user", content: i.content, source: i.source }); },
-    disposeAll() { return { disposed: true, errors: [] }; },
-    get diagnostics() { return { registeredSections: [], registeredTools: [], waterfall: true, preStep: true, sessionEvents: true }; },
-  });
-  factory.registered = registered;
-  return factory;
-}
-
-function fakeCtx() {
-  return { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} };
-}
-
-/** 起 active controller（临时双根）+ 铺 N 个未分组 topic；返回 trusted 与根路径。 */
-async function setupController(t, { topics = 6, mode = "active" } = {}) {
-  const base = await mkdtemp(path.join(tmpdir(), "shiori-onboard-"));
-  t.after(() => rm(base, { recursive: true, force: true }));
-  const dataRoot = path.join(base, "data");
-  const stateRoot = path.join(base, "state");
-  await mkdir(dataRoot, { recursive: true });
-  await mkdir(stateRoot, { recursive: true });
-  const bindings = fakeBindingsFactory();
-  const controller = await createShioriPluginController(fakeCtx(), {
-    mode, allowActive: mode === "active",
-    dataRoot, stateRoot,
-    ownerId: "local", defaultPersona: "amber",
-    organize: { enabled: true },
-    forgetting: { enabled: true },
-  }, { bindings });
-  await controller.start();
-  const trusted = { session: { id: "s-panel" }, source: "panel-rpc" };
-  // shadow 只读挂载不能建 topic（工具层只读守卫）——仅 active 夹具铺题。
-  if (mode === "active") {
-    for (let i = 0; i < topics; i += 1) {
-      const family = i < 3 ? "shiori" : "comfy";
-      await controller.management.executeTool(trusted, {
-        name: "topic_create",
-        args: {
-          topic: `${family}-t${i}`,
-          title: `${family} 主题${i}`,
-          summary: `${family} 系列条目${i}`,
-        },
-      });
-    }
-  }
-  return { controller, trusted, dataRoot, stateRoot, base };
-}
 
 /** 整树快照：相对路径 → sha256（预览零写入的实证口径，评审指定）。 */
 async function snapshotTree(root) {
@@ -205,7 +146,8 @@ test("onboardingPreview 预览模式：L1 投影 / historical 清单 / 冷却候
   const preview = view.preview;
   assert.match(preview.hash, /^[0-9a-f]{64}$/);
   assert.equal(preview.hash, view.preview.hash);
-  assert.ok(preview.l1Preview.includes("group:"), "L1 投影含组行");
+  assert.equal(preview.l1Preview, preview.l1Before, "未填简介时保留展开目录");
+  assert.equal(preview.budget.allowed, true);
   assert.ok(preview.summary.length > 0);
   assert.ok(preview.diff.length >= 1, "diff 至少含 groups.json 条目");
   assert.equal(preview.diff[0].path, "groups.json");
@@ -319,8 +261,8 @@ test("onboardingApply：单事务落地（组清单 + topic 挂组 + historical 
     return g;
   });
   const edited = { groups, ungrouped: [] };
-  const { proposalHash } = await import("../../src/organize/onboarding.mjs");
-  const hash = proposalHash(edited);
+  const { preview } = await controller.management.onboardingPreview(trusted, { proposal: edited });
+  const hash = preview.hash;
 
   const receipt = await controller.management.onboardingApply(trusted, {
     proposal: edited, hash, operationId: "op-apply-1", confirmed: true,
@@ -368,6 +310,14 @@ test("onboardingApply：单事务落地（组清单 + topic 挂组 + historical 
   const flagRaw = JSON.parse(await readFile(path.join(stateRoot, "onboarding.json"), "utf8"));
   assert.equal(flagRaw.version, 1);
   assert.equal(flagRaw.completedAt, receipt.completedAt);
+  const replay = { proposal: edited, hash, operationId: "op-apply-1", confirmed: true };
+  assert.deepEqual(await controller.management.onboardingApply(trusted, replay), receipt);
+  await assert.rejects(controller.management.onboardingApply(trusted, { ...replay, hash: "f".repeat(64) }),
+    { code: "REVISION_CONFLICT" });
+  const altered = structuredClone(edited);
+  altered.groups[0].title += "变更";
+  await assert.rejects(controller.management.onboardingApply(trusted, { ...replay, proposal: altered }),
+    { code: "REVISION_CONFLICT" });
   assert.equal(flagRaw.proposalHash, hash);
   assert.equal(flagRaw.dismissedAt, undefined);
 
@@ -394,8 +344,8 @@ test("onboardingApply：标记位写盘失败只诊断不阻塞（onboarding.jso
   const { controller, trusted, dataRoot, stateRoot } = await setupController(t, { topics: 6 });
   const proposal = await ruleProposalOf(controller, trusted);
   const edited = { groups: proposal.groups, ungrouped: [] };
-  const { proposalHash } = await import("../../src/organize/onboarding.mjs");
-  const hash = proposalHash(edited);
+  const { preview } = await controller.management.onboardingPreview(trusted, { proposal: edited });
+  const hash = preview.hash;
   // 让 onboarding.json 变成目录：atomicReplace 对目录 rename 必失败（写盘故障注入）。
   await mkdir(path.join(stateRoot, "onboarding.json"), { recursive: true });
 
@@ -407,6 +357,15 @@ test("onboardingApply：标记位写盘失败只诊断不阻塞（onboarding.jso
   // 数据确已落地：组清单有条目。
   const { data } = await readGroups({ dataRoot, scopeId: "amber" });
   assert.ok(groupsIncluded(data.groups, proposal));
+  await rm(path.join(stateRoot, "onboarding.json"), { recursive: true });
+  const before = await snapshotTree(dataRoot);
+  const replay = await controller.management.onboardingApply(trusted, {
+    proposal: edited, hash, operationId: "op-apply-3", confirmed: true,
+  });
+  const { warning, ...original } = receipt;
+  assert.deepEqual(replay, original);
+  assert.equal(JSON.parse(await readFile(path.join(stateRoot, "onboarding.json"), "utf8")).completedAt, receipt.completedAt);
+  assertTreesIdentical(before, await snapshotTree(dataRoot), "重试只补标记");
 });
 
 function groupsIncluded(existing, proposal) {
@@ -489,6 +448,7 @@ const FIXTURE_PREVIEW = {
   diff: [{ path: "groups.json", oldText: "[]", newText: "[...]" }],
   changedItems: 5,
   summary: "向导应用：新建 2 个组、挂载 4 个 topic、2 条标 historical（进冷却候选）",
+  budget: { allowed: true, promotable: true, currentChars: 200, candidateChars: 110, hardCap: 10000, softAt: 7500, hardAt: 9000 },
   l1Preview: "- group:shiori — Shiori（2 名成员）\n- group:comfy — Comfy（2 名成员）",
   historical: [
     { key: "shiori-t0", title: "shiori 主题0", source: "group" },
@@ -689,6 +649,8 @@ test("UI 预览：草稿 payload 形状（组/成员/档位/ungrouped）+ 预览
     const titleInputs = elsByRole(state.dom(), "onboarding-group-title");
     titleInputs[1].onchange({ target: { value: "Comfy 改名" } });
     state.fresh();
+    elsByRole(state.dom(), "onboarding-group-summary")[1].onchange({ target: { value: "图像工作流" } });
+    state.fresh();
     assert.equal(mounted.click("[data-role=onboarding-group-skip]"), true, "跳过按钮可点（命中第一组）");
     // 上面 click 命中的是第一个匹配（第一组跳过）。
     state.fresh();
@@ -706,6 +668,7 @@ test("UI 预览：草稿 payload 形状（组/成员/档位/ungrouped）+ 预览
     assert.deepEqual(payload.groups, [{
       key: "comfy",
       title: "Comfy 改名",
+      summary: "图像工作流",
       members: ["comfy-t3", "comfy-t4"],
       defaultRetention: "standing",
       overrides: {},
@@ -715,7 +678,8 @@ test("UI 预览：草稿 payload 形状（组/成员/档位/ungrouped）+ 预览
     // 预览渲染（桩返回 FIXTURE_PREVIEW）。
     assert.equal(hasCard(state, "onboarding-preview"), true);
     const text = mounted.text();
-    assert.ok(text.includes("目标组布局"), "组目录投影段（R4 口径：不冒称应用后 L1）");
+    assert.ok(text.includes("整理后预计常驻内容"));
+    assert.ok(text.includes("减少 90 字符"));
     assert.ok(text.includes("group:shiori"), "L1 投影内容");
     assert.ok(text.includes("冷却候选"), "冷却候选段");
     assert.ok(text.includes("shiori-t0"), "historical 清单可见");
@@ -916,9 +880,9 @@ test("R6 坏 JSON 自愈：onboarding.json 损坏后 dismiss 自愈重建（备�
   const completed = await controller.management.onboardingMark(trusted, { restart: true });
   assert.equal(completed.warning, null);
   const proposal = await ruleProposalOf(controller, trusted);
-  const { proposalHash } = await import("../../src/organize/onboarding.mjs");
   const edited = { groups: proposal.groups, ungrouped: [] };
-  const hash = proposalHash(edited);
+  const { preview } = await controller.management.onboardingPreview(trusted, { proposal: edited });
+  const hash = preview.hash;
   await controller.management.onboardingApply(trusted, { proposal: edited, hash, operationId: "op-r93", confirmed: true });
   const afterApply = await controller.management.onboardingMark(trusted, { dismiss: true, hash: "f".repeat(64) });
   assert.equal(afterApply.action, "dismiss");

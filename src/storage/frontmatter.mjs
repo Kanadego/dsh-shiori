@@ -166,7 +166,15 @@ export function serializeTopicFile(meta, body) {
     lines.push('pinned: true');
     seen.add('pinned');
   }
+  if (meta.indexVisibility !== undefined) {
+    if (!['direct', 'follow'].includes(meta.indexVisibility)) throw invalidInput('invalid indexVisibility');
+    if (meta.indexVisibility === 'direct') emit('indexVisibility', 'direct');
+  }
+  if (meta.groupLocked !== undefined && typeof meta.groupLocked !== 'boolean') throw invalidInput('invalid groupLocked');
+  if (meta.groupLocked) emit('groupLocked', 'true');
   if (meta.extra) {
+    if (Object.hasOwn(meta.extra, 'groupLocked')) throw invalidInput('reserved extra: groupLocked');
+    if (Object.hasOwn(meta.extra, 'indexVisibility')) throw invalidInput('reserved extra: indexVisibility');
     for (const name of Object.keys(meta.extra).sort()) {
       if (!seen.has(name)) {
         emit(name, meta.extra[name]);
@@ -360,6 +368,10 @@ export function parseTopicFile(raw) {
     meta[name] = value;
   }
 
+  if (meta.groupLocked !== undefined && !['true', 'false'].includes(meta.groupLocked)) throw invalidState('invalid groupLocked');
+  if (meta.indexVisibility !== undefined && !['direct', 'follow'].includes(meta.indexVisibility)) {
+    throw invalidState('invalid indexVisibility');
+  }
   // 必填字段必须存在；summary 允许空串，其余不得为空（R7：区分缺失与空值）
   for (const field of REQUIRED_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(meta, field)) {
@@ -382,4 +394,37 @@ export function parseTopicFile(raw) {
     retention: retentionValue ?? DEFAULT_RETENTION,
     archiveOrigin: archiveOriginValue ?? DEFAULT_ARCHIVE_ORIGIN,
   };
+}
+
+// 调整目录仅触及指定行。保留手写扩展、原有换行、显式 standing 和完整正文。
+// 调用者已在提交锁内对原始字节核对 CAS，禁止用这个入口创建专题或跨卡复制。
+export function patchTopicIndex(raw, patch, key, scopeId) {
+  const source = parseTopicFile(raw);
+  if (!source.hasFrontMatter || source.meta.key !== key || source.meta.scopeId !== scopeId) {
+    throw invalidState('专题标识或作用域不匹配');
+  }
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length) {
+    throw invalidInput('缺少目录调整字段');
+  }
+  const text = raw.toString('utf8');
+  const header = text.slice(0, text.length - source.body.length);
+  const newline = header.startsWith('---\r\n') ? '\r\n' : '\n';
+  const lines = header.split(/(?<=\n)/);
+  const closing = lines.pop();
+  for (const [field, value] of Object.entries(patch)) {
+    let omit;
+    if (field === 'group' && Array.isArray(value) &&
+        value.every(g => typeof g === 'string' && g && !hasLoneSurrogate(g)) &&
+        new Set(value).size === value.length) omit = !value.length;
+    else if (['groupLocked', 'pinned'].includes(field) && typeof value === 'boolean') omit = !value;
+    else if (field === 'indexVisibility' && ['direct', 'follow'].includes(value)) omit = value === 'follow';
+    else if (field === 'retention' && RETENTION_VALUES.includes(value)) omit = false;
+    else throw invalidInput('非法目录调整字段或值: ' + field);
+    const i = lines.findIndex(line => line.startsWith(field + ':'));
+    const ending = i < 0 ? newline : lines[i].endsWith('\r\n') ? '\r\n' : '\n';
+    const line = field + ': ' + JSON.stringify(value) + ending;
+    if (i >= 0) lines[i] = omit ? '' : line;
+    else if (!omit) lines.push(line);
+  }
+  return Buffer.from(lines.join('') + closing + source.body, 'utf8');
 }

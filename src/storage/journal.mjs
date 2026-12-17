@@ -22,11 +22,12 @@ export function journalPath(rootReal, operationId) {
  * scopeId 是 factory 由宿主注入的可信作用域，必须纳入操作身份：
  * 同 root 下不同 scope 用同一 operationId 重放，不得命中彼此的成功结果（R1）。
  */
-export function computePayloadHash({ scopeId, expectedGeneration, changes }) {
+export function computePayloadHash({ scopeId, expectedGeneration, changes, approvalDigest }) {
   return sha256Buffer(
     Buffer.from(stableStringify({
       scopeId: scopeId ?? null,
       expectedGeneration: expectedGeneration ?? null,
+      ...(approvalDigest !== undefined ? { approvalDigest } : {}),
       changes,
     })),
   );

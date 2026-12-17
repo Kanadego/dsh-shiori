@@ -30,6 +30,8 @@ const STAGE_WORK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "
 export const STAGE_FROZEN_FIXTURE =
   "test/fixtures/frozen/G/a2-226d3f0e-77ea-4a4c-b097-ad6483ebc806/files/src/sparks/store.mjs";
 
+const stagePeers = ["schemastery", "dsh-typert-protocol"];
+
 /** 搭一个旧版本 stage：复制 src/ + test/ + package.json，补冻结夹具，返回 stage 目录。 */
 export async function createProjectStage({ prefix = "shiori-stage-" } = {}) {
   const stage = await fsp.mkdtemp(join(tmpdir(), prefix));
@@ -37,6 +39,13 @@ export async function createProjectStage({ prefix = "shiori-stage-" } = {}) {
     await fsp.cp(join(STAGE_WORK_ROOT, name), join(stage, name), { recursive: true });
   }
   await fsp.copyFile(join(STAGE_WORK_ROOT, "package.json"), join(stage, "package.json"));
+  // 闪回诊断经 controller 加载宿主配置和 RPC，只引入这两个真实依赖。
+  const scope = join(stage, "node_modules", "@deepseek-ai");
+  await fsp.mkdir(scope, { recursive: true });
+  for (const name of stagePeers) {
+    const peer = dirname(fileURLToPath(import.meta.resolve(`@deepseek-ai/${name}/package.json`)));
+    await fsp.symlink(peer, join(scope, name), process.platform === "win32" ? "junction" : "dir");
+  }
   await fsp.mkdir(dirname(join(stage, STAGE_FROZEN_FIXTURE)), { recursive: true });
   await fsp.copyFile(join(STAGE_WORK_ROOT, STAGE_FROZEN_FIXTURE), join(stage, STAGE_FROZEN_FIXTURE));
   return stage;
@@ -45,6 +54,13 @@ export async function createProjectStage({ prefix = "shiori-stage-" } = {}) {
 /** 拆台：删除 stage 目录（幂等，容忍已删）。 */
 export async function removeStage(stage) {
   if (stage) {
+    for (const name of stagePeers) {
+      const peer = join(stage, "node_modules", "@deepseek-ai", name);
+      const link = await fsp.lstat(peer).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (link?.isSymbolicLink()) await fsp.unlink(peer);
+    }
     await fsp.rm(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   }
 }

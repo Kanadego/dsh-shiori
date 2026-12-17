@@ -1,5 +1,23 @@
 # dsh-shiori — 开发者设计与维护手册
 
+## 从一次修改定位代码
+
+本文对应 0.6 开发工作树。包版本以 `package.json` 为准。生产入口是 `index.mjs`，插件运行在 DSH 的 Cordis 进程内。先按问题找调用链，再查数据表和测试。
+
+| 问题 | 从入口追到实现 | 最小回归文件 |
+| --- | --- | --- |
+| 启动后没有记忆工具 | index.mjs → plugin/config.mjs → plugin/controller.mjs → plugin/tool-surface.mjs | test/plugin/tool-modes.test.mjs |
+| 换卡后显示不一致 | client/index.js 的 Cards06 → plugin/management.mjs → plugin/scope.mjs | test/plugin/panel-cards.test.mjs |
+| 目录预览与装配不一致 | plugin/group-adjustment.mjs → service/index.mjs → core/index-projection.mjs → core/render.mjs | test/plugin/index-projection.test.mjs |
+| 批量移动或撤销冲突 | plugin/management.mjs → plugin/group-adjustment.mjs → service/index.mjs → storage/store.mjs 与 journal.mjs | test/plugin/group-adjustment.test.mjs、test/storage/crash.test.mjs |
+| 归组建议不合理 | plugin/management.mjs → organize/suggestions.mjs，旧向导另走 organize/onboarding.mjs | test/organize/suggestions.test.mjs |
+| 闪回未投递 | plugin/controller.mjs → sparks/delivery.mjs、sparks/match.mjs，语义补充见 semantic/index.mjs | test/sparks/diagnostics.test.mjs |
+| 面板加载或路由失败 | client/index.js → plugin/client-rpc.mjs → plugin/protocol.mjs、plugin/management.mjs | test/plugin/ui-routes-baseline.test.mjs |
+
+表内 plugin、core、service、storage、organize、sparks、semantic 都相对 `src/`。在仓库根用 `node --test <测试文件>` 单独复现。目录结构和落盘位置见第 2 节，装配与投递见第 3 节，配置见第 4 节，审计与错误码见第 5 节，排障见第 6 节。
+
+**边界。** 面板发起意图，管理层核对会话、卡和写权，服务层按完整渲染结果检查容量，存储层负责版本与原子提交。模型工具与管理接口共享服务，但权限和暴露范围不同。保存、刷新装配、宿主完成投递是三个独立结果。
+
 ## 1. 核心架构与设计原则
 
 Shiori 是一个 Cordis 插件，不是一个独立服务。`index.mjs` 负责把宿主配置变成运行中的控制器，控制器再向宿主注册系统提示词段、工具与面板 RPC。理解项目可以先抓住这条链：
@@ -8,7 +26,7 @@ Shiori 是一个 Cordis 插件，不是一个独立服务。`index.mjs` 负责�
 宿主配置 → normalizePluginConfig / verifyPluginRoots → controller.start
                                                    ├─ L0/L1 sections + assemble waterfall
                                                    ├─ agent/pre-step（L2 投递与自动冷却）
-                                                   ├─ 19 个模型工具
+                                                   ├─ 19 / 12 / 10 个模型工具
                                                    └─ 21 个管理 RPC + 浏览器面板
 ```
 
@@ -39,6 +57,71 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 2. **不静默截断、不静默夹取、不静默改身份。** 超预算、版本冲突、非法参数都要留下明确错误。温度参数非法值报 `INVALID_INPUT`，不是偷偷改到边界。写入靠 CAS、`operationId` 重放与两阶段日志保护。
 3. **自动能力必须有界且可审计。** 冷却只允许 `archive-topic` / `unarchive-topic`，带条数上限、run 账与撤销；不自动 split、merge、rewrite、retention、pinned 或删组。`suggest` 只出清单，`auto` 才会在条件满足后直接执行，**不存在逐操作确认**。
 
+### 1.3 常驻目录与一致性
+
+`src/core/index-projection.mjs` 的 `buildIndexProjection` 接受当前卡可见且按标识去重的专题、当前卡组清单和核心正文。仅主组承担折叠，`renderL1` 负责最后的文本、排序、归档提示和 UTF-16 计量。独立、置顶、明确单独显示及无法由组入口访问的活跃专题保留直读。附加归属只在组目录读取时出现。全冷组保留冷检索提示，全展开或空组无额外行。组行显示主组活跃数，`memory_read` 组目录返回所有挂载位置和已归档成员。
+
+- 组清单可选 `indexMode` 取 `folded` 或 `expanded`，缺省展开。专题可选 `indexVisibility` 取 `direct` 或 `follow`，缺省跟随，保存时只写显式 direct。它与 pinned、retention 独立。旧文件不批量改写。新向导通过填写简介选择折叠。清空已折叠组的简介会临时展开，补回简介后恢复折叠。
+- 存储在根锁内读取组清单及版本。提交对当前与候选分别投影，纯组变更也走 service、文件版本检查、预算、journal 和 generation。组清单损坏时投影报错。仅按键读专题仍可用于恢复。原始 `writeGroups` 为存储维护接口，不能用作业务写入口。
+- `readIndexSnapshot` 供管理端在同一快照中读取组、专题与核心。向导审批摘要包含算法、提案、预算、作用域与数据版本，提交在锁内复核。预览输出整理前后全文和预算。归档预览按当前快照计算，温度模拟仅估算目录变化。提交始终重算完整预算。
+- `getMemoryView.l1` 返回磁盘正文、渲染文本和可选的 `indexDiagnostics`、`lastAssembly`。后者只记录当前会话最近一次 Shiori 装配的状态，不保证宿主最终请求已送达模型。超限时沿用最近有效内容，无有效内容时用诊断提示。完整提示词覆盖和子代理门控仍优先。
+
+回归入口为 `test/{core,service,plugin}/index-projection.test.mjs` 和 `test/plugin/directory-baseline.test.mjs`。
+
+### 1.4 手动归组与撤销
+
+管理层在 `src/plugin/group-adjustment.mjs` 将用户意图转换为已校验的增量计划。请求形状见 `protocol.mjs` 的 `adjustmentSchemas`。新组使用自动生成的内部标识，改名保留标识。移动只替换主组，提升附加组会去重。清空全部归属单独确认。置顶、单独显示和锁定各有独立字段。旧专题缺少 `groupLocked` 时视为未锁定，锁定后允许用户主动调整。后续整理建议需遵守该字段。
+
+1. `getMemoryView({includeDirectory:true})` 返回与核心目录同一快照的专题元数据、组清单以及当前绑定的已提交历史。历史记录来自独立状态账本，只供展示，撤销要重新验证。默认读取不增加该字段。
+2. `previewPlan` 的 `group-adjustment` 分支只接受意图，返回目录全文、字符差、变更前后值和未变化项。空操作或预算拒绝时不保存可执行计划。计划绑定会话、工作区、卡、所有者、启动代际、预算和目录签名。状态账本保存元数据、版本及回执，排除正文和渲染全文。
+3. `executePlan` 复核授权与摘要，复用 `service.mutate` 的版本校验及 `store.commit` 的根锁。只有受信任的本卡既有专题可用 `indexPatch`。存储在锁内验证源文件，再逐行修改所选的 front-matter 字段，保留正文、旧时间、来源及扩展行。组清单和成员变更一起进入事务日志。日志身份包含本次审批摘要，已提交重放优先于旧版本检查。回执落账失败时显示已提交警告，同一操作可补记。
+4. 撤销通过 `action: "undo"` 与 `sourcePlanId` 生成逆向预览。依次检查绑定、撤销资格、提交后文件哈希、原分组和目标组新增成员。涉及组清单的操作按整个清单复核，避免覆盖其他改组。逆向提交继续执行预算与权限校验。账本丢失时无法撤销。恢复时应配套还原数据根和状态根。
+
+移动缺省保留实际读取的策略。历史文件省略 standing 时仍按原读取口径处理，无法反推当初意图。仅显式选择 `adoptRetention` 的移动采用目标组策略。回退旧版前应保留两根快照，旧版重写可能丢失锁定与显示字段。
+
+### 1.5 工具声明与上下文预览
+
+`toolMode` 由 DSH 保存，控制器装配时读取快照。未配置按 full 兼容，standard 和 lite 采用显式许可清单，保留相对顺序。宿主闭包固定各工具名，面板复用原定义，隐藏项要求可信 owner 面板上下文。模式只决定公开的工具入口。保留的写入能力仍可修改相关内容，例如闪回更新允许改 links，工具模式不能替代权限策略。
+
+`getStatus.diagnostics.toolSurface` 记录装配时三档声明统计，`contextPreview` 从实际作用域读取当前正文和目录。闪回只在内存保留最近 128 个会话的时间、卡片数量、作用域和附加字符数。停服或清除数据会清空。用 `node --test test/plugin/tool-modes.test.mjs` 复核实际声明。完整、标准、轻量三档的名称、说明和输入结构序列化后分别为 19,088、9,086、7,486 个 UTF-16 单元，不含宿主包装和输出结构。
+
+### 1.6 面板范围与记忆来源
+
+- 已鉴权的主会话面板从 `getStatus.diagnostics.cards` 取可选卡。引用由进程内随机密钥签发，绑定宿主解析的所有者、会话、工作区、生效卡和代次。切卡、会话改变或重启后须重新获取。旧宿主不提供此能力时走兼容页。
+- `cardRef` 只在管理协议使用。跨卡允许读取人设与核心、图谱和单卡，显式保存人设或核心。闪回写入限定当前卡。专题、整理、诊断与全局搜索保留对话范围。新卡用 `createCard` 加空版本创建，拒绝重名和非法路径。复用已有写入校验，不给模型增加声明。
+- 对话专属映射中 `null` 固定全局卡，移除映射才恢复默认。默认卡清除工作区覆盖时同理。配置写入按对话框打开时的版本提交。核心编辑器只读取 `l1.body`，冲突时可保留草稿重读并对照。
+- `getMemoryView.lookup` 只读匹配可见人设、核心正文、专题及活跃和归档闪回。专题创建时把可信会话、创建时间和宿主写入可选元数据，编辑继承，旧数据不回填。单独记下新归档对应的时间以识别缺少来源的旧记录，插件冷却仍按原规则处理。
+- 画布按无向对合并连线。详情通过 `getGraph.relationsFor` 返回有效卡之间的真实方向，单方向写入和撤销使用 `spark_link` 与 `spark_unlink` 和起点版本。共同实体只提供手动建议，自动边继续交给原语义模块管理。
+
+### 1.7 目录回退
+
+旧记录缺少 `indexMode` 时继续展开。面板根据 `directory.expansion` 识别全部展开能力，使用快照签名校验预览依据。`expand-all` 复用分组计划、预算校验和确认流程，只把当前范围的折叠组设为展开。逐组展示差异，一次写入组清单。撤销先校验提交后的组清单版本，再预览恢复结果。可在包含 0.5.3 提交的仓库执行 `node scripts/verify-upgrade.mjs` 演练，详见第 7 节。
+
+### 1.8 分组范围与向导重试
+
+分组键只在所属记忆范围内有效。目录折叠、迁移、删除复核和撤销都只认当前范围的成员。共享专题即使挂着同名组也保留独立目录行。
+
+`onboardingApply` 先验证权限和提案格式，再按当前范围、操作编号及确认摘要查找已提交的事务。摘要绑定规范化提案和预览哈希。命中后返回原回执，完成标记缺失时只补写标记。新操作仍需通过向导条件、快照和预算复核。旧日志缺少确认摘要时无法安全关联原提案。
+
+### 1.9 持续整理建议
+
+- 新版概览只挂载 `Home06`，保留两张常显快捷卡。闪回小图为装饰，开启闪回时从当前记忆卡的 `getGraph({level:1})` 读取实际数量。专题数量排除已归档项，建议标记按普通检查中未忽略的建议条数统计。卡片和建议标记分别跳到专题记忆和整理建议。
+- 新面板在「设置 → 自动整理」管理遗忘归档，复用原有配置版本校验、评估、执行与撤销。总开关只写 `forgetting.enabled`，保留 `forgetting.autoMode`。分组管理在「专题记忆」，建议页不再挂载旧的索引与分组。新版人设卡与核心记忆页省去注入顺序说明，编辑冲突时在原处刷新对照。
+
+- 新版通过 `diagnostics.suggestionsVersion` 识别能力。`getMemoryView({review:"normal"|"all"})` 在同一只读快照上返回目录与建议，按当前卡筛选可写专题，不调用模型，不写热度。旧首启协议和全量覆盖校验仍保留给兼容客户端。
+- `src/organize/suggestions.mjs` 保留中英文词边界，优先匹配组名与已确认成员。新组必须共用短语。分值用于排序和判定相近候选，不解释为概率。默认保护当前归属、锁定、置顶和单独显示。仅显式复查放开已归组限制。疑似重复只按标题或较长简介归一化判定。
+- `onboardingMark` 的 ignore / restore 分支复核会话绑定与最新建议。状态存于 `stateRoot/suggestions/<scope hex>.json`，保存规则版本、目标、来源专题版本等的组合哈希。独立于全局首启标志。忽略后相同建议在已忽略列表中，显著变化会以新建议重新出现。
+- 调整复用 `group-adjustment`。从建议发起的预览带 `expectedSignature`，目录改变要求重查，确认阶段沿用计划校验与撤销。组名修复只提供草稿。正文编辑和归档仍要求各自的版本与权限。
+- 统计区间为近 30 天。同卡读取至少 3 次的篇目跳过新建组、移入及确认归属等组归属建议（仅显式复查放开已归组限制，不放宽读取次数），仍参与已有组的匹配证据。已折叠且无保护限制的高频篇可建议单独显示。仅将有专题标识的 read 计为阅读，group_list 单列。折叠效果重算正式目录，按水位采样次数估算净节省，扣除已有组每次查组的新增成员字符，分别展示额外查组零次与一次。采样受节流限制，不等同真实对话轮数，未知缓存、工具封装和计费不作推断。证据不足时不提供总收益估算。长期未用要求完整观察窗口并复用温度引擎 canCool。
+
+### 1.10 专题面板
+
+- `ShioriSection` 在 active 会话收到 `diagnostics.directoryVersion` 后挂载 `Library`。无相应能力的旧服务端走兼容面板。原有状态、设置、会话切换、诊断与时间线沿用原组件和授权链。主题、分栏、筛选与选择状态仅在浏览器内维护。
+- `Directory06` 复用 `getMemoryView`。指定 `topicKey` 按需取得一篇正文和版本，`searchText` 只增加匹配的专题标识，二者不调用模型阅读工具。目录标识绑定工作区、会话、卡和启动代际。切换时重新挂载，正文请求有序号检查。当前筛选计主组数量，组内也列附加成员。
+- `previewPlan` 的 `group-adjustment` 增加独立的保留策略调整和 `edit-topic`。创建使用空版本，编辑带读取版本。确认时 `executePlan` 只允许内容计划携带正文，服务端比较审批时的正文摘要。计划账不保存正文，成功编辑写内容活动。普通归组和内容编辑的撤销能力在历史记录中区分。
+- 专题归档仍经 `archive-topic`，面板附带读取时的版本和绑定，归档前复核。归档来源沿用现有字段，旧档缺失来源按原存储解释。提交回执和刷新独立，已提交时仅重试读取，记录失败时可用原操作补记。
+- 回归入口为 `test/plugin/directory-panel.test.mjs`、`test/plugin/ui-directory.test.mjs` 和 `test/plugin/ui-temperature.test.mjs`。浏览器半体保留手写 ModuleLoader 入口，样式在内联副本及 `client/shiori.css` 同步。
+
 ## 2. 源码目录与数据落盘索引
 
 ### 2.1 源码结构（`src/` & `client/`）
@@ -46,7 +129,7 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 | 目录 / 文件                        | 先读什么、解决什么问题                                                                                                                                     |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `index.mjs`                        | 插件入口。`apply()` 串起配置规范化、真实根校验、旧模型缓存迁移、live refs、controller 与 RPC；先从这里看装配顺序                                           |
-| `client/index.js`                  | 单文件原生 React 面板。总览、人设与核心、专题记忆、专题整理、闪回、投递体检、最近变更、设置；无独立构建步骤                                                |
+| `client/index.js`                  | 单文件原生 React 面板。概览、人设卡、核心记忆、专题记忆、闪回图谱、整理建议、已归档、最近变更、召回诊断与设置。无独立构建步骤                                                |
 | `src/plugin/controller.mjs`        | 运行主流程：active 注册、waterfall、pre-step、工具分派、语义重建、状态快照与诊断                                                                           |
 | `src/plugin/config.mjs`            | 配置 Schema、生产预算上限、水位派生、根规则与字段级校验；改默认值或配置路径先读这里                                                                        |
 | `src/plugin/scope.mjs`             | 可信 scope、persona 映射与 `isSubagentAgent`；身份、子代理门控问题集中在这里                                                                               |
@@ -62,6 +145,11 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 | `src/service/index.mjs`            | 组合 Core 与 Storage 的高层读写服务；`src/runtime/` 是另一套高层运行时装配器，不是生产 controller 主调用层                                                   |
 | `src/sparks/`                      | `store.mjs` 单文件卡库与 CAS；`match.mjs` 确定性 0/1 跳召回；`delivery.mjs` 扫描、投递与提交状态机；`graph.mjs` 图谱；`tools.mjs` 8 个工具                 |
 | `src/semantic/`                    | `local.mjs` 懒加载 ONNX，`store.mjs` 派生向量索引，`index.mjs` 召回编排；失败回退字面匹配                                                                  |
+| `src/plugin/tool-surface.mjs` | 工具筛选、声明压缩、字符统计。工具执行仍绑定原始定义 |
+| `src/core/index-projection.mjs` | 生成常驻目录、直读与折叠集合、降级诊断 |
+| `src/plugin/group-adjustment.mjs` | 将面板动作转成预览、执行与撤销计划 |
+| `src/organize/suggestions.mjs` | 读取使用事件、匹配组、估算目录收益，不写专题 |
+| `src/acceptance/` | 验收场景、证据与重放，生产装配不从这里启动 |
 | `src/organize/`                    | 候选分析、队列、受审计划与执行                                                                                                                             |
 | `src/forgetting/`                  | `params.mjs` 12 参数唯一源头，`decay.mjs` 衰减，`topic-temperature.mjs` 温度，`auto.mjs` 自动调度，`executor.mjs` 有界执行，`cold-search.mjs` 冷库只读检索 |
 | `src/timeline/`、`src/completion/` | 合并审计时间线；压缩世代与扫描水位                                                                                                                         |
@@ -96,6 +184,7 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 | `plans/<scopeHex>.json`         | `plugin/state.mjs`      | 带签名摘要的计划账；不要手改                     |
 | `analyze-ops/<scopeHex>.json`   | `plugin/state.mjs`      | 分析操作幂等账                                   |
 | `diagnostics/<scopeHex>.json`   | `plugin/state.mjs`      | scope 诊断记录                                  |
+| `suggestions/<scopeHex>.json`   | `plugin/state.mjs`      | 当前卡已忽略建议指纹，不存专题正文              |
 | `topic-activity.jsonl`          | `storage/topic-activity.mjs` | 专题读取、修改、检索与参数变更事件账         |
 | `onboarding.json`               | `plugin/state.mjs`      | 整理向导的关闭、完成与提案标记                |
 | `auto-organize.json`            | `plugin/state.mjs`      | 自动冷却评估锚与 run 审计                       |
@@ -191,19 +280,19 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 
 生产影子模式仍挂载完整管理 RPC，但除状态诊断与 `getTemperatureSettings` 等明确放行的只读方法外，业务数据方法会被 active 守卫拒绝，因此不能浏览记忆正文。工具已经注册，也不代表磁盘写入一定可用；目录不可写等降级情况必须以实际诊断为准。
 
-### 3.3 0.4 版增量（对齐实现）
+### 3.3 组成员、模型缓存与数据销毁
 
-- **组管理更完整**：现在可以列出、创建、修改、删除和修复专题分组。一个专题可以加入多个组，但计数与成员浏览只按第一组归属，避免重复统计。删除非空组时，成员迁移与删组在当前服务中作为同一个事务完成；只有对接旧服务时，才保留“先迁移、再删组”的兼容路径。
-- **模型缓存跟记忆数据走**：模型目录从运行状态根迁到业务数据根，旧缓存条目会被搬到新目录；迁移成功后写 marker，后续启动跳过，失败仅告警并允许下次重试。旧目录路径保留，但其中的旧内容可能已经搬走。显式指定缓存目录时，必须是绝对路径且不能包含上级目录跳转。模型下载完成后，会自动重建一次句向量索引。
+- **组管理更完整**：现在可以列出、创建、修改、删除和修复专题分组。一个专题可以加入多个组，group_manage 的计数按主组去重并含归档，memory_read 读取指定组时包含主组与附加组成员。删除非空组时，成员迁移与删组在当前服务中作为同一个事务完成；只有对接旧服务时，才保留“先迁移、再删组”的兼容路径。
+- **模型缓存跟记忆数据走**：旧模型缓存位于已安装的 `@huggingface/transformers` 包目录内的 `.cache`，迁移时搬到当前配置的目录（显式 `cacheDir`，否则 `<dataRoot>/models`）；迁移成功后写 marker，后续启动跳过，失败仅告警并允许下次重试。旧安装目录里的缓存可能已被搬走。显式指定缓存目录时，必须是绝对路径且不能包含上级目录跳转。模型下载完成后，会自动重建一次句向量索引。
 - **默认根来源可追溯**：配置在补全默认目录之前记录路径是用户指定还是自动生成，面板按原值展示，避免把内部对象直接显示给用户。
 - **管理方法扩展到 21 个**：0.4 增加数据销毁，0.5 又增加初始化、温度和自动冷却相关方法。数据销毁要求用户精确确认当前业务数据目录，只删除该目录，不触碰运行状态和宿主配置。
 - **影子之外不再有默认未配置态**：正常加载时，空目录配置会自动解析为默认双根；只有绕过正常加载流程的嵌入调用，才可能进入未配置状态。
 
-### 3.4 0.5.1 版增量（对齐实现）
+### 3.4 子代理与客户端入口
 
 - **子代理不再自动继承主会话记忆**：统一通过宿主标记识别子代理，跳过人设、核心与闪回的自动注入。判断只看子代理来源和委派深度，不把“存在父会话”当作依据，因为普通分叉会话也可能带有该字段。工具调用不受影响；自动冷却在顺序上不受该门控阻挡，但仍只观察可信用户轮次。
 - **图谱概览增加簇间关系**：在原有分组概览上，把卡片之间的关联汇总为分组与分组之间的连线，线条粗细表示关联数量。level 1 跳过同簇边；level 2 保留现有跨簇 incident edges，簇内详情不因本次概览增强而重写。旧响应缺少这项数据时不画线。
-- **侧边栏入口改为可选**：默认不注册侧边栏的记忆入口，需要显式开启并在插件重载后生效。该开关不改变主界面槽位，也不影响详情页入口。
+- **侧边栏入口改为可选**：默认不注册侧边栏的记忆入口，开启后由客户端订阅配置并即时注册，关闭时立即释放槽位。该开关不改变主界面槽位，也不影响详情页入口。
 
 ## 4. 参数与配置去哪里查
 
@@ -213,6 +302,7 @@ Core 正文与派生专题索引是**两个概念**：索引由渲染层生成�
 
 | 参数路径                             | 默认值                       | 语义与生效边界                                                            |
 | ------------------------------------ | ---------------------------- | ------------------------------------------------------------------------- |
+| `toolMode`                           | `"full"`                     | full（19 工具）/ standard（12）/ lite（10），volatile；装配时读快照，重启 DSH 生效 |
 | `mode`                               | `"shadow"`                   | active 才注册工具与注入；装配期决策                                       |
 | `allowActive`                        | `false`                      | active 的显式确认                                                         |
 | `dataRoot` / `stateRoot`             | `null`                       | 各自补 `<DSH_HOME>/shiori-data` 与 `shiori-state`；真实路径不得相同或嵌套 |
@@ -380,3 +470,10 @@ node --input-type=module -e '
 | 面板保存成功但策略没变       | 生效边界与诊断                             | volatile 只代表可热写；budgets/mode 等按装配快照，人设映射下一次调用读取                             |
 | shadow 下面板无正文或没有工具 | 模式与挂载路径                             | shadow 仍挂载管理 RPC，但业务数据方法被 active 守卫拒绝，且不注册 19 工具；先切 active 并重启，不要误判为安装失败                          |
 | 清除 dataRoot 后运行账还在   | 删除边界                                   | `destroyData` 只删 dataRoot；要清现场需另行处理 stateRoot，操作前确认路径                            |
+
+## 7. 升级和恢复演练
+
+1. 备份前停止共用这份业务数据的宿主，保存插件配置、dataRoot 与 stateRoot。后者包括撤销、诊断和使用历史，不能仅凭业务文件完整恢复。复测一律将两根指向独立副本。
+2. 以 Node 24、已安装的宿主依赖、Git 和 tar 运行 `node scripts/verify-upgrade.mjs`。本地需有 v0.5.3 对应提交 `e310121`。脚本通过模拟绑定加载两版真实控制器，核对启动前后哈希、组键、目录装配、升级后新增正文与恢复副本。实际宿主投递需另外验证。
+3. 只回退目录时先预览 expand-all。版本降级前另存升级后的双根和配置，移除旧版不接受的 toolMode（含 full）。0.5.3 重写组清单会丢弃 indexMode。不要让两个版本交替写同一库。
+4. 交付前运行 `npm test`、`npm run test:release`、`npm run verify:package`。分别检查主池和串行池，区分跳过与通过。核对 package.json 的 files，仓库截图和技术文档不在安装包中。

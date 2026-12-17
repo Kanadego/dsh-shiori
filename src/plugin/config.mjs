@@ -31,6 +31,7 @@
 //
 // 本模块除 schemastery 与既有生产模块外零依赖；抛出的错误均带可序列化 .code（INVALID_INPUT）。
 
+import { TOOL_MODES } from "./tool-surface.mjs";
 import { mkdirSync } from "node:fs";
 import { isAbsolute, join, normalize, relative, sep } from "node:path";
 import { homedir } from "node:os";
@@ -226,6 +227,8 @@ export function coreBudgetsOf(budgets) {
 // settings 是装配期冻结的快照，真正切换仍须重启 DSH 重新装配。
 /** 原生 Schemastery Config：宿主 settings UI 与 Cordis 装配使用的静态 schema。 */
 export const Config = z.object({
+  toolMode: z.union([z.const("full"),z.const("standard"),z.const("lite")]).default("full").volatile()
+    .description("模型工具模式，重启 DSH 后生效。完整 19，标准 12，轻量 10。"),
   mode: z.union([z.const("shadow"), z.const("active")]).default("shadow").volatile().description("shadow 只读影子（默认，不写业务数据）；active 显式启用完整工具与写入"),
   allowActive: z.boolean().default(false).volatile().description("显式允许 active；mode=active 时必须为 true"),
   dataRoot: nullableString().default(null).description("业务数据根目录（绝对路径）；缺省（null）时插件加载阶段自动解析为 <DSH_HOME>/shiori-data 并自动创建目录（DSH_HOME 取环境变量 DSH_HOME，未设置时为 ~/.dsh）"),
@@ -275,7 +278,7 @@ export const Config = z.object({
     // （面板缓存/派生数据）据此判断是否需要全量重算，服务端分簇是每次请求
     // 现算的纯投影，本字段不改变任何服务端行为。
     clustersVersion: z.natural().default(1),
-  }).default({ enabled: false, clustersVersion: 1 }).description("L2 闪回自动投递开关（含闪回图谱分簇规则版本）"),
+  }).default({ enabled: false, clustersVersion: 1 }).volatile().description("L2 闪回自动投递开关（含闪回图谱分簇规则版本）"),
   organize: z.object({ enabled: z.boolean().default(false) }).default({ enabled: false }).description("整理（候选/计划/执行）开关"),
   // volatile：0.5 批次 13 起「设置 → 记忆整理」面板顶部的「建议 / 自动 / 关闭」三档
   // 切换直接写 forgetting.autoMode（连同 policy/enabled 一并热写）。宿主 dsh-settings
@@ -320,6 +323,7 @@ export const Config = z.object({
 // ---------------------------------------------------------------------------
 
 const TOP_LEVEL_KEYS = new Set([
+  "toolMode",
   "mode", "allowActive", "dataRoot", "stateRoot", "ownerId", "defaultPersona",
   "sessionPersonas", "workspacePersonas", "budgets", "l2", "organize", "forgetting",
   "semantic", "temperature", "ui",
@@ -719,6 +723,9 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
   // 三个 volatile 字段（mode / allowActive / defaultPersona）在宿主侧是 cosmokit
   // 引用对象，与 budgets 同款解包；解包后必须是普通 string / boolean / null，
   // 下游 scope.mjs / controller.mjs / management.mjs 只认普通值。
+  const toolModeRaw = unwrapVolatile(raw.toolMode);
+  const toolMode = toolModeRaw === undefined ? "full" : toolModeRaw;
+  if (!TOOL_MODES.includes(toolMode)) fail("invalid toolMode");
   const modeRaw = unwrapVolatile(raw.mode);
   const mode = modeRaw === undefined ? "shadow" : modeRaw;
   if (mode !== "shadow" && mode !== "active") fail(`mode must be "shadow" or "active", got ${String(mode)}`);
@@ -782,7 +789,8 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
     : requireMappingList(unwrapVolatile(raw.workspacePersonas), "workspacePersonas", workspaceMapping);
   // budgets 在宿主侧是 volatile 引用对象（见 unwrapVolatile）；解包后再做权威校验。
   const budgets = normalizeBudgets(unwrapVolatile(raw.budgets));
-  const l2 = normalizeL2(raw.l2);
+  // 允许面板保存。投递挂钩在装配时注册，当前实例继续使用启动快照。
+  const l2 = normalizeL2(unwrapVolatile(raw.l2));
   const organize = normalizeSwitch(raw.organize, "organize");
   // forgetting 整块打了 volatile（0.5 批次 13）：宿主交过来的是 cosmokit 引用对象，
   // 先解包再校验（与 budgets / semantic / temperature 同款）。
@@ -797,6 +805,7 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
   const ui = normalizeUi(unwrapVolatile(raw.ui));
 
   return deepFreeze({
+    toolMode,
     mode,
     allowActive,
     dataRoot,

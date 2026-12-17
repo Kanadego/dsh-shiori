@@ -62,6 +62,57 @@ async function seedRoot(t) {
   return root;
 }
 
+describe('目录元数据与组清单同一事务', () => {
+  it('部分改挂后手改第二篇，回滚第一篇且不创建组', async t => {
+    const root = await seedRoot(t);
+    const store = await createFileStore(opts({ root }));
+    const seed = await store.commit(makePlan());
+    const changes = seed.changes.filter(c => c.kind === 'topic').map(c => ({
+      kind: 'topic', key: c.key, expectedRevision: c.afterRevision, indexPatch: { group: ['wb'] },
+    }));
+    const plan = { operationId: 'rollback-group', expectedGeneration: seed.generation, changes,
+      groups: { expectedRevision: null, groups: [{ key: 'wb', title: '工作台', summary: '规范', order: 1 }] } };
+    const { returned } = await runCrashChild(t, root, 'first-rename', plan);
+    assert.equal(returned, false);
+    const hand = topicRawText({ key: changes[1].key, scopeId: 'amber', title: '手改', summary: '摘要', body: '手改正文' });
+    await fsp.writeFile(store.topicFile('amber', changes[1].key), hand);
+    const recovered = await createFileStore(opts({ root }));
+    const report = await recovered.recover();
+    assert.equal(report.generation, seed.generation);
+    assert.ok(report.operations.some(op => op.action === 'aborted-with-conflicts'));
+    assert.equal((await recovered.readTopic(changes[0].key)).revision, changes[0].expectedRevision);
+    assert.equal((await recovered.readTopic(changes[1].key)).body, '手改正文');
+    assert.deepEqual((await recovered.snapshot({ includeGroups: true })).groups, []);
+  });
+
+  for (const fault of ['prepare', 'backup', 'first-rename', 'renames', 'marker']) {
+    it('新建并移入在 ' + fault + ' 强杀后恢复，重放不重复写入', async t => {
+      const root = await seedRoot(t);
+      const store = await createFileStore(opts({root}));
+      const seed = await store.commit(makePlan());
+      const plan = {
+        operationId: 'group-crash', expectedGeneration: seed.generation, approvalDigest: 'a'.repeat(64),
+        changes: seed.changes.filter(c => c.kind === 'topic').map(c => ({
+          kind: 'topic', key: c.key, expectedRevision: c.afterRevision, indexPatch: { group: ['wb'] },
+        })),
+        groups: { expectedRevision: null, groups: [{ key: 'wb', title: '工作台', summary: '工作规范', order: 1 }] },
+      };
+      const { returned } = await runCrashChild(t, root, fault, plan);
+      assert.equal(returned, false);
+      const recovered = await createFileStore(opts({root}));
+      await recovered.recover();
+      const snapshot = await recovered.snapshot({includeGroups: true});
+      const expected = ['prepare', 'backup'].includes(fault) ? [] : ['wb'];
+      assert.deepEqual(snapshot.groups.map(g => g.key), expected);
+      assert.equal(snapshot.topics.length, 2);
+      for (const row of snapshot.topics) assert.deepEqual(row.group, expected);
+      assert.equal((await recovered.commit(plan)).generation, 2);
+      assert.equal((await recovered.commit(plan)).generation, 2);
+      await assert.rejects(recovered.commit({ ...plan, approvalDigest: 'b'.repeat(64) }), { code: 'REVISION_CONFLICT' });
+    });
+  }
+});
+
 describe('崩溃在 prepared 阶段（准备后 / 备份后）', () => {
   for (const fault of ['prepare', 'backup']) {
     it(`fault=${fault}：恢复后干净中止，目标全部保持 before 态，generation 不变`, async (t) => {

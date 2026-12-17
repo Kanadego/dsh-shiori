@@ -427,7 +427,9 @@ function expandVNode(node) {
     return { kind: "fragment", children: (children || []).map(expandVNode) };
   }
   if (typeof type === "function") {
-    return expandVNode(type(props || {}));
+    // React passes positional children to function components as props.children.
+    const input = children?.length ? { ...props, children: children.length === 1 ? children[0] : children } : props;
+    return expandVNode(type(input || {}));
   }
   return {
     kind: "element",

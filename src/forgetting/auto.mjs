@@ -766,6 +766,7 @@ export function createAutoReplaySource({ dataRoot, stateRoot, fs = fsp } = {}) {
           body,
           scopeId: sid,
           updated: meta.updated,
+          ...(meta.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
           group,
           pinned,
           retention,
@@ -787,7 +788,7 @@ export function createAutoReplaySource({ dataRoot, stateRoot, fs = fsp } = {}) {
    * 悬空/ELOOP 链接按坏文件降级返回 []（不拖垮评估）；文件缺失（ENOENT）或
    * 坏 JSON → 空清单降级。全部 I/O（realpath/lstat/readFile）走注入面。
    */
-  async function readGroups(scopeId) {
+  async function readGroups(scopeId, { strict = false } = {}) {
     if (root === null) return [];
     if (typeof scopeId !== "string" || scopeId.length === 0) {
       throw invalidInput("readGroups 的 scopeId 必须是非空字符串");
@@ -815,7 +816,8 @@ export function createAutoReplaySource({ dataRoot, stateRoot, fs = fsp } = {}) {
     }
     try {
       return parseGroupsFile(raw, `groups.json(${scopeId})`).groups;
-    } catch {
+    } catch (error) {
+      if (strict) throw error; // 面板不能把损坏的目录当成空清单来估算空间。
       return [];
     }
   }

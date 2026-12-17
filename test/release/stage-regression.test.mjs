@@ -20,6 +20,13 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORK = path.resolve(HERE, '../..'); // 当前项目根（test/release → 上两级）
 
+// 子套件的 TAP 可能超过万行，单看末尾会漏掉前面的模块加载错误。
+function failureContext(out) {
+  const lines = out.split("\n");
+  const i = lines.findIndex(line => /^\s*not ok\b/.test(line));
+  return i < 0 ? "" : lines.slice(Math.max(0, i - 24), i + 22).join("\n").slice(-5000);
+}
+
 let stage = null;
 
 describe('真实旧回归（stage 生产位置运行 P0-P3 测试）', () => {
@@ -37,7 +44,7 @@ describe('真实旧回归（stage 生产位置运行 P0-P3 测试）', () => {
     const files = await collectStageTestFiles(stage, ['sparks']);
     const { code, out, err } = await runNodeTestIn(stage, files, 240_000);
     const counts = tapCounts(out);
-    assert.equal(code, 0, `旧 sparks 回归失败：\n${out.slice(-4000)}\n${err.slice(-2000)}`);
+    assert.equal(code, 0, `旧 sparks 回归失败：\n${failureContext(out)}\n${out.slice(-4000)}\n${err.slice(-2000)}`);
     assert.ok(counts.tests > 0 && counts.fail === 0, `TAP 计数异常：${JSON.stringify(counts)}`);
   });
 
@@ -45,7 +52,7 @@ describe('真实旧回归（stage 生产位置运行 P0-P3 测试）', () => {
     const files = await collectStageTestFiles(stage, ['organize']);
     const { code, out, err } = await runNodeTestIn(stage, files, 240_000);
     const counts = tapCounts(out);
-    assert.equal(code, 0, `旧 organize 回归失败：\n${out.slice(-4000)}\n${err.slice(-2000)}`);
+    assert.equal(code, 0, `旧 organize 回归失败：\n${failureContext(out)}\n${out.slice(-4000)}\n${err.slice(-2000)}`);
     assert.ok(counts.tests > 0 && counts.fail === 0, `TAP 计数异常：${JSON.stringify(counts)}`);
   });
 
@@ -55,7 +62,7 @@ describe('真实旧回归（stage 生产位置运行 P0-P3 测试）', () => {
     assert.ok(files.length >= 40, `stage 测试文件数量异常：${files.length}`);
     const { code, out, err } = await runNodeTestIn(stage, files, 420_000);
     const counts = tapCounts(out);
-    assert.equal(code, 0, `全量旧回归失败：\n${out.slice(-6000)}\n${err.slice(-2000)}`);
+    assert.equal(code, 0, `全量旧回归失败：\n${failureContext(out)}\n${out.slice(-6000)}\n${err.slice(-2000)}`);
     assert.ok(counts.tests > 700 && counts.fail === 0, `TAP 计数异常：${JSON.stringify(counts)}`);
   });
 });

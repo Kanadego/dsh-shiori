@@ -11,6 +11,7 @@
 //   跨 await 不得改写请求目标；
 // - 单用户本地 profile 是本批安全边界：多用户身份不可信时拒绝，不默认共享。
 
+import { TOOL_MODES } from "./tool-surface.mjs";
 import path from "node:path";
 import { realpathSync } from "node:fs";
 import { DEFAULT_CONFIG, validateConfig } from "../core/index.mjs";
@@ -75,6 +76,7 @@ const isPlainRecord = (v) =>
  *  属 0.5 批次 4 扩展，非历史 §2 原生键。"ui" 是 #0cf9c4 侧边栏入口开关的
  *  扩展项（与 config.mjs 的 Config/TOP_LEVEL_KEYS 同步；白名单经评审追加）。 */
 const SETTINGS_KEYS = [
+  "toolMode",
   "mode", "allowActive", "dataRoot", "stateRoot", "rootsSource", "ownerId",
   "defaultPersona", "sessionPersonas", "workspacePersonas",
   "budgets", "semantic", "l2", "organize", "forgetting",
@@ -406,8 +408,10 @@ export function validateControllerSettings(raw) {
     ui = { sidebarEntry };
   }
 
+  const toolMode = raw.toolMode === undefined ? "full" : raw.toolMode;
+  if (!TOOL_MODES.includes(toolMode)) fail("INVALID_INPUT","invalid toolMode",{});
   return Object.freeze({
-    mode,
+    mode, toolMode,
     allowActive,
     dataRoot,
     stateRoot,

@@ -37,6 +37,8 @@ try {
       operationId: plan.operationId,
       expectedGeneration: plan.expectedGeneration,
       changes: plan.changes,
+      groups: plan.groups,
+      approvalDigest: plan.approvalDigest,
     });
     await fsp.writeFile(resultFile, JSON.stringify({ returned: true, result }));
   } catch (err) {

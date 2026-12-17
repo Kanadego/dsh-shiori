@@ -471,6 +471,13 @@ export function proposeGroups(topics, options) {
     if (dominant !== null) {
       key = dominant;
       title = titleOfToken(dominant);
+      // 分词用二元组，展示名优先恢复所有标题共有的完整中文前缀，保留原分组键。
+      if (/^\p{Script=Han}+$/u.test(dominant)) {
+        const titles = memberIndexes.map(i => topics[i].title ?? "");
+        const prefix = Array.from(titles[0].match(/^\p{Script=Han}+/u)?.[0] ?? "").slice(0, MAX_TOKEN_CHARS);
+        while (prefix.length && !titles.every(t => t.startsWith(prefix.join("")))) prefix.pop();
+        if (prefix.join("").includes(dominant)) title = prefix.join("");
+      }
     } else if (memberIndexes.length === 1) {
       const single = topics[memberIndexes[0]];
       key = single.key;
@@ -548,12 +555,15 @@ export function validateProposal(proposal) {
       if (!Object.hasOwn(group, field)) fail(`${where} 缺少必填字段 "${field}"`, { field });
     }
     for (const key of Object.keys(group)) {
-      if (!["key", "title", "members", "defaultRetention", "overrides"].includes(key)) {
+      if (!["key", "title", "members", "defaultRetention", "overrides", "summary"].includes(key)) {
         fail(`${where} 含未知字段 "${key}"`, { key });
       }
     }
     if (typeof group.key !== "string" || group.key.length === 0) fail(`${where}.key 必须是非空字符串`);
     if (typeof group.title !== "string" || group.title.length === 0) fail(`${where}.title 必须是非空字符串`);
+    if (!group.title.trim() || /[\r\n]/.test(group.title) || group.key.trim() !== group.key) {
+      fail(where + " 的分组名称应为单行，标识不能包含首尾空白");
+    }
     if (!Array.isArray(group.members) || group.members.length < 1) {
       fail(`${where}.members 必须是非空数组（空组请删掉或跳过）`);
     }
@@ -600,6 +610,10 @@ export function validateProposal(proposal) {
       members,
       defaultRetention: group.defaultRetention,
     };
+    if (group.summary !== undefined) {
+      if (typeof group.summary !== "string" || /[\r\n]/.test(group.summary)) fail(where + ".summary 必须为单行文本");
+      if (group.summary.trim()) canonical.summary = group.summary.trim();
+    }
     if (overrides !== undefined) canonical.overrides = overrides;
     return canonical;
   });

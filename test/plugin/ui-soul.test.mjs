@@ -196,7 +196,7 @@ test("Soul：每轮注入顺序五行的数字来自 DTO（不写死；取不到
   const orderText = (t) => flattenVNode(t).filter((n) => n.props && String(n.props["data-role"] || "").startsWith("soul-order-")).map((n) => collectText(n)).join("|");
   assert.ok(orderText(tree).includes("1 人设卡（111 字，不计水位）"), "第 1 行取 occupancy.l0Chars");
   assert.ok(orderText(tree).includes("2 核心记忆（2222 字，计水位）"), "第 2 行取 occupancy.l1Chars");
-  assert.ok(orderText(tree).includes("3 专题索引（2 行 7 字，超硬水位从尾部截断）"), "第 3 行从 l1 派生索引真实行数/字数");
+  assert.ok(orderText(tree).includes("3 专题索引（2 行 7 字，超过上限时不截断）"), "第 3 行从 l1 派生索引真实行数/字数");
   assert.ok(orderText(tree).includes("4 冷专题提示（一行）"), "第 4 行");
   assert.ok(orderText(tree).includes("5 闪回（不进系统提示，只随消息附上）"), "第 5 行");
 
@@ -205,13 +205,13 @@ test("Soul：每轮注入顺序五行的数字来自 DTO（不写死；取不到
   const updated = orderText(tree);
   assert.ok(updated.includes("1 人设卡（7 字，不计水位）"), "第 1 行跟随 DTO");
   assert.ok(updated.includes("2 核心记忆（9 字，计水位）"), "第 2 行跟随 DTO");
-  assert.ok(updated.includes("3 专题索引（1 行 6 字，超硬水位从尾部截断）"), "第 3 行跟随 DTO");
+  assert.ok(updated.includes("3 专题索引（1 行 6 字，超过上限时不截断）"), "第 3 行跟随 DTO");
 
   // 取不到：occupancy 缺席 / 没有索引段 → 「—」，不编造。
   tree = renderWith(statusDto({ occupancy: null }), memoryView("NO INDEX"));
   const missing = orderText(tree);
   assert.ok(missing.includes("1 人设卡（— 字，不计水位）") && missing.includes("2 核心记忆（— 字，计水位）"), "缺失时写「—」");
-  assert.ok(missing.includes("3 专题索引（— 行 — 字，超硬水位从尾部截断）"), "索引缺失写「—」");
+  assert.ok(missing.includes("3 专题索引（— 行 — 字，超过上限时不截断）"), "索引缺失写「—」");
 
 });
 

@@ -125,7 +125,7 @@ test('P2#12b groups CAS 失败经 service 上抛 REVISION_CONFLICT，整体不�
       changes: [],
       groups: { expectedRevision: '0'.repeat(64), groups: FOUR_GROUPS },
     }),
-    (e) => e.code === 'INVALID_INPUT', // service 层 changes 非空约束原样保留
+    (e) => e.code === 'REVISION_CONFLICT', // 纯组变更也要通过清单版本复核
   );
   void topicBefore;
 });

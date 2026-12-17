@@ -226,7 +226,215 @@ window.__ModuleLoader__.load({
 ".dshi_dangerZone{border:1px solid rgba(232,90,90,.5);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:linear-gradient(150deg,rgba(232,90,90,.10),transparent 70%)}" +
 ".dshi_settingsHead{display:flex;align-items:baseline;gap:8px;padding:8px 12px;border-radius:10px;border:1px solid rgba(245,184,61,.24);background:linear-gradient(110deg,var(--dshi-l0-soft),var(--dshi-l1-soft) 60%,transparent)}" +
 ".dshi_settingsHeadTitle{font-size:13px;font-weight:600}" +
-".dshi_settingsHeadSub{font-size:11px;color:var(--dsw-alias-label-tertiary)}";
+".dshi_settingsHeadSub{font-size:11px;color:var(--dsw-alias-label-tertiary)}" +
+".si-root{--paper:#fffefe;--bg:#fff9f4;--nav:#fff3e9;--text:#30232a;--dim:#806961;--line:#efdcd0;--hover:#ffecdd;--pick:#ffe6d7;--accent:#c11b28;--good:#08755b;--gold:#fff4d2;--goldtext:#9e4707;--r:11px;--dsw-alias-label-primary:var(--text);--dsw-alias-label-tertiary:var(--dim);--dsw-alias-label-secondary:var(--dim);--dsw-alias-border-l2:var(--line);--dsw-alias-bg-layer-2:var(--paper);--dsw-alias-bg-layer-1:var(--bg);--dshi-accent:var(--accent);color-scheme:light;container:shiori / inline-size;width:100%;max-width:none;line-height:1.55;color:var(--text);background:var(--bg);font:14px/1.55 system-ui,\"Microsoft YaHei\",sans-serif}" +
+".si-root[data-theme=\"dark\"]{color-scheme:dark;--paper:#2c282b;--bg:#201e22;--nav:#272225;--text:#fff3e7;--dim:#cbb7ae;--line:#524145;--hover:#583938;--pick:#682d2c;--accent:#ff9381;--good:#63d9b5;--gold:#4b341e;--goldtext:#ffcc70}" +
+".si-root.dshi_rootMain{padding:var(--dsh-frame-top-clearance,0px) 0 var(--dsh-frame-bottom-clearance,0px) var(--dsh-frame-leading-clearance,0px);height:100%;overflow:auto}" +
+".si-frame{display:flex;flex-direction:column;min-height:0;flex:auto;background:var(--bg);border-radius:var(--r);position:relative}" +
+".si-frame:before{content:\"\";height:3px;flex:none;background:linear-gradient(95deg,#bc1124,#ff3034 47%,#ffcb29)}" +
+".si-head,.si-line,.si-scope,.si-title,.si-filters,.si-info,.si-warn,.si-log,.si-feature,.si-check{display:flex;align-items:center;gap:9px;flex-wrap:wrap}" +
+".si-head{padding:5px 18px;background:var(--paper);border-bottom:1px solid var(--line);min-height:52px}" +
+".si-space{flex:1}" +
+".si-root h2,.si-root h3,.si-root p,.si-root pre{margin:0;color:inherit;line-height:1.5;overflow-wrap:anywhere}" +
+".si-root h2{font-size:21px;font-weight:700}" +
+".si-root h3{font-size:16px;font-weight:650}" +
+".si-root h3:before{content:\"\";display:inline-block;vertical-align:-2px;width:4px;height:16px;margin-right:8px;border-radius:3px;background:linear-gradient(#ce1329,#ffb70e)}" +
+".si-root small,.si-root summary{color:var(--dim);font-size:12px}" +
+".si-root button,.si-root summary,.si-root select,.si-root input[type=\"checkbox\"]{cursor:pointer}" +
+".si-root button:disabled{cursor:not-allowed;opacity:.5}" +
+".si-root :focus-visible{outline:2px solid var(--accent);outline-offset:2px}" +
+".si-root :is(input:not([type=\"checkbox\"]),select,textarea,.si-btn){background:var(--paper);color:var(--text);border:1px solid var(--line);border-radius:8px;font:inherit;padding:6px 10px;max-width:100%}" +
+".si-root input[type=\"checkbox\"]{width:16px;height:16px;accent-color:#cf182a;flex:none}" +
+".si-root textarea{resize:vertical;line-height:1.8}" +
+".si-root .si-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;transition:background .12s,color .12s}" +
+".si-root .si-btn:is(.link,.icon,.mobile,.fold,.brand),.si-root nav .si-btn,.si-root aside .si-btn{background:transparent;border-color:transparent}" +
+".si-root .si-btn.link{padding:4px;color:var(--accent);font-size:13px}" +
+".si-root .si-btn.danger{color:var(--accent)}" +
+".si-root .si-btn.brand{color:#d21825;font:700 25px Georgia,serif;letter-spacing:-.7px;padding:0}" +
+".si-root[data-theme=\"dark\"] .brand{color:var(--accent)}" +
+".si-seal{width:32px;height:40px;background:var(--si-logo) 60% center/46px 46px no-repeat;filter:drop-shadow(0 1px 1px #60250640)}" +
+".si-root .si-btn.mobile{display:none}" +
+".si-root :is(.si-btn,.dshi_btn,.dshi_tab,summary,select):not(:disabled):hover,.si-row:hover{background:var(--hover);color:var(--accent)}" +
+".si-root .si-btn.primary,.si-root nav .si-btn.active,.si-root .dshi_btnPrimary,.si-root .dshi_tabOn{background:linear-gradient(113deg,#bc1127,#df2423 68%,#ee421f);color:white;border-color:transparent;font-weight:600;box-shadow:0 3px 10px #bd191d19}" +
+".si-root :is(.si-btn.primary,.si-btn.active,.dshi_btnPrimary,.dshi_tabOn):not(:disabled):hover{background:#aa1224;color:white}" +
+".si-layout{display:grid;grid-template-columns:158px minmax(0,1fr);flex:auto;min-height:0;position:relative}" +
+".si-layout nav{display:flex;flex-direction:column;gap:5px;background:var(--nav);padding:14px 9px;border-right:1px solid var(--line);overflow:auto}" +
+".si-layout nav small{margin:12px 9px 2px;color:var(--goldtext)}" +
+".si-layout nav .si-btn,.si-root aside .si-btn{justify-content:flex-start;width:100%;gap:10px}" +
+".si-layout nav .si-btn.fold{justify-content:center;color:var(--dim)}" +
+".si-layout nav .si-btn svg,.si-root .si-btn svg{flex:none}" +
+".si-usage{border-top:1px solid var(--line);padding:14px 5px 0;color:var(--dim);font-size:12px;margin-top:12px}" +
+".si-layout main{padding:0 18px 18px;overflow:auto;min-height:0;scrollbar-gutter:stable}" +
+".si-scope{padding:10px 0;border-bottom:1px solid var(--line);color:var(--dim);font-size:13px;margin-bottom:14px}" +
+".si-scope select{max-width:60%}" +
+".si-home,.si-directory,.si-persona,.si-paper,.si-settings,.si-legacy{display:flex;flex-direction:column;gap:14px}" +
+".si-ribbon{background:linear-gradient(104deg,#9a1b2b,#c42126);height:104px;display:flex;flex-direction:column;justify-content:center;padding:0 88px 0 24px;color:#ffeec1;position:relative;clip-path:polygon(0 0,100% 0,calc(100% - 35px) 50%,100% 100%,0 100%);border-radius:11px 0 0 11px;overflow:hidden}" +
+".si-ribbon strong{font:700 32px/1.25 Georgia,serif;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+".si-ribbon i{position:absolute;right:0;top:0;bottom:0;width:78px;background:linear-gradient(95deg,#ffc02d,#fff2b2);clip-path:polygon(35px 0,40px 0,5px 50%,40px 100%,35px 100%,0 50%)}" +
+".si-ribbon i+i{right:-18px}" +
+".si-ribbon i+i+i{right:-37px}" +
+".si-paper,.si-reader,.si-root .dshi_card{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);padding:16px 18px;overflow-wrap:anywhere}" +
+".si-gauges,.si-shortcuts,.si-compare,.si-features{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}" +
+".si-gauge+.si-gauge{border-left:1px solid var(--line);padding-left:18px}" +
+".si-meter{height:9px;border-radius:6px;position:relative;margin:10px 0;background:var(--line)}" +
+".si-meter i{display:block;height:100%;background:linear-gradient(105deg,#cc1433,#ffba19);border-radius:inherit}" +
+".si-meter em{position:absolute;top:-2px;bottom:-2px;border-left:2px solid var(--dim)}" +
+".si-usage .si-meter{height:5px}" +
+".si-root .si-good,.si-root .si-info{background:color-mix(in srgb,var(--good) 10%,var(--paper));color:var(--good);border-radius:7px;padding:3px 8px}" +
+".si-root .si-warn,.si-feature.on{background:var(--gold);color:var(--goldtext);border-radius:7px;padding:4px 9px}" +
+".si-root div:is(.si-info,.si-warn){padding:9px 12px;overflow-wrap:anywhere}" +
+".si-features{grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}" +
+".si-root .si-feature{padding:10px 12px;border-radius:7px}" +
+".si-feature:not(.on){background:color-mix(in srgb,var(--dim) 10%,var(--paper));color:var(--dim)}" +
+".si-feature small{color:inherit}" +
+".si-root .si-shortcuts .si-jump,.si-topic-jump{min-width:0;gap:12px;padding:14px 16px;border-radius:var(--r);text-align:left;justify-content:flex-start}" +
+".si-topic-jump{display:flex;align-items:center;background:var(--paper);border:1px solid var(--line);position:relative}" +
+".si-root .si-topic-jump .si-btn.jump-main{background:transparent;border:0;padding:0;gap:12px;text-align:left;min-width:0;justify-content:flex-start;flex:1}" +
+".si-topic-jump .jump-main::after{content:\"\";position:absolute;inset:0;border-radius:var(--r)}" +
+".si-topic-jump:has(.jump-main:hover){background:var(--hover)}" +
+".si-shortcuts .si-caption{flex:1;min-width:0}" +
+".si-shortcuts .si-caption>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+".si-shortcuts .si-caption small{margin-top:3px}" +
+".si-shortcuts svg{flex:none}" +
+".si-shortcuts .si-jump>svg:first-child,.si-shortcuts .jump-main>svg{width:21px;height:21px;stroke-width:1.7}" +
+".si-shortcuts .si-jump>svg:first-child{color:#c37908;fill:#ffdc62}" +
+".si-shortcuts .jump-main>svg{color:var(--accent);fill:#ffab96}" +
+".si-root[data-theme=\"dark\"] .si-shortcuts .si-jump>svg:first-child{color:#ffc451;fill:#995414}" +
+".si-root[data-theme=\"dark\"] .si-shortcuts .jump-main>svg{fill:#923629}" +
+".si-shortcuts .si-mini{color:color-mix(in srgb,var(--dim) 70%,var(--line))}" +
+".si-shortcuts .si-arrow{font-size:21px;color:var(--dim);line-height:1}" +
+".si-root .si-topic-jump .si-btn.suggest{position:relative;border-color:transparent;background:var(--gold);color:var(--goldtext);font-size:12px;padding:5px 8px;gap:5px}" +
+".si-root .si-topic-jump .si-btn.suggest:hover{border-color:currentColor}" +
+"@container shiori (max-width:410px){.si-root .si-shortcuts .si-jump,.si-topic-jump{gap:7px;padding:12px}.si-shortcuts .si-mini{width:54px}.si-shortcuts .suggest svg{display:none}}" +
+".si-filters input{flex:1;min-width:125px}" +
+".si-filters select{max-width:180px}" +
+".si-columns{display:grid;grid-template-columns:minmax(108px,14%) minmax(225px,35%) minmax(0,1fr);gap:14px;min-height:370px;height:clamp(390px,calc(100dvh - 285px),940px)}" +
+".si-columns:not(.reading){grid-template-columns:minmax(145px,18%) minmax(0,1fr)}" +
+".si-columns aside,.si-rows,.si-body,.si-scroll,.si-log,.si-reader,.si-compare pre{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--dim) transparent;overscroll-behavior:contain}" +
+".si-columns aside{border-right:1px solid var(--line);padding-right:9px}" +
+".si-columns aside .si-btn{padding:9px;font-size:13px}" +
+".si-columns aside span,.si-entry>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+".si-list,.si-reader{display:flex;flex-direction:column;gap:10px;min-height:0}" +
+".si-row{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line);padding:7px 6px;min-height:59px}" +
+".si-root .si-columns .chosen{background:var(--pick);box-shadow:inset 3px 0 var(--accent)}" +
+".si-entry{display:flex;align-items:flex-start;flex-direction:column;flex:1;text-align:left;background:transparent;color:inherit;border:none;font:inherit;gap:2px}" +
+".si-entry>*{display:block;width:100%}" +
+".si-entry strong{font-size:15px}" +
+".si-root .si-tags{color:var(--accent);font-size:11px}" +
+".si-reader{height:100%;gap:12px}" +
+".si-reader>*{flex:none}" +
+".si-reader .si-summary{padding-bottom:11px;border-bottom:1px solid var(--line);color:var(--dim)}" +
+".si-root pre{white-space:pre-wrap;font:inherit;line-height:1.9;overflow-wrap:anywhere}" +
+".si-root .si-body{flex:1;min-height:150px;font-size:15px;padding-right:8px}" +
+".si-root .si-columns.expanded{display:block}" +
+".si-columns.expanded>*:not(article){display:none}" +
+".si-columns.expanded article{max-width:900px;margin:auto}" +
+".si-reader details[open]{width:100%}" +
+".si-settings{gap:7px;padding-top:8px}" +
+".si-root .si-dialog{inset:0;margin:auto;border:1px solid var(--line);background:var(--paper);color:var(--text);width:min(760px,94vw);border-radius:14px;max-height:88dvh;overflow:auto;box-shadow:0 18px 72px #27131a35;padding:22px;overflow-wrap:anywhere}" +
+".si-dialog[open],.si-dialog label:not(.si-check){display:flex;flex-direction:column;gap:13px}" +
+".si-dialog[open]>*{flex:none}" +
+".si-dialog::backdrop{background:#190f186b}" +
+".si-dialog label:not(.si-check){gap:5px}" +
+".si-scroll,.si-compare pre{max-height:28dvh;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--bg)}" +
+".si-scroll>div,.si-check,.si-log{padding:7px 0;border-bottom:1px solid var(--line)}" +
+".si-compare pre{font-size:13px;max-height:34dvh}" +
+".si-log{overflow-wrap:anywhere}" +
+".si-idea{gap:10px}" +
+".si-idea .si-caption{display:grid;gap:3px;min-width:0;flex:1 1 240px}" +
+".si-idea .si-log{padding:10px 0}" +
+".si-idea .si-log:first-child{border-top:1px solid var(--line)}" +
+".si-idea .si-reason{font-size:13px;color:var(--dim);line-height:1.7}" +
+".si-compare>div:only-child{grid-column:1/-1}" +
+".si-compare pre{white-space:pre-wrap}" +
+".si-log .si-btn{margin-left:auto}" +
+".si-empty{text-align:center;padding:36px 10px;display:grid;justify-items:center;gap:12px;color:var(--dim)}" +
+".si-legacy,.si-persona{margin:12px 0}" +
+".si-persona .dshi_personaDefault{display:flex;flex-wrap:wrap;gap:8px}" +
+".si-stack,.si-decks{display:flex;flex-direction:column;gap:14px;min-width:0;overflow-wrap:anywhere}" +
+".si-decks{display:grid;grid-template-columns:minmax(172px,20%) minmax(0,1fr);align-items:start}" +
+".si-library{gap:6px;max-height:73dvh;overflow:auto}" +
+".si-library h3{margin-bottom:8px}" +
+".si-root .si-btn.deck,.si-root .si-btn.result{justify-content:flex-start;text-align:left;white-space:normal;overflow-wrap:anywhere}" +
+".si-root .si-btn.deck{padding:10px 8px;border-color:transparent}" +
+".si-root .si-btn.deck[aria-pressed=true]{background:var(--pick);color:var(--accent);font-weight:600}" +
+".si-root .si-btn.deck small{display:block;font-weight:400;margin-top:2px}" +
+".si-initial{flex:none;display:grid;place-items:center;width:32px;height:32px;border-radius:50%;color:#8d1722;background:linear-gradient(140deg,#ffdf89,#ffae62);font:700 18px Georgia,serif}" +
+".si-root .si-editor{width:100%;min-height:clamp(240px,41dvh,580px);font-size:15px;padding:12px 16px;overflow:auto;scrollbar-gutter:stable}" +
+".si-root .si-btn.find{color:var(--dim);background:var(--bg);font-size:13px;padding:6px 12px;gap:12px}" +
+".si-btn.find small{padding:0 4px;border:1px solid var(--line);border-radius:4px}" +
+".si-root .si-btn.result{display:grid;grid-template-columns:auto 1fr;padding:12px}" +
+".si-root .si-btn.result span{grid-column:1/-1;color:var(--dim);font-size:13px;white-space:normal;overflow-wrap:anywhere}" +
+".si-root button.si-feature{font:inherit;border:none;text-align:left}" +
+".si-root button.si-feature:hover{box-shadow:inset 0 0 0 1px var(--accent)}" +
+".si-root .dshi_settingsSeg{display:flex;flex-wrap:wrap;gap:5px;max-width:100%;background:var(--paper);padding:6px;border:1px solid var(--line)}" +
+".si-root .dshi_settingsSeg .dshi_tab:not(.dshi_tabOn){color:var(--dim);background:transparent;border-color:transparent}" +
+".si-root .dshi_edge{stroke:var(--accent);stroke-width:1.8}" +
+".si-root .dshi_nodeLabel{fill:var(--text);font-size:12px}" +
+".si-root .dshi_graphSvg{background:var(--bg);height:clamp(260px,50dvh,560px)}" +
+".si-root .dshi_card,.si-root .dshi_row,.si-root .dshi_itemHead{min-width:0;overflow-wrap:anywhere}" +
+".si-root .si-stack .dshi_itemHead{flex-wrap:wrap}" +
+".si-root .si-session .si-btn{height:38px}" +
+".si-persona .si-session{border-top:1px solid var(--line);padding-top:12px}" +
+".si-root .si-persona .si-session>.dshi_label{flex:1 1 210px}" +
+".si-root .si-persona .si-session select{width:100%}" +
+"@container shiori (max-width:930px){" +
+".si-decks{grid-template-columns:1fr}" +
+".si-library{flex-direction:row;flex-wrap:wrap;align-items:center;max-height:190px}" +
+".si-library h3,.si-library>small{width:100%;margin:0}" +
+".si-root .si-btn.deck{padding:4px 8px}" +
+"}" +
+"@container shiori (max-width:530px){" +
+".si-head .si-btn.find small{display:none}" +
+".si-root .si-btn.find{gap:5px;padding:6px}" +
+".si-head .si-btn.brand{font-size:20px}" +
+".si-root .dshi_row,.si-root .dshi_itemHead{flex-wrap:wrap}" +
+"}" +
+".si-root .dshi_btn:not(.dshi_btnPrimary,.dshi_btnDanger){background:var(--paper);color:var(--text);border-color:var(--line)}" +
+".si-root .dshi_btn:not(:disabled):not(.dshi_btnPrimary,.dshi_btnDanger):hover{background:var(--hover);color:var(--accent)}" +
+".si-root :is(.dshi_btn,.si-btn):disabled{color:var(--dim);background:var(--bg);border-color:var(--line);box-shadow:none;opacity:.82;cursor:not-allowed}" +
+".si-root .si-btn.deck:focus-visible,.si-root .si-btn.result:focus-visible{outline-offset:-2px}" +
+".si-session{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}" +
+".si-session>.dshi_label{min-width:0;max-width:100%}" +
+".si-root .si-session :is(.dshi_select,.dshi_input,.dshi_btn){box-sizing:border-box;height:38px;max-width:100%;margin:0}" +
+".si-session>.dshi_btn{display:inline-flex;align-items:center}" +
+".si-root .si-auto-actions{min-width:0;margin:0;padding:0;border:0}" +
+".si-legacy [data-role=\"soul-edit-card\"]>.dshi_row:first-child,.si-legacy [data-role=\"soul-edit-persona\"]{display:none}" +
+".si-legacy .dshi_memEditor{width:100%;min-height:285px}" +
+".si-layout.compact{grid-template-columns:62px minmax(0,1fr)}" +
+".si-layout.compact nav :is(span,small,.si-usage){display:none}" +
+"@container shiori (max-width:1080px){" +
+".si-layout{grid-template-columns:62px minmax(0,1fr)}" +
+".si-layout nav :is(span,small,.si-usage,.fold){display:none}" +
+".si-columns aside{display:none}" +
+".si-columns,.si-columns:not(.reading){grid-template-columns:minmax(0,1fr)}" +
+".si-columns.reading{grid-template-columns:minmax(235px,40%) minmax(0,1fr)}" +
+"}" +
+"@container shiori (max-width:775px){" +
+".si-layout,.si-layout.compact{display:block}" +
+".si-root .si-btn.mobile{display:flex}" +
+".si-layout nav{display:none}" +
+".si-layout.opened nav{display:flex;position:absolute;inset:0 auto auto 0;width:190px;max-height:80vh;z-index:6;box-shadow:10px 14px 22px #190d1324}" +
+".si-layout.opened nav :is(span,small){display:inline}" +
+".si-layout main{padding:0 10px 12px;height:100%;scrollbar-gutter:auto}" +
+".si-columns.reading{display:block}" +
+".si-columns.reading .si-list{display:none}" +
+".si-gauges,.si-compare,.si-shortcuts{grid-template-columns:1fr}" +
+".si-gauge+.si-gauge{border:none;border-top:1px solid var(--line);padding:10px 0 0}" +
+".si-features{grid-template-columns:repeat(2,minmax(0,1fr))}" +
+".si-paper,.si-reader{padding:12px}" +
+".si-root .si-dialog{padding:14px}" +
+".si-title .si-btn,.si-filters .si-btn{font-size:12px;padding:6px}" +
+".si-root .si-title h2{font-size:18px}" +
+".si-head{padding:5px 9px}" +
+"}" +
+"@container shiori (max-width:450px){" +
+".si-features{grid-template-columns:1fr}" +
+".si-filters select{max-width:45%}" +
+".si-root .si-title{gap:5px}" +
+".si-root .si-title .si-btn{padding:5px}" +
+".si-title small{display:none}" +
+"}";
     function ensureStyle() {
       try {
         if (document.getElementById("dsh-shiori-style")) return;
@@ -1586,7 +1794,7 @@ window.__ModuleLoader__.load({
           statusRow("模型目录", semantic.modelDir ? String(semantic.modelDir) : "—",
             "模型跟数据根走（<dataRoot>/models）：升级插件、重装包都不用重下"),
           statusRow("模型文件", semantic.modelInstalled === true ? "已安装"
-            : (semantic.modelInstalled === false ? "未安装（点「下载模型」获取）" : "—")),
+            : (semantic.modelInstalled === false ? (semantic.enabled ? "未安装（点「下载模型」获取）" : "未安装") : "—")),
           // S5：下载进度（一条 pipeline 拉多个文件，进度由服务端按 total 字节
           // 加权聚合、按 file 去重；这里只如实显示快照）。
           (dlView && dlView.phase && dlView.phase !== "idle" && dlView.phase !== "error")
@@ -1677,7 +1885,8 @@ window.__ModuleLoader__.load({
       // CandidatesTab 的顶部子块渲染）；缺省 "all" 保留旧直挂行为（仅测试直挂用，
       // 壳层永远显式传值）。
       // 0.5.0 转正追加 "danger"：只渲染「卸载并清除数据」一块，挂到设置页「数据与卸载」子页。
-      var statusView = props.view === "overview" || props.view === "organize" || props.view === "danger" ? props.view : "all";
+      // 新版自动整理页只复用遗忘归档配置和评估动作。
+      var statusView = ["auto", "overview", "organize", "danger"].includes(props.view) ? props.view : "all";
       var showReadonly = statusView === "overview" || statusView === "all";
       var showWrites = statusView !== "overview";
       var state = useState(null);
@@ -1758,6 +1967,7 @@ window.__ModuleLoader__.load({
           var result = await props.dsh.call("getStatus", props.sessionId, {});
           if (tabGuard.isStale(origin)) return; // P1-2：会话已切换，丢弃旧响应
           setStatus(result);
+          if (statusView === "auto" && props.refreshStatus && result?.diagnostics?.directoryVersion) props.refreshStatus(result);
         } catch (e) {
           if (tabGuard.isStale(origin)) return;
           setStatus(null); if (!reportSessionUnavailable(e, props, setError)) setError(e);
@@ -1769,6 +1979,7 @@ window.__ModuleLoader__.load({
       // 决定卡片形态，不做本地推断。取数失败不占状态页版面（shadow / 未启动等
       // 场景服务端返回 UNSUPPORTED 属预期——向导是增量引导，不出错提示框）。
       var loadOnboarding = async function () {
+        if (statusView === "auto") return;
         var origin = tabGuard.mark();
         setOb({ loading: true, error: null, data: null });
         try {
@@ -1798,6 +2009,7 @@ window.__ModuleLoader__.load({
             return {
               key: String(g.key),
               title: String(g.title),
+              summary: g.summary || "",
               members: Array.isArray(g.members) ? g.members.slice() : [],
               defaultRetention: g.defaultRetention === "historical" ? "historical" : "standing",
               overrides: Object.assign({}, g.overrides || {}),
@@ -1821,6 +2033,7 @@ window.__ModuleLoader__.load({
           groups.push({
             key: String(g.key),
             title: String(g.title),
+            ...(g.summary && g.summary.trim() ? { summary: g.summary.trim() } : {}),
             members: g.members.slice(),
             defaultRetention: g.defaultRetention,
             overrides: Object.assign({}, g.overrides || {}),
@@ -2188,6 +2401,7 @@ window.__ModuleLoader__.load({
       var tempStatus = tempStatusState[0];
       var setTempStatus = tempStatusState[1];
       useEffect(function () {
+        if (statusView === "auto") return;
         var cancelled = false;
         (async function () {
           try {
@@ -2258,6 +2472,11 @@ window.__ModuleLoader__.load({
       var forgetEnable = forgetEnableState[0] || {};
       var setForgetEnable = forgetEnableState[1];
       var loadAutoStatus = async function () {
+        var cfg = statusView === "auto" ? forgettingConfigNow() : null;
+        if (cfg?.ready && !cfg.enabled) {
+          setAutoStatus(null);
+          return null;
+        }
         var origin = tabGuard.mark();
         setAutoStatus({ loading: true, error: null, data: null });
         try {
@@ -2581,12 +2800,12 @@ window.__ModuleLoader__.load({
         if (!destroyRoot) return h("div", { className: "dshi_hint" }, "加载中…（dataRoot 由 getStatus 回显，取到后才能确认清除）");
         return h("div", { className: "dshi_card", "data-role": "destroy-data-card" },
             h("div", { className: "dshi_row" },
-              h("span", { className: "dshi_cardTitle" }, "卸载并清除数据"),
+              h("span", { className: "dshi_cardTitle" }, props.modern ? "永久清除记忆数据" : "卸载并清除数据"),
               destroyStage === null ? h("button", {
                 className: "dshi_btn dshi_btnDanger",
-                disabled: destroyBusy,
+                disabled: destroyBusy || !!props.readOnly,
                 onClick: startDestroyConfirm,
-              }, "卸载并清除数据") : null),
+              }, props.modern ? "清除全部数据" : "卸载并清除数据") : null),
             h("div", { className: "dshi_hint" },
               "只删 dataRoot（" + destroyRoot + "）：stateRoot 与 DSH 配置不受影响。删除后全部记忆数据清空，不可恢复。"),
             destroyDone ? h("div", { className: "dshi_ok", "data-role": "destroy-done" }, destroyDone) : null,
@@ -2614,7 +2833,7 @@ window.__ModuleLoader__.load({
               h("div", { className: "dshi_row" },
                 h("button", {
                   className: "dshi_btn dshi_btnDanger",
-                  disabled: destroyBusy || !destroyMatches,
+                  disabled: destroyBusy || !!props.readOnly || !destroyMatches,
                   onClick: runDestroy
                 }, destroyBusy ? "清除中…" : "确认清除"),
                 h("button", {
@@ -2654,6 +2873,12 @@ window.__ModuleLoader__.load({
               disabled: obBusy,
               onChange: function (event) { obSetGroupField(index, "title", event.target.value); }
             }),
+            h("input", {
+              className: "dshi_input", "data-role": "onboarding-group-summary",
+              placeholder: "填简介折叠，留空逐篇显示", "aria-label": "给助手看的分组简介",
+              value: g.summary || "", disabled: obBusy,
+              onChange: function (event) { obSetGroupField(index, "summary", event.target.value); }
+            }),
             h("select", {
               className: "dshi_select",
               "data-role": "onboarding-group-retention",
@@ -2684,9 +2909,17 @@ window.__ModuleLoader__.load({
           // 互为镜像——两处必须同步改。不跨包引运行时常量（client 与 host 是两套 bundle）。
           h("div", { className: "dshi_hint", "data-role": "onboarding-preview-scope" }, "只按未归档专题提议分组（向导不为归档专题建组或挂载；归档不摘除已有挂载）。与分组管理的组行计数（含已归档专题、按主组计）口径不同，两处数字可能不同（存在已归档专题时），不是统计出错。"),
           h("div", { className: "dshi_item dshi_mono" }, pv.summary),
-          // R4/P2-2：生产 L1 渲染（readCoreView）尚不传 groups——这里给的是
-          // 组目录投影（既有组 + 提案组），如实标注，不冒称「应用后 L1」。
-          h("div", { className: "dshi_hint" }, "目标组布局（0.5 B 线组目录，尚未接入 L1 渲染；应用后组目录即此形状，未写入）："),
+          pv.budget ? h("div", { className: "dshi_hint", "data-role": "onboarding-budget" },
+            "核心与目录 " + pv.budget.currentChars + " → " + pv.budget.candidateChars + " 字符，"
+            + (pv.budget.currentChars >= pv.budget.candidateChars ? "减少 " : "增加 ")
+            + Math.abs(pv.budget.candidateChars - pv.budget.currentChars)
+            + " 字符。剩余空间（负数表示超出） 软水位 " + (pv.budget.softAt - pv.budget.candidateChars)
+            + "，硬水位 " + (pv.budget.hardAt - pv.budget.candidateChars)
+            + "，上限 " + (pv.budget.hardCap - pv.budget.candidateChars)
+            + (!pv.budget.allowed ? "。超出预算，请调整后重新预览。" : !pv.budget.promotable ? "。可保存，仍超上限，暂不能用于对话。" : "")) : null,
+          typeof pv.l1Before === "string" ? h("details", null, h("summary", null, "查看整理前的常驻内容"),
+            h("pre", { className: "dshi_pre" }, pv.l1Before)) : null,
+          h("div", { className: "dshi_hint" }, pv.budget ? "整理后预计常驻内容（尚未保存）" : "旧版预览，请先更新插件再整理"),
           h("pre", { className: "dshi_pre" }, pv.l1Preview),
           h("div", { className: "dshi_hint" },
             "将标 historical（进冷却候选）" + pv.historical.length + " 条："
@@ -2699,13 +2932,13 @@ window.__ModuleLoader__.load({
               + " 个 topic 挂入分组，其中 " + pv.historical.length + " 条将按 historical 处理（进冷却候选）。确认后执行写入，本向导一次性。"),
             h("div", { className: "dshi_row" },
               h("button", {
-                className: "dshi_btn dshi_btnDanger", disabled: obBusy, "data-role": "onboarding-apply-confirm",
+                className: "dshi_btn dshi_btnDanger", disabled: obBusy || !pv.budget || !pv.budget.allowed, "data-role": "onboarding-apply-confirm",
                 onClick: function () { obApplyRun(); }
               }, obBusy ? "应用中…" : "确认应用"),
               h("button", { className: "dshi_btn", disabled: obBusy, onClick: function () { setObConfirm(false); } }, "取消")))
             : h("div", { className: "dshi_row" },
               h("button", {
-                className: "dshi_btn dshi_btnPrimary", disabled: obBusy, "data-role": "onboarding-apply-open",
+                className: "dshi_btn dshi_btnPrimary", disabled: obBusy || !pv.budget || !pv.budget.allowed, "data-role": "onboarding-apply-open",
                 onClick: function () { setObConfirm(true); }
               }, "应用…")));
       };
@@ -2931,7 +3164,8 @@ window.__ModuleLoader__.load({
         var f = snap.value.forgetting && typeof snap.value.forgetting === "object" ? snap.value.forgetting : null;
         return { scope: scope, ready: true, enabled: !!(f && f.enabled === true), hasConfig: f !== null };
       };
-      var enableForgetting = async function () {
+      var setForgettingEnabled = async function (enabled) {
+        if (props.readOnly || forgetEnable.busy) return;
         var cfg = forgettingConfigNow();
         var scope = cfg.scope;
         if (!scope || typeof scope.mutate !== "function") {
@@ -2948,26 +3182,39 @@ window.__ModuleLoader__.load({
               bad.code = "shiori/ui-scope";
               throw bad;
             }
-            return scope.mutate([{ op: "set", path: ["forgetting", "enabled"], value: true }], snap.revision);
+            return scope.mutate([{ op: "set", path: ["forgetting", "enabled"], value: enabled }], snap.revision);
           };
           await casMutate(attempt, "shiori/ui-forgetting-enable-conflict", function (ctx) {
             return "设置刚被其他窗口修改（revision 冲突），已重试一次仍未成功；请再点一次。"
               + (ctx.lastMessage !== "" ? "（最近错误：" + ctx.lastMessage + "）" : "");
           }, true, { readRevision: function () { return scopeRevisionOf(scope); } });
           if (tabGuard.isStale(origin)) return;
-          if (forgettingConfigNow().enabled !== true) {
+          var written = forgettingConfigNow();
+          if (!written.ready || written.enabled !== enabled) {
             setForgetEnable({ busy: false, error: { code: "shiori/ui-scope", message: "写入未确认生效——请重新打开本页核对 forgetting.enabled。" }, done: false, pendingRestart: false });
             return;
           }
           // 热刷新 auto 状态：模块闸热读生效时 auto 卡立刻出现；仍被拒绝则如实
           // 提示「已写入，重启后生效」，不谎报已经可用。
-          var fresh = await loadAutoStatus();
+          if (statusView === "auto") {
+            setAutoEval(null);
+            setAutoApply(null);
+            setAutoUndo(null);
+            setAutoModePending(null);
+            setAutoModeError(null);
+            setAutoConfirm(false);
+            setAutoPicks([]);
+            if (!enabled) setAutoStatus(null);
+            await load();
+            if (tabGuard.isStale(origin)) return;
+          }
+          var fresh = enabled ? await loadAutoStatus() : null;
           if (tabGuard.isStale(origin)) return;
-          setForgetEnable({ busy: false, error: null, done: true, pendingRestart: fresh === null });
-          if (fresh !== null) shioriToast("ok", "遗忘归档已开启");
+          setForgetEnable({ busy: false, error: null, done: true, pendingRestart: enabled && fresh === null });
+          if (!enabled || fresh !== null) shioriToast("ok", enabled ? "遗忘归档已开启" : "遗忘归档已关闭");
         } catch (e) {
           if (tabGuard.isStale(origin)) return;
-          setForgetEnable({ busy: false, error: { code: (e && e.code) || "shiori/ui-forgetting-enable", message: "开启遗忘归档失败：" + ((e && e.message) || String(e)) + causeNoteOf(e) }, done: false, pendingRestart: false });
+          setForgetEnable({ busy: false, error: { code: (e && e.code) || "shiori/ui-forgetting-enable", message: "修改遗忘归档设置失败：" + ((e && e.message) || String(e)) + causeNoteOf(e) }, done: false, pendingRestart: false });
         }
       };
       var renderForgettingEnableCard = function () {
@@ -2997,13 +3244,14 @@ window.__ModuleLoader__.load({
               className: "dshi_btn dshi_btnPrimary",
               "data-role": "forgetting-enable",
               disabled: forgetEnable.busy === true || !cfg.ready,
-              onClick: enableForgetting
+              onClick: function () { setForgettingEnabled(true); }
             }, forgetEnable.busy ? "开启中…" : "开启遗忘归档")));
       };
       var renderAutoCard = function () {
         if (autoStatus === null || autoStatus.loading) return null;
         if (autoStatus.error !== null) return null; // shadow/未启动/模块关：整卡静默（与冷热分布卡同口径）
         if (autoData === null) return null;
+        var modernAuto = statusView === "auto";
         var fuseFused = autoFuse !== null && autoFuse.fused === true;
         var fuseText = fuseFused
           ? "已进入保护期（本轮不出任何可执行候选）"
@@ -3016,7 +3264,7 @@ window.__ModuleLoader__.load({
           if (params[paramNames[pi]] !== undefined && params[paramNames[pi]] !== null) {
             paramNodes.push(h("span", { key: paramNames[pi] },
               (TEMPERATURE_LABELS[paramNames[pi]] || paramNames[pi]) + " " + String(params[paramNames[pi]]),
-              h("span", { className: "dshi_hint" }, "（" + paramNames[pi] + "）")));
+              modernAuto ? null : h("span", { className: "dshi_hint" }, "（" + paramNames[pi] + "）")));
           }
         }
         var planCounts = autoEvalPlan !== null && autoEvalPlan.counts && typeof autoEvalPlan.counts === "object"
@@ -3027,7 +3275,7 @@ window.__ModuleLoader__.load({
           : null;
         return h("div", { className: "dshi_card", "data-role": "auto-card" },
           h("div", { className: "dshi_row" },
-            h("span", { className: "dshi_cardTitle" }, "记忆整理（自动冷却 / 恢复）"),
+            modernAuto ? h("h3", null, "整理方式") : h("span", { className: "dshi_cardTitle" }, "记忆整理（自动冷却 / 恢复）"),
             h("span", {
               className: "dshi_badge" + (fuseFused ? " dshi_badgeWarn" : ""),
               "data-role": "auto-fuse-badge"
@@ -3035,8 +3283,8 @@ window.__ModuleLoader__.load({
           // 三档模式开关（off / suggest / auto）：写宿主配置 forgetting.autoMode；
           // 行值永远以 getAutoStatus 回包为准（服务端现读）。
           h("div", { className: "dshi_row", "data-role": "auto-mode-row" },
-            h("span", { className: "dshi_hint", style: { minWidth: 132 } }, "模式"),
-            h("span", null, autoModeText(autoModeValue)),
+            !modernAuto && h("span", { className: "dshi_hint", style: { minWidth: 132 } }, "模式"),
+            !modernAuto && h("span", null, autoModeText(autoModeValue)),
             AUTO_MODES.map(function (mode) {
               return h("button", {
                 key: mode,
@@ -3048,9 +3296,16 @@ window.__ModuleLoader__.load({
                   : (autoData.enabled === false
                     ? "遗忘归档模块未开启：先在宿主插件配置页开启 forgetting.enabled"
                     : "设置命名空间不可用（configForms 缺席）：请在宿主插件配置页设置 forgetting.autoMode"),
-                onClick: function () { setAutoMode(mode); }
-              }, AUTO_MODE_LABELS[mode] + (autoModeValue === mode ? "（当前）" : ""));
+                onClick: function () { setAutoMode(mode); },
+                "aria-pressed": autoModeValue === mode,
+              }, (modernAuto ? { off: "暂停评估", suggest: "仅建议", auto: "自动执行" } : AUTO_MODE_LABELS)[mode]
+                  + (!modernAuto && autoModeValue === mode ? "（当前）" : ""));
             })),
+          modernAuto && h("small", null, ({
+            off: "保留使用记录，暂不评估或执行。",
+            suggest: "先查看建议，确认后才会应用。",
+            auto: "按规则自动归档和恢复，可从最近执行记录撤销。"
+          })[autoModeValue] || autoModeText(autoModeValue)),
           autoData.enabled === false ? h("div", { className: "dshi_hint" }, "遗忘归档模块未开启（forgetting.enabled=false）：先在宿主插件配置页开启后再使用 auto。") : null,
           !autoModeWritable ? h("div", { className: "dshi_hint" }, "设置命名空间不可用（configForms 缺席）：无法在此切换模式；请在宿主插件配置页设置 forgetting.autoMode。") : null,
           autoModePending !== null && autoModeValue !== autoModePending
@@ -3062,9 +3317,12 @@ window.__ModuleLoader__.load({
           autoModeError ? ErrorBox(autoModeError) : null,
           h("div", { className: "dshi_items" },
             statusRow("上次评估", lastEvaluatedText !== null ? lastEvaluatedText : "尚未评估（本轮评估成功后开始记录）"),
-            statusRow("下次触发条件", autoNextTriggerText(autoData.nextTrigger), "自动评估只在人类轮进行；「立即评估」不受限"),
+            statusRow("下次触发条件", autoNextTriggerText(autoData.nextTrigger), modernAuto ? null : "自动评估只在人类轮进行；「立即评估」不受限"),
             statusRow("保护期状态", fuseText),
-            paramNodes.length > 0 ? statusRow("auto 参数", h("span", { className: "dshi_items" }, paramNodes), "12 项热度参数中与 auto 相关的六项（改参数去「设置」页）") : null),
+            modernAuto && paramNodes.length ? h("details", null,
+              h("summary", null, "查看当前规则（可在「温度」中调整）"),
+              h("div", { className: "dshi_items" }, paramNodes))
+            : paramNodes.length > 0 ? statusRow("auto 参数", h("span", { className: "dshi_items" }, paramNodes), "12 项热度参数中与 auto 相关的六项（改参数去「设置」页）") : null),
           // 0.5.0 转正：保护期判定原始诊断不再铺进界面（fuseText 已给结论）。
           autoData.storeError ? h("div", { className: "dshi_warn", "data-role": "auto-store-error" }, "⚠ auto 记账存储异常（按无记账降级）：" + String(autoData.storeError)) : null,
           // 0.5 第三波：执行入口拆两条（共用同一条确认行）。禁用条件只剩 mode=off /
@@ -3099,7 +3357,7 @@ window.__ModuleLoader__.load({
                 : undefined,
               onClick: function () { setAutoConfirm(true); setAutoConfirmChannel("all"); }
             }, autoApplyBusy && autoConfirmChannel === "all" ? "执行中…" : "一键全应用"),
-            autoModeValue === "suggest" ? h("span", { className: "dshi_hint" }, "建议模式不会自动执行：勾选候选后点「应用选中」，或直接「一键全应用」。") : null),
+            autoModeValue === "suggest" && (!modernAuto || autoEvalData) ? h("span", { className: "dshi_hint" }, "建议模式不会自动执行：勾选候选后点「应用选中」，或直接「一键全应用」。") : null),
           autoConfirmOpen ? h("div", { className: "dshi_confirm", "data-role": "auto-confirm" },
             // 确认文案按通道分清「选中的 N 条」与「本轮全部 M 条」。
             h("div", null, autoConfirmChannel === "selected"
@@ -3175,7 +3433,7 @@ window.__ModuleLoader__.load({
               appliedCount2 > 0 ? h("div", { className: "dshi_item dshi_hint" }, "可在下方「最近执行记录」对本次执行一键撤销。") : null);
           })() : null,
           h("div", { className: "dshi_row" },
-            h("span", { className: "dshi_hint" }, "最近执行记录（最多 5 条；执行本轮才落 run，评估不落）")),
+            h("span", { className: "dshi_hint" }, modernAuto ? "最近执行记录（最多 5 条）" : "最近执行记录（最多 5 条；执行本轮才落 run，评估不落）")),
           autoLastRuns.length === 0
             ? h("div", { className: "dshi_hint", "data-role": "auto-runs-empty" }, "还没有执行记录。")
             : h("div", { className: "dshi_items", "data-role": "auto-runs" }, autoLastRuns.map(renderAutoRunRow)),
@@ -3190,6 +3448,28 @@ window.__ModuleLoader__.load({
               + (autoUndoData.runId ? " · runId " + String(autoUndoData.runId) : ""))) : null);
       };
       if (statusView === "danger") return renderDestroyCard();
+      if (statusView === "auto" && !needsPersona && !needsActive) {
+        const config = forgettingConfigNow();
+        const enabled = config.ready ? config.enabled : !!autoData?.enabled;
+        const waiting = forgetEnable.busy || autoModeBusy || autoApplyBusy || autoEvalLoading || autoUndoBusy;
+        const writable = !props.readOnly && config.ready && typeof config.scope?.mutate === "function";
+        return h(fragment, null,
+          h("section", { className: "si-paper", "data-role": "forgetting-settings" },
+            el06("line", h("h3", null, "遗忘归档"),
+              h("small", { className: enabled ? "si-good" : "si-warn" }, enabled ? "已开启" : config.ready ? "未开启" : "状态未知"),
+              el06("space"),
+              btn06("刷新", () => { load(); loadAutoStatus(); }, "link", { disabled: waiting }),
+              btn06(enabled ? "关闭遗忘归档" : "开启遗忘归档", () => setForgettingEnabled(!enabled),
+                enabled ? "" : "primary", { disabled: !writable || waiting || autoStatus?.loading,
+                  "data-role": enabled ? "forgetting-disable" : "forgetting-enable" })),
+            h("p", null, "开启后可评估长期未用的专题。归档保留正文，可在「已归档」中恢复。手动归组不受这个开关影响。"),
+            h("small", null, "首次开启后，请重启 DSH 让自动检查生效。想逐条确认时，选择「仅建议」。"),
+            !writable && h("small", null, props.readOnly ? READONLY_HINT_TEXT : "暂时无法写入设置，请检查宿主插件配置。"),
+            ErrorBox(error), ErrorBox(forgetEnable.error),
+            enabled && autoStatus?.error && el06("warn", "已开启，但未能读取自动整理状态。请刷新或重启 DSH。")),
+          enabled && h("fieldset", { className: "si-auto-actions", disabled: props.readOnly || forgetEnable.busy },
+            renderAutoCard()));
+      }
       return h("div", { className: "dshi_card" },
         h("div", { className: "dshi_row" },
           h("span", { className: "dshi_cardTitle" }, "运行状态"),
@@ -4163,7 +4443,7 @@ window.__ModuleLoader__.load({
       };
       return h("div", { className: "dshi_card" },
         h("div", { className: "dshi_row" },
-          h("span", { className: "dshi_cardTitle" }, "Spark 图谱（active）"),
+          h("span", { className: "dshi_cardTitle" }, props.modern ? "活跃卡片" : "Spark 图谱（active）"),
           // 0.4-S7 面包屑「全部 › 簇名」+ 返回：进簇后可见，返回复位回首屏簇圆。
           h("button", { className: "dshi_btn", onClick: backToAll, disabled: activeCluster === null }, "返回"),
           h("span", { className: "dshi_hint" }, activeCluster !== null ? "全部 › " + clusterLabel : "全部"),
@@ -4181,16 +4461,16 @@ window.__ModuleLoader__.load({
         clusterView ? h("div", { className: "dshi_legend" },
           h("span", { className: "dshi_hint" }, "簇圆大小 = 簇内卡片数；单卡簇显示为点；点击簇圆进簇查看卡片与连线"))
           : h("div", { className: "dshi_legend" },
-          h("span", null, h("i", { className: "dshi_dot", style: { background: "transparent", border: "2px solid var(--dsw-alias-state-success-primary,#1a7f37)" } }), "evergreen"),
-          h("span", null, h("i", { className: "dshi_dot", style: { background: "transparent", border: "2px solid var(--dsw-alias-state-business-primary,#3964fe)" } }), "ephemeral"),
-          h("span", null, h("i", { className: "dshi_dot", style: { background: "transparent", border: "2px solid var(--dsw-alias-label-tertiary,#8b93a1)" } }), "非 active"),
-          h("span", { className: "dshi_hint" }, "填充=实体聚类，描边=存续类型"),
+          h("span", null, h("i", { className: "dshi_dot", style: { background: "transparent", border: "2px solid var(--dsw-alias-state-success-primary,#1a7f37)" } }), props.modern ? "长期" : "evergreen"),
+          h("span", null, h("i", { className: "dshi_dot", style: { background: "transparent", border: "2px solid var(--dsw-alias-state-business-primary,#3964fe)" } }), props.modern ? "短期" : "ephemeral"),
+          h("span", null, h("i", { className: "dshi_dot", style: { background: "transparent", border: "2px solid var(--dsw-alias-label-tertiary,#8b93a1)" } }), props.modern ? "非活跃" : "非 active"),
+          h("span", { className: "dshi_hint" }, props.modern ? "同色表示同类，边框表示保留时间" : "填充=实体聚类，描边=存续类型"),
           h("span", { className: "dshi_hint" }, "滚轮缩放 / 拖拽平移 / 点击节点查看详情与编辑")),
         ErrorBox(error),
         focusMiss ? h("div", { className: "dshi_roHint" }, "时间线跳转：卡片「" + shortId(focusTarget.id) + "」不在当前图谱（可能已删除或已归档）。") : null,
         ro ? h("div", { className: "dshi_roHint" }, READONLY_HINT_TEXT) : null,
         clusterView && visibleClusters.length === 0 && !error
-          ? h("div", { className: "dshi_loading" }, graph ? "当前 scope 无 active 卡" : "加载中…") : null,
+          ? h("div", { className: "dshi_loading" }, graph ? (props.modern ? "这张人设卡暂无活跃闪回。" : "当前 scope 无 active 卡") : "加载中…") : null,
         clusterView && visibleClusters.length > 0 ? h("div", {
           className: "dshi_graphWrap",
           ref: wrapRef,
@@ -4213,8 +4493,8 @@ window.__ModuleLoader__.load({
                   "data-role": "cluster-edge",
                   x1: from.x, y1: from.y, x2: to.x, y2: to.y,
                   style: {
-                    strokeWidth: Math.min(4, 1 + Math.log2(weight) * 0.6),
-                    strokeOpacity: Math.min(0.9, 0.35 + weight * 0.12)
+                    strokeWidth: Math.min(4, (props.modern ? 1.8 : 1) + Math.log2(weight) * 0.6),
+                    strokeOpacity: Math.min(0.9, (props.modern ? 0.65 : 0.35) + weight * 0.12)
                   }
                 });
               }),
@@ -4334,7 +4614,7 @@ window.__ModuleLoader__.load({
                   key: "e" + index,
                   className: "dshi_edge",
                   x1: from.x, y1: from.y, x2: to.x, y2: to.y,
-                  style: { opacity: dimmed ? 0.25 : 1, transition: "opacity .15s" }
+                  style: { opacity: dimmed ? 0.25 : 1, transition: "opacity .15s", strokeDasharray: String(edge.rel).startsWith("auto:") ? "6 4" : undefined }
                 });
               }),
               normalized.nodes.map(function (node) {
@@ -4389,7 +4669,7 @@ window.__ModuleLoader__.load({
                   h("title", null, node.title), placement.text);
               })))))
         : null,
-        selected ? h(NodeDetail, { node: selected, nodes: normalized.nodes, edges: normalized.edges, dsh: props.dsh, sessionId: props.sessionId, readOnly: ro, onClose: function () { setSelected(null); }, onSaved: load }) : null);
+        selected ? h(NodeDetail, { modern:props.modern,key:selected.id,node: selected, nodes: normalized.nodes, edges: normalized.edges, dsh: props.dsh, sessionId: props.sessionId, readOnly: ro, onClose: function () { setSelected(null); }, onSaved: load }) : null);
     }
 
     var VITALITY_LABELS = { evergreen: "长期卡", ephemeral: "短期卡" };
@@ -4473,6 +4753,186 @@ window.__ModuleLoader__.load({
       var vitality = String(form.vitality || "");
       if (vitality !== String(source.vitality ?? "")) patch.vitality = vitality;
       return patch;
+    }
+
+    function Relations06({ props, card, reload, dirty }) {
+      const [graph, setGraph] = useState(null),
+        [error, setError] = useState("");
+      const [target, setTarget] = useState(""),
+        [rel, setRel] = useState(""),
+        [preview, setPreview] = useState(null);
+      const [busy, setBusy] = useState(false),
+        [undo, setUndo] = useState(null),
+        [notice, setNotice] = useState("");
+      const id = props.node.id;
+      useEffect(() => {
+        let live = true;
+        setGraph(null);
+        setError("");
+        setPreview(null);
+        props.dsh
+          .call("getGraph", props.sessionId, { relationsFor: id })
+          .then(g => {
+            if (live) setGraph(g);
+          })
+          .catch(e => {
+            if (live) setError(e.message);
+          });
+        return () => {
+          live = false;
+        };
+      }, [id, card]);
+      const edges = graph?.relations || [],
+        nodes = graph?.nodes || [];
+      const title = k => nodes.find(n => n.id === k)?.title || k;
+      const label = edge => title(edge.source) + " → " + title(edge.target);
+      const auto = edge => edge.rel.startsWith("auto:");
+      const exists = edges.some(
+        e => e.source === id && e.target === target && e.rel === (rel.trim() || "related"),
+      );
+      const lock = props.readOnly || dirty || !card || busy || !graph;
+      const apply = async change => {
+        if (lock) return;
+        setBusy(true);
+        setNotice("");
+        setError("");
+        const { target, rel, revision, remove } = change;
+        try {
+          const receipt = await props.dsh.call("executeTool", props.sessionId, {
+            name: remove ? "spark_unlink" : "spark_link",
+            args: { id, target, rel, expectedRevision: revision },
+          });
+          setNotice(receipt.changed ? "连线已保存" : "连线未变化");
+          setUndo(receipt.changed ? { ...change, revision: receipt.revision, remove: !remove } : null);
+          setPreview(null);
+          setTarget("");
+          setRel("");
+          await reload();
+          props.onSaved?.();
+        } catch (e) {
+          setError(e.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+      const suggest = nodes
+        .filter(n => n.id !== id && !edges.some(e => e.source === n.id || e.target === n.id))
+        .map(n => ({ n, shared: n.entities.filter(e => card?.entities?.includes(e)) }))
+        .filter(v => v.shared.length)
+        .sort((a, b) => b.shared.length - a.shared.length)
+        .slice(0, 3);
+      return el06(
+        "paper",
+        el06(
+          "line",
+          h("h3", null, "关联卡片"),
+          h("small", null, "只列直接关联"),
+          el06("space"),
+          btn06(
+            "重新读取",
+            () => {
+              if (!dirty || window.confirm("重新读取会丢弃未保存的修改，继续吗？")) reload();
+            },
+            "link",
+            { disabled: busy },
+          ),
+          !props.readOnly && btn06("归档闪回卡片", async () => {
+            if (lock || !window.confirm("归档「"+props.node.title+"」？它将退出自动召回。归档后只能查看，暂不支持恢复。")) return;
+            setBusy(true);
+            try {
+              await props.dsh.call("executeTool", props.sessionId, {
+                name:"spark_forget",args:{id,mode:"archive",expectedRevision:card.revision}
+              });
+              props.onClose();
+              props.onSaved?.();
+            } catch (e) { setError(e.message); }
+            finally { setBusy(false); }
+          },"danger",{disabled:lock || !card.revision}),
+          undo &&
+            btn06("撤销上次连线操作", () => apply(undo), "link", {
+              disabled: lock || card.revision !== undo.revision,
+            }),
+        ),
+        error && el06("warn", error),
+        notice && el06("info", notice),
+        !edges.length && graph && h("small", null, "暂无直接关联"),
+        edges.map(e =>
+          el06(
+            "line",
+            h("small", null, e.source === id ? "指向" : "来自"),
+            h("strong", null, title(e.source === id ? e.target : e.source)),
+            h("small", null, auto(e) ? "自动" : e.rel === "related" ? "手动" : e.rel),
+            !props.readOnly &&
+              e.source === id &&
+              !auto(e) &&
+              btn06("移除", () => setPreview({ ...e, revision: card.revision, remove: true }), "link", {
+                disabled: lock,
+              }),
+          ),
+        ),
+        !props.readOnly &&
+          h(
+            fragment,
+            null,
+            dirty && h("small", null, "请先保存卡片内容，再修改连线。"),
+            suggest.length > 0 &&
+              h(
+                "details",
+                null,
+                h("summary", null, "检查漏连 · " + suggest.length + " 条建议"),
+                suggest.map(({ n, shared }) =>
+                  btn06(
+                    n.title + " · 共同实体 " + shared.join("、"),
+                    () => {
+                      setTarget(n.id);
+                      setPreview(null);
+                    },
+                    "link",
+                    { key: n.id, disabled: lock },
+                  ),
+                ),
+              ),
+            el06(
+              "line",
+              h(
+                "select",
+                {
+                  value: target,
+                  "aria-label": "指向卡片",
+                  onChange: e => {
+                    setTarget(e.target.value);
+                    setPreview(null);
+                  },
+                },
+                option06("", "选择指向的卡片"),
+                nodes.filter(n => n.id !== id).map(n => option06(n.id, n.title || n.id)),
+              ),
+              h("input", {
+                value: rel,
+                placeholder: "关系名（可选）",
+                onChange: e => {
+                  setRel(e.target.value);
+                  setPreview(null);
+                },
+              }),
+              btn06(
+                exists ? "已经关联" : "预览连线",
+                () => setPreview({ source: id, target, rel: rel.trim() || "related", revision: card.revision }),
+                "",
+                { disabled: lock || !target || exists || rel.trim().startsWith("auto:") },
+              ),
+            ),
+            preview &&
+              el06(
+                "info",
+                label(preview) + " · 反向关系不变",
+                btn06(preview.remove ? "确认移除" : "确认添加", () => apply(preview), "primary", {
+                  disabled: lock,
+                }),
+                btn06("取消", () => setPreview(null), "link"),
+              ),
+          ),
+      );
     }
 
     function NodeDetail(props) {
@@ -4639,12 +5099,13 @@ window.__ModuleLoader__.load({
           h("span", { className: "dshi_cardTitle" }, "卡片详情：" + node.title),
           h("span", { className: "dshi_badge" + (node.vitality === "evergreen" ? "" : "Dim") }, VITALITY_LABELS[node.vitality] || node.vitality),
           h("span", { className: "dshi_badgeDim dshi_badge" }, STATE_LABELS[node.state] || node.state),
-          node.revision !== undefined ? h("span", { className: "dshi_mono" }, "rev " + String(node.revision)) : null,
+          !props.modern && node.revision !== undefined ? h("span", { className: "dshi_mono" }, "rev " + String(node.revision)) : null,
           h("button", { className: "dshi_btn", onClick: props.onClose }, "关闭")),
         ro ? h("div", { className: "dshi_roHint" }, READONLY_HINT_TEXT) : null,
         // 0.5.0 转正：原始节点 JSON 不再展示（人看不懂，排查走 RPC 日志）。
 
-        // 关联连线：把这张卡和别的卡连起来，图谱上会画出来。
+        props.modern ? h(fragment,null,ErrorBox(linksError),h(Relations06,{props,card,reload:loadCard,
+          dirty:formBusy || linksBusy || !!(card && form && Object.keys(cardFormPatch(card,form)).length)})) :
         h("div", { className: "dshi_card" },
           h("div", { className: "dshi_row" },
             h("span", { className: "dshi_cardTitle" }, "关联连线"),
@@ -4718,7 +5179,7 @@ window.__ModuleLoader__.load({
                       : null,
                     h("option", { value: "evergreen" }, "长期卡（evergreen）"),
                     h("option", { value: "ephemeral" }, "短期卡（ephemeral）"))),
-                h("div", { className: "dshi_hint" }, "保存走版本校验：别处刚改过这张卡会提示冲突，点「重新读取」再改。人设卡 / 记忆核心在「记忆内容」页改，主题在「专题」页改。"))));
+                h("div", { className: "dshi_hint" }, "如果其他地方已修改这张卡，保存时会提示冲突，请先复制草稿再重新读取。"))));
     }
 
     // ── 遗忘页辅助 ──────────────────────────────────────────────────────────
@@ -5505,6 +5966,9 @@ window.__ModuleLoader__.load({
             bodyLines.map(function (line, index) {
               return h("div", { key: index, className: "dshi_hint" }, line);
             }),
+            plan && plan.indexBudget ? h("div", { className: "dshi_hint" },
+              "预计常驻 " + plan.indexBudget.currentChars + " → " + plan.indexBudget.candidateChars + " 字符"
+              + (plan.indexBudget.allowed ? (plan.indexBudget.promotable ? "" : "，仍超过上限") : "，当前预算不允许此操作")) : null,
             // 未知 kind：翻不了人话，summary（服务端原始摘要）兜底展示，不空屏。
             bodyLines.length === 0 && plan && plan.summary ? h("div", { className: "dshi_hint" }, String(plan.summary)) : null,
             rowLocked ? h("div", { className: "dshi_hint" }, "该计划已执行或已被新预览作废（plans 列表标记），执行按钮已禁用。") : null,
@@ -6221,15 +6685,15 @@ window.__ModuleLoader__.load({
 
     // ── 0.5 批次 13 · s2：设置页四个子页（预算 / 温度 / 闪回卡片 / 向量召回）──
     // 只做页内重组：tab id 仍 budgets、tab 名仍「记忆预算」、不新增 RPC。
-    // 显隐表显式覆盖四个 id；未知 id 一律回落预算页——上一版预览在这里出过
-    // 「点某页空白」的 bug（显隐表漏项 → 四页全部不渲染 → 白屏）。
-    var SETTINGS_SUBPAGE_IDS = ["budget", "temp", "spark", "recall", "danger"];
-    var SETTINGS_SUBPAGE_LABELS = { budget: "预算", temp: "温度", spark: "闪回卡片", recall: "向量召回", danger: "数据与卸载" };
+    // 自动整理随新版建议页迁入设置。旧面板继续从原位置进入。
+    var SETTINGS_SUBPAGE_IDS = ["general", "budget", "auto", "temp", "spark", "recall", "danger"];
+    var SETTINGS_SUBPAGE_LABELS = { general:"常规", budget: "预算", auto: "自动整理", temp: "温度", spark: "闪回卡片", recall: "向量召回", danger: "数据与卸载" };
     // 子页头（与页签同一套配色）：一句话说清这页管什么，避免每页开头都是一张裸卡片。
     var SETTINGS_SUBPAGE_META = {
       budget: ["预算", "人设卡上限 · 记忆核心水位"],
-      temp: ["热度参数", "12 项衰减 / 冷却 / 恢复"],
-      spark: ["闪回卡片", "L2 投递与召回阈值"],
+      auto: ["自动整理", "根据记忆的使用情况归档或恢复专题"],
+      temp: ["热度参数", "专题多久变冷，怎样重新变热"],
+      spark: ["闪回卡片", "在对话中自动带上相关记忆"],
       recall: ["向量召回", "模型、缓存与索引"],
       danger: ["数据与卸载", "只碰插件自己的数据目录"]
     };
@@ -6247,8 +6711,7 @@ window.__ModuleLoader__.load({
       return "budget";
     }
 
-    // 温度参数中文主名（界面名主位；symbol 名缩成小字放同一行）。键集合与
-    // src/forgetting/params.mjs 的 12 项一一对应；未知键回落显示原键名。
+    // 审计和自动整理沿用既有参数名。设置表单使用面向用户的说明。
     var TEMPERATURE_LABELS = {
       s0Days: "新主题半衰期（天）",
       sMaxDays: "半衰期上限（天）",
@@ -6263,6 +6726,55 @@ window.__ModuleLoader__.load({
       maxOpsPerRun: "每轮最多执行（条）",
       evaluateEveryHours: "评估周期（小时）"
     };
+
+    const heatFields = {
+      s0Days: ["新专题降到一半所需天数", "新建时为 100 分。天数越多，闲置时降温越慢。"],
+      sMaxDays: ["降温时间上限（天）", "多次使用会延缓降温。即使常用，降到一半最多也需要这么多天。"],
+      consolidateGain: ["使用后延缓降温的程度", "越大，隔一段时间再读或修改后，热度保持得越久。"],
+      readAlpha: ["阅读升温幅度", "每次有效阅读补回一部分热度。"],
+      updatedFloor: ["修改后的最低热度", "修改正文后，低于这个分数就升到这里，已经更高则保持原分。"],
+      readDedupHours: ["重复阅读间隔（小时）", "在这段时间内反复阅读同一专题，只升温一次。"],
+      coolThreshold: ["冷却线", "低于此分数才可能自动归档。调高后，更多专题容易变冷。"],
+      restoreThreshold: ["恢复线", "自动归档的专题达到这个分数才可能恢复，手动归档不受影响。"],
+      minCooldownDays: ["归档前观察期（天）", "新专题至少保留这么多天。使用记录积累不足时也会暂缓归档。"],
+      minRestoreGraceDays: ["恢复后保护期（天）", "刚恢复的专题在此期间不会再次自动归档。"],
+      maxOpsPerRun: ["每轮最多处理（篇）", "限制一次自动整理能归档或恢复的总篇数。"],
+      evaluateEveryHours: ["检查间隔（小时）", "距离上次成功检查至少这么久，才会再次自动检查。"]
+    };
+    const heatTiers = ["active","cool","cold","frozen"];
+    const heatNames = { active:"热", cool:"温", cold:"冷", frozen:"冻结" };
+    const heatColors = ["#e34234","#efa423","#26a48c","#8278d4"];
+    function heatBar(label, parts, caption) {
+      return h("div", { key:label, style:{display:"grid",gridTemplateColumns:"4em 1fr",alignItems:"center",gap:"4px 10px"} },
+        h("strong",null,label),
+        h("div",{ "aria-hidden":true, style:{display:"flex",height:10,gap:0,borderRadius:5,overflow:"hidden"} },
+          parts.map((n,i) => h("span",{key:i,style:{flex:n,background:heatColors[i]}}))),
+        h("span",{className:"dshi_hint",style:{gridColumn:"2"}},caption));
+    }
+    // 无读写示例只用自然衰减公式。实际专题始终交由服务端用完整活动记录回放。
+    function idleTimeline(label, params) {
+      const crossing = score => params.s0Days * Math.log2(100 / score);
+      const warm = crossing(params.restoreThreshold), cold = crossing(params.coolThreshold);
+      const edges = [0, warm, cold, crossing(10), Infinity].map(n => Math.min(n, 90));
+      const days = Math.floor(cold + 1e-9) + 1;
+      return heatBar(label, edges.slice(1).map((n,i) => n - edges[i]),
+        "满 " + days + " 天时首次低于冷却线 · 30 天后 " + (100 * 2 ** (-30 / params.s0Days)).toFixed(1) + " 分");
+    }
+    function heatDistribution(label, tiers) {
+      if (!tiers) return null;
+      const counts = heatTiers.map(k => tiers[k] || 0);
+      return heatBar(label, counts, heatTiers.map((k,i) => heatNames[k] + " " + counts[i]).join(" · "));
+    }
+    function heatValidation(params, specs, gap) {
+      for (const key of Object.keys(specs || {})) {
+        const { min,max,integer } = specs[key], n = params[key];
+        if (!Number.isFinite(n) || n < min || n > max || (integer && !Number.isInteger(n)))
+          return "请将「" + heatFields[key][0] + "」设为 " + min + " 到 " + max + " 之间的" + (integer ? "整数。" : "数值。");
+      }
+      if (params.sMaxDays <= params.s0Days) return "降温时间上限必须大于新专题降到一半所需的天数。";
+      if (params.restoreThreshold < params.coolThreshold + gap) return "恢复线至少要比冷却线高 " + gap + " 分，请将恢复线调至 " + (params.coolThreshold + gap) + " 分或更高。";
+      if (params.minRestoreGraceDays > params.minCooldownDays) return "恢复后保护期不能长于归档前观察期。";
+    }
 
     // ── U2 预算页重写（标杆页，其他页对齐它的标准） ─────────────────────────
     // - 命名三层分离：界面名主位；技术名只留在 tooltip（title）里；
@@ -6312,35 +6824,35 @@ window.__ModuleLoader__.load({
         max: 600,
         label: "单次投递长度上限",
         tech: "spark.maxChars（上限 600）",
-        hint: "一轮投递的闪回卡片文本总长超过它就发不出去"
+        hint: "每轮附带的文字总量，包括卡片标题和来源。"
       },
       "spark.inlineMaxChars": {
         kind: "integer",
         max: 100,
         label: "直接带全文的门槛",
         tech: "spark.inlineMaxChars（上限 100）",
-        hint: "卡片正文短于它就整篇带上，长于它只发摘要 + id"
+        hint: "正文超过这个字数时，只带摘要和卡片编号。"
       },
       "spark.maxCards": {
         kind: "integer",
         max: 5,
         label: "单次最多卡片数",
         tech: "spark.maxCards（上限 5）",
-        hint: "一轮投递最多带这么多张闪回卡，超过会截断，防止刷屏"
+        hint: "每轮带给模型的卡片总数上限。"
       },
       "spark.seedCount": {
         kind: "integer",
         max: 3,
         label: "召回种子数",
         tech: "spark.seedCount（上限 3）",
-        hint: "每轮最多召回的种子素材条数"
+        hint: "直接匹配对话内容的卡片数量上限。"
       },
       "spark.linkCount": {
         kind: "integer",
         max: 2,
         label: "关联链接数",
         tech: "spark.linkCount（上限 2）",
-        hint: "每轮最多附带的 1 跳关联条数"
+        hint: "从直接匹配的卡片出发，最多再带几张相连的卡片。"
       }
     };
 
@@ -6602,6 +7114,46 @@ window.__ModuleLoader__.load({
         ErrorBox(error));
     }
 
+    function SparkSwitch(props) {
+      const {scope,value,snapshot,setSnapshot} = props;
+      const [sparkWrite, setSparkWrite] = useState({});
+      const sparkEnabled = value?.l2?.enabled ?? !!props.l2;
+      const sparkPending = typeof props.l2 === "boolean" && sparkEnabled !== props.l2;
+      async function toggleSpark() {
+        if (!value || props.readOnly || sparkWrite.busy) return;
+        setSparkWrite({ busy: true });
+        try {
+          await scope.mutate([{ op: "set", path: ["l2", "enabled"], value: !sparkEnabled }], snapshot.revision);
+          const latest = scope.getSnapshot();
+          setSnapshot(latest);
+          if (latest?.status !== "ready" || latest.value?.l2?.enabled !== !sparkEnabled)
+            throw new Error("未能确认开关状态。");
+          setSparkWrite({ saved: true });
+        } catch (e) {
+          setSparkWrite({ error: "保存失败，请重新打开设置核对。" + (e?.message || "") });
+        }
+      }
+      return (
+        h("div", { className: "dshi_card" },
+          h("div", { className: "dshi_row" },
+            h("span", { className: "dshi_cardTitle" }, "自动投递闪回卡片"),
+            h("button", { type: "button", role: "switch", "aria-checked": sparkEnabled,
+              "aria-label": "自动投递闪回卡片", "data-role": "spark-toggle",
+              className: "dshi_btn", style:{display:"inline-flex",alignItems:"center",gap:8},
+              disabled: !value || !!props.readOnly || !!sparkWrite.busy || typeof scope.mutate !== "function",
+              onClick: toggleSpark },
+              h("span", { "aria-hidden":true, style:{width:32,height:18,borderRadius:12,padding:2,
+                background:sparkEnabled ? "#df352a" : "#898683",boxSizing:"border-box"} },
+                h("span",{style:{display:"block",width:14,height:14,borderRadius:8,background:"white",
+                  marginLeft:sparkEnabled ? 14 : 0}})),
+              sparkWrite.busy ? "保存中…" : sparkEnabled ? "已开启" : "已关闭")),
+          h("div", { className: "dshi_hint" }, "开启后会根据对话内容挑选相关卡片。关闭不会删除已有卡片。开关单独保存。"),
+          sparkPending ? h("div", { className: "dshi_warn", "data-role": "spark-restart" },
+            "设置已保存。当前仍" + (props.l2 ? "在投递" : "未投递") + "，重启 DSH 后" + (sparkEnabled ? "开启。" : "关闭。"))
+            : sparkWrite.saved ? h("div", { className: "dshi_ok" }, "开关已保存。") : null,
+          sparkWrite.error ? h("div", { className: "dshi_error" }, sparkWrite.error) : null));
+    }
+
     function BudgetsTab(props) {
       var scope = props.dsh.configScope();
       var state = useState(null);
@@ -6640,10 +7192,12 @@ window.__ModuleLoader__.load({
       var setTempSave = tempSaveState[1];
       // 0.5 批次 13 · s2：当前子页（组件本地 state，重渲染不丢；未知值由
       // settingsPageOf 回落预算页）。新 state 一律追加在既有 state 之后。
-      var settingsPageState = useState("budget");
+      var settingsPageState = useState(props.initial || "budget");
       var settingsPageRaw = settingsPageState[0];
       var setSettingsPageRaw = settingsPageState[1];
       var settingsPage = settingsPageOf(settingsPageRaw);
+      const previewRequest = useRef(0);
+      const fieldGrid = { gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,275px),1fr))", gap: "18px 24px" };
       // S2-3：「工作区默认卡」编辑已移到壳条顶部选择器区（与「选工作区」「选会话」
       // 同一水平行），本页不再持有 persona 相关 state。老测试预置的 states[0..4]
       // 下标不变。
@@ -6729,11 +7283,14 @@ window.__ModuleLoader__.load({
         return typeof n === "number" && isFinite(n) ? String(n) : "—";
       };
       var cacheTempPreview = function (params) {
+        const request = ++previewRequest.current;
+        const message = heatValidation(params, tempSpecs, tempData.hysteresis);
+        if (message) return setTempPreview({ loading:false, error:{ message }, data:null });
         setTempPreview({ loading: true, error: null, data: null });
         return props.dsh.call("simulateTemperature", props.sessionId, { params: params }).then(function (dto) {
-          setTempPreview({ loading: false, error: null, data: dto });
+          if (request === previewRequest.current) setTempPreview({ loading: false, error: null, data: dto });
         }, function (e) {
-          setTempPreview({ loading: false, error: e || { message: "预览失败（服务端未返回原因）" }, data: null });
+          if (request === previewRequest.current) setTempPreview({ loading:false, error:{message:"暂时无法读取专题记录，请重试。"}, data:null });
         });
       };
       var changeTemp = function (tk, fieldValue) {
@@ -6759,7 +7316,7 @@ window.__ModuleLoader__.load({
           setTempSave({ busy: false, error: { code: "ui/unsupported", message: "设置命名空间不可用（configForms 缺席），无法保存热度参数。" } });
           return;
         }
-        if (!tempDirty || tempInvalid || (tempPreview && tempPreview.loading)) return;
+        if (props.readOnly || !tempDirty || !tempPreview?.data || tempInvalid || tempPreview.loading) return;
         var temperatureObject = assign({}, tempDraft);
         setTempSave({ busy: true, error: null, ok: null });
         try {
@@ -6851,19 +7408,16 @@ window.__ModuleLoader__.load({
         for (var tti = 0; tti < tempPreview.data.transitions.length; tti += 1) {
           var transition = tempPreview.data.transitions[tti];
           if (!transition || typeof transition !== "object") continue;
-          if (Number(transition.T_to) < Number(transition.T_from)) tempCooling.push(transition);
-          else if (Number(transition.T_to) > Number(transition.T_from)) tempRestoring.push(transition);
+          const shift = heatTiers.indexOf(transition.to) - heatTiers.indexOf(transition.from);
+          if (shift > 0) tempCooling.push(transition);
+          else if (shift < 0) tempRestoring.push(transition);
         }
       }
-      var tempTransitionLine = function (transition) {
-        return h("div", { key: String(transition.key) + ":" + String(transition.scopeId || ""), className: "dshi_item", "data-role": "temperature-transition" },
-          h("span", null, String(transition.key)),
-          h("span", { className: "dshi_badge" }, String(transition.from) + " → " + String(transition.to)),
-          h("span", { className: "dshi_hint" },
-            "T " + tempNumberText(transition.T_from) + " → " + tempNumberText(transition.T_to)
-            + " · 字符 " + (typeof transition.chars === "number" ? String(transition.chars) : "0")
-            + " · 理由：" + String(transition.reason || "")));
-      };
+      const tempTransitionLine = t => h("div", {key:JSON.stringify([t.scopeId,t.key]), className:"dshi_item","data-role":"temperature-transition"},
+        h("span",null,t.key),
+        h("span",{className:"dshi_badge"},heatNames[t.from] + " → " + heatNames[t.to]),
+        h("span",{className:"dshi_hint"}, t.T_from === t.T_to ? "热度未变，分界线改变" :
+          "热度 " + t.T_from.toFixed(1) + " → " + t.T_to.toFixed(1)));
       // 字段行：界面名主位（技术名进 title tooltip）+ 后果描述 + 已修改徽章 +
       // 单字段恢复默认 + 就地中文错误。
       var integerField = function (path) {
@@ -7030,33 +7584,60 @@ window.__ModuleLoader__.load({
           shioriToast("error", "预算保存失败：" + ((e && e.code) ? e.code + " " : "") + ((e && e.message) || String(e)));
         }
       };
-      var temperatureCard = h("div", { className: "dshi_card", "data-role": "temperature-settings" },
-        h("div", { className: "dshi_row" },
-          h("span", { className: "dshi_cardTitle" }, "记忆整理"),
-          h("span", { className: "dshi_titleSub" }, "12 项热度参数；先预览后保存，保存当刻不触发任何自动整理")),
-        h("div", { className: "dshi_hint" },
-          "改动任一参数会立即用服务端回放模拟「会冷却 / 会恢复」的影响（不写盘）；确认后才写入设置并记录一条审计。"
-          + (tempData && Number.isInteger(tempData.hysteresis) ? "恢复线须比冷却线高至少 " + tempData.hysteresis + "。" : "")),
+      const projected = tempPreview?.data;
+      const baselineHeat = tempData?.current || tempCurrent;
+      const groupHeat = (title, list, role) => h("div", { "data-role":role },
+        h("strong",null,title + "（" + list.length + "）"),
+        list.length > 0 && h("div",{style:{maxHeight:160,overflowY:"auto"}},list.map(tempTransitionLine)));
+      const temperatureCard = h("div", { className: "dshi_card", "data-role": "temperature-settings" },
         tempInfo && tempInfo.error
           ? h("div", { className: "dshi_error", "data-role": "temperature-load-error" },
               "读取热度参数失败：" + ((tempInfo.error && tempInfo.error.message) || String(tempInfo.error)))
           : null,
-        !tempData
-          ? h("div", { className: "dshi_loading" }, "加载中…")
+        !tempData || !baselineHeat || !tempSpecs
+          ? !tempInfo?.error && h("div", { className: "dshi_loading" }, "加载中…")
           : h("div", { className: "dshi_items" },
-              h("div", { className: "dshi_tempGrid" }, tempKeys.map(function (key) {
+              h("div",{ className:"dshi_tempPreview", "data-role":"temperature-example", style:{padding:16,gap:10} },
+                h("div",{className:"dshi_row"},
+                  h("span",{className:"dshi_cardTitle"},"降温模拟"),
+                  h("span",{className:"dshi_titleSub"},"新专题连续 90 天无人阅读或修改"),
+                  heatTiers.map((k,i) => h("span",{key:k,className:"dshi_hint"},
+                    h("span",{style:{display:"inline-block",background:heatColors[i],width:9,height:9,borderRadius:3,marginRight:5}}),heatNames[k]))),
+                idleTimeline("当前",baselineHeat),
+                tempDirty && !tempInvalid && idleTimeline("调整后",tempDraft),
+                h("div",{className:"dshi_hint"},"示例只看自然降温和分界线。实际归档还要看观察期、保护期和自动整理设置。"),
+                h("div",{className:"dshi_row"},
+                  h("span",{className:"dshi_cardTitle"},"我的专题"),
+                  h("button",{type:"button",className:"dshi_btn","data-role":"temperature-run",
+                    disabled:!!tempPreview?.loading || !!tempSave?.busy, onClick:()=>cacheTempPreview(tempDraft)},
+                    tempPreview?.loading ? "模拟中…" : projected ? "重新模拟" : "用现有记录模拟"),
+                  h("span",{className:"dshi_hint"},"调整后自动模拟。保存设置不会立即归档或恢复专题。")),
+                tempInvalid && h("div",{className:"dshi_error","data-role":"temperature-invalid"},tempInvalid.message),
+                projected && h("div", { "data-role":"temperature-preview","aria-live":"polite",style:{display:"grid",gap:8} },
+                  heatDistribution("当前",projected.base?.tiers),
+                  tempDirty && heatDistribution("调整后",projected.candidate?.tiers),
+                  projected.warning && h("div",{className:"dshi_warn","data-role":"temperature-preview-warning"},projected.warning.replace(/ *topic */g,"专题")),
+                  projected.base?.tiers && Object.values(projected.base.tiers).every(n => n === 0)
+                    ? h("span",{className:"dshi_hint"},"暂无可模拟的专题，可以先看上方示例。")
+                    : tempDirty && h(fragment,null,
+                      tempCooling.length + tempRestoring.length > 0
+                        ? h("div",{className:"dshi_tempGrid",style:fieldGrid},
+                          groupHeat("降档",tempCooling,"temperature-cooling"),groupHeat("升档",tempRestoring,"temperature-restoring"))
+                        : h("span",null,"现有专题的冷热分级没有变化。"),
+                      h("div",{className:"dshi_hint","data-role":"temperature-l1-delta"},
+                        "常驻目录预计变化 " + (projected.l1DeltaChars > 0 ? "+" : "") + tempNumberText(projected.l1DeltaChars) + " 字。分级变化不代表一定会执行归档或恢复。")))),
+              h("div",{className:"dshi_row",style:{marginTop:10}},
+                h("span",{className:"dshi_cardTitle"},"记忆整理"),
+                h("span",{className:"dshi_titleSub"},"恢复线至少比冷却线高 " + tempData.hysteresis + " 分。检查间隔与每轮处理量只影响自动整理。")),
+              h("div", { className: "dshi_tempGrid",style:fieldGrid }, tempKeys.map(function (key) {
                 var spec = tempSpecs && tempSpecs[key] && typeof tempSpecs[key] === "object" ? tempSpecs[key] : {};
                 var changed = tempCurrent ? !Object.is(tempDraft[key], tempCurrent[key]) : false;
                 var min = spec.min !== undefined ? String(spec.min) : undefined;
                 var max = spec.max !== undefined ? String(spec.max) : undefined;
                 var range = (min !== undefined ? min : "—") + " ~ " + (max !== undefined ? max : "—");
                 return h("div", { className: "dshi_fieldRow", key: key, "data-temp-key": key },
-                  // 中文主名在左（界面名主位）；符号名 + 单位缩成小字同一行，
-                  // 方便对照文档 / 服务端参数名，又不抢视觉主位。
-                  h("label", { className: "dshi_label", title: spec.description || key },
-                    TEMPERATURE_LABELS[key] || String(key),
-                    h("span", { style: { fontSize: "11px", color: "var(--dshi-text-dim)", fontWeight: 400 } },
-                      " " + String(key) + (spec.unit ? "（" + spec.unit + "）" : "")),
+                  h("label", { className: "dshi_label", htmlFor:"heat-" + key, style:{flexDirection:"row",alignItems:"center",minHeight:20} },
+                    heatFields[key][0],
                     changed ? h("span", { className: "dshi_modBadge" }, "已修改") : null),
                   h("div", { className: "dshi_hint" },
                     "当前 " + tempNumberText(tempCurrent ? tempCurrent[key] : undefined)
@@ -7067,7 +7648,7 @@ window.__ModuleLoader__.load({
                       className: "dshi_input", type: "number",
                       min: min, max: max, step: spec.integer === true ? "1" : "any",
                       "data-path": "temperature." + key,
-                      "data-temp-input": key,
+                      "data-temp-input": key, id:"heat-" + key, disabled:!!tempSave?.busy,
                       value: tempDraft[key] === undefined ? "" : String(tempDraft[key]),
                       onChange: function (event) {
                         var text = String(event.target.value == null ? "" : event.target.value).trim();
@@ -7078,52 +7659,21 @@ window.__ModuleLoader__.load({
                     h("button", {
                       className: "dshi_btn", type: "button", title: "恢复该项默认值",
                       "data-role": "temperature-reset-field", "data-key": key,
-                      disabled: !tempDefaults,
+                      disabled: !tempDefaults || !!tempSave?.busy,
                       onClick: function () { changeTemp(key, tempDefaults ? tempDefaults[key] : undefined); }
                     }, "默认")),
-                  spec.description ? h("div", { className: "dshi_hint" }, String(spec.description)) : null);
+                  h("div", { className: "dshi_hint" }, heatFields[key][1],
+                    key === "readAlpha" && Number.isFinite(tempDraft[key]) && !tempInvalid
+                      ? " 例如从 40 分升到 " + Number((40 + 60 * tempDraft[key]).toFixed(1)) + " 分。" : null));
               })),
               h("div", { className: "dshi_row" },
-                h("button", { className: "dshi_btn", type: "button", "data-role": "temperature-reset-all", onClick: resetTempDefaults, disabled: !tempDefaults }, "恢复全部默认"),
+                h("button", { className: "dshi_btn", type: "button", "data-role": "temperature-reset-all", onClick: resetTempDefaults, disabled: !tempDefaults || !!tempSave?.busy }, "恢复全部默认"),
                 tempDirty ? h("button", {
                   className: "dshi_btn dshi_btnPrimary", type: "button",
                   "data-role": "temperature-save",
-                  disabled: !!(tempSave && tempSave.busy) || !!tempInvalid || !!(tempPreview && tempPreview.loading),
+                  disabled: !!props.readOnly || !!tempSave?.busy || !!tempInvalid || !projected,
                   onClick: saveTemperature
                 }, tempSave && tempSave.busy ? "保存中…" : "保存热度参数") : null),
-              tempPreview && tempPreview.loading ? h("div", { className: "dshi_loading" }, "预览计算中…") : null,
-              tempInvalid
-                ? h("div", { className: "dshi_error", "data-role": "temperature-invalid" },
-                    "参数不合法：" + ((tempInvalid.message) || String(tempInvalid)))
-                : null,
-              tempPreview && tempPreview.data && tempDirty
-                ? h("div", { className: "dshi_tempPreview", "data-role": "temperature-preview" },
-                    h("div", { className: "dshi_cardTitle" }, "预览（不写盘）"),
-                    h("div", { className: "dshi_hint" },
-                      "分级分布（候选）：active " + String(tempPreview.data.candidate && tempPreview.data.candidate.tiers ? tempPreview.data.candidate.tiers.active : 0)
-                      + " · cool " + String(tempPreview.data.candidate && tempPreview.data.candidate.tiers ? tempPreview.data.candidate.tiers.cool : 0)
-                      + " · cold " + String(tempPreview.data.candidate && tempPreview.data.candidate.tiers ? tempPreview.data.candidate.tiers.cold : 0)
-                      + " · frozen " + String(tempPreview.data.candidate && tempPreview.data.candidate.tiers ? tempPreview.data.candidate.tiers.frozen : 0)),
-                    // 0.5-10（债 14e）：服务端跳过告警（已跳过 N 个无法读取的 topic 文件…）
-                    // 必须渲染进预览块——预览少算时用户有权知道。无 warning 不出空节点。
-                    typeof tempPreview.data.warning === "string" && tempPreview.data.warning !== ""
-                      ? h("div", { className: "dshi_warn", "data-role": "temperature-preview-warning" }, "⚠ " + tempPreview.data.warning)
-                      : null,
-                    h("div", { className: "dshi_bgroup", "data-role": "temperature-cooling" },
-                      h("div", { className: "dshi_cardTitle" }, "会冷却（" + tempCooling.length + "）"),
-                      tempCooling.length > 0
-                        ? h("div", { className: "dshi_items" }, tempCooling.map(tempTransitionLine))
-                        : h("div", { className: "dshi_empty" }, "没有专题会因此降温。")),
-                    h("div", { className: "dshi_bgroup", "data-role": "temperature-restoring" },
-                      h("div", { className: "dshi_cardTitle" }, "会恢复（" + tempRestoring.length + "）"),
-                      tempRestoring.length > 0
-                        ? h("div", { className: "dshi_items" }, tempRestoring.map(tempTransitionLine))
-                        : h("div", { className: "dshi_empty" }, "没有专题会因此回升。")),
-                    h("div", { className: "dshi_hint", "data-role": "temperature-l1-delta" },
-                      "L1 字符净变化（预估）：" + (typeof tempPreview.data.l1DeltaChars === "number"
-                        ? (tempPreview.data.l1DeltaChars > 0 ? "+" : "") + String(tempPreview.data.l1DeltaChars)
-                        : "0") + "（正=预计移回 L1，负=预计移出 L1；仅为估算）"))
-                : null,
               tempSave && tempSave.ok ? h("div", { className: "dshi_ok", "data-role": "temperature-saved" }, tempSave.ok) : null,
               tempSave && tempSave.error
                 ? h("div", { className: "dshi_error", "data-role": "temperature-save-error" },
@@ -7179,42 +7729,24 @@ window.__ModuleLoader__.load({
             className: "dshi_btn dshi_btnPrimary", type: "submit",
             disabled: !value || !draft || errorCount > 0
           }, "保存预算")));
-      // 闪回卡片子页：只接线后端已有字段（budgets.spark 5 项），与预算子页共用
-      // 同一份草稿（在哪页改都同步；保存仍在预算子页一次写入）。persona.maxChars
-      // 属 L0，只在预算子页的「人设卡」卡里出现一次（0.5.0 转正去重）。
-      // 越界提示直接复用 budgetDraftFieldErrors 的 spark.* 结果（#989e51），
-      // 阈值与文案只有那一处，不另写一套。
-      var sparkFieldErrors = Object.keys(fieldErrors).filter(function (path) {
-        return path.indexOf("spark.") === 0;
-      });
-      var sparkPageBody = h("div", { className: "dshi_card", "data-role": "settings-spark" },
-        h("div", { className: "dshi_row" },
-          h("span", { className: "dshi_cardTitle" }, "闪回卡片"),
-          h("span", { className: "dshi_titleSub" }, "L2 独立记忆卡；下面每一项都直接影响召回与投递")),
-        h("div", { className: "dshi_hint" },
-          "这些值与「预算」子页共用同一份草稿：在哪页修改都会同步；保存请回「预算」子页一次写入。"),
-        value && draft ? h("div", { className: "dshi_items" },
-          integerField("spark.maxChars"),
-          h("div", { className: "dshi_hint" }, "一轮投递的闪回卡片文本总长超过它就发不出去（超出即改走外置摘要 / 分批）。"),
-          integerField("spark.inlineMaxChars"),
-          h("div", { className: "dshi_hint" }, "卡片正文短于它就整篇投递；长于它只发摘要 + 卡片 id。"),
-          integerField("spark.maxCards"),
-          h("div", { className: "dshi_hint" }, "一轮投递最多带这么多张闪回卡，超出的会被截断，防止刷屏。"),
-          integerField("spark.seedCount"),
-          h("div", { className: "dshi_hint" }, "每轮最多召回的种子素材条数；种子数 + 关联数不得超过单次最多卡片数。"),
-          integerField("spark.linkCount"),
-          h("div", { className: "dshi_hint" }, "每轮最多附带的 1 跳关联条数；种子数 + 关联数不得超过单次最多卡片数。"),
-          h("div", { className: "dshi_hint", "data-role": "spark-pending-backend" },
-            "回看天数等其余闪回卡片设置：待后端提供。"))
-          : h("div", { className: "dshi_loading" }, snapshot && snapshot.status !== "ready" ? "设置命名空间不可用（服务端未注册 shiori 命名空间？）" : "加载中…"),
-        sparkFieldErrors.length > 0
-          ? h("div", { className: "dshi_blockError", "data-role": "spark-field-errors" },
-            "闪回卡片有 " + sparkFieldErrors.length + " 处越界（保存按钮在「预算」页，越界期间不可用）：",
-            sparkFieldErrors.map(function (path) {
-              return h("div", { key: path }, fieldErrors[path]);
-            }))
-          : null);
-      // 显隐表：四个 id 一一对应页面容器；未知 id 已在 settingsPageOf 回落 budget，
+      // 开关单独保存。投递限制与预算页共用草稿。
+      const sparkPageBody = h(fragment, null,
+        h(SparkSwitch, {scope, value, snapshot, setSnapshot, l2:props.l2, readOnly:props.readOnly}),
+        h("div", { className: "dshi_card", "data-role": "settings-spark" },
+          h("span", { className: "dshi_cardTitle" }, "每轮投递限制"),
+          h("div", { className: "dshi_hint" }, "种子数 + 关联数不得超过单次最多卡片数。"),
+          value && draft ? h("div", { className: "dshi_tempGrid", style: fieldGrid, "data-role": Object.keys(fieldErrors).some(k => k.startsWith("spark.")) ? "spark-field-errors" : undefined },
+            ["maxChars","inlineMaxChars","maxCards","seedCount","linkCount"].map(k => integerField("spark." + k)))
+            : h("div", { className: "dshi_loading" }, "正在读取设置…"),
+          Object.keys(fieldErrors).some(k => !k.startsWith("spark.")) &&
+            h("div", { className: "dshi_error" }, "请先修正「预算」页的输入。"),
+          ErrorBox(error),
+          okText && h("div", { className: "dshi_ok" }, okText),
+          h("div", { className: "dshi_row" },
+            h("button", { type:"button", className:"dshi_btn dshi_btnPrimary", onClick:save,
+              disabled: !draftEdits || !!props.readOnly || errorCount > 0 }, "保存预算"),
+            h("span",{className:"dshi_hint"},"同时保存「预算」页的修改，重启 DSH 后生效。"))));
+      // 设置页逐项挂载，未知 id 已在 settingsPageOf 回落 budget，
       // 这里再以 budget 兜底，保证任何输入都不会渲染出空白页。
       var settingsPageStyle = { display: "flex", flexDirection: "column", gap: "12px" };
       var settingsPageNode = function (id, body) {
@@ -7223,24 +7755,32 @@ window.__ModuleLoader__.load({
           body);
       };
       var settingsPageElements = {
+        general: settingsPageNode("general", h(fragment,null,
+          props.toolSurface && h(ToolMode06,{scope,surface:props.toolSurface,readOnly:props.readOnly,setSnapshot,snap:snapshot}),
+          h(SidebarEntryPanel,{dsh:props.dsh,sessionId:props.sessionId}))),
         budget: settingsPageNode("budget", budgetPageBody),
+        auto: settingsPageNode("auto", h(StatusTab, {
+          key: "auto-" + props.sessionId, dsh: props.dsh, sessionId: props.sessionId, view: "auto",
+          readOnly: props.readOnly, refreshStatus: props.refreshStatus, onSessionUnavailable: props.onSessionUnavailable
+        })),
         temp: settingsPageNode("temp", temperatureCard),
         spark: settingsPageNode("spark", sparkPageBody),
         recall: settingsPageNode("recall",
-          h(SemanticRecallPanel, { dsh: props.dsh, sessionId: props.sessionId, scope: scope })),
+          h(fragment,null, props.modern && h(Model06,{scope,readOnly:props.readOnly,runtime:props.runtime}),
+            h(SemanticRecallPanel, { dsh: props.dsh, sessionId: props.sessionId, scope: scope }))),
         // settingsPageNode(id, body) 只收一个 body 节点：多段内容必须包进 fragment，
         // 否则后面的节点会被静默丢掉（这里曾把 StatusTab 整个吞了）。
         danger: settingsPageNode("danger",
           h(fragment, null,
-            h("div", { className: "dshi_hint" }, "这里的操作只动插件自己的记忆数据目录，日常用不到；平铺在这里是因为它本来就该能被找到，而不是藏在整理页的折叠里。"),
-            h(StatusTab, { dsh: props.dsh, sessionId: props.sessionId, view: "danger", onSessionUnavailable: props.onSessionUnavailable }),
+            h("div", { className: "dshi_hint" }, "卸载插件会保留记忆。只有确定不再需要所有人设和记忆时，才使用永久清除。"),
+            h(StatusTab, { dsh: props.dsh, sessionId: props.sessionId, view: "danger", modern:props.modern, readOnly:props.readOnly, onSessionUnavailable: props.onSessionUnavailable }),
             // #0cf9c4 / 0.5.2：侧边栏入口开关（非破坏性，放在危险卡之后渲染——
             // 它自带 hooks，插在 StatusTab 之前会平移后者的 state 下标）。
-            h(SidebarEntryPanel, { dsh: props.dsh, sessionId: props.sessionId })))
+            !props.modern && h(SidebarEntryPanel, { dsh: props.dsh, sessionId: props.sessionId })))
       };
       return h(fragment, null,
         h("div", { className: "dshi_settingsSeg", "data-role": "settings-seg" },
-          SETTINGS_SUBPAGE_IDS.map(settingsTabButton)),
+          SETTINGS_SUBPAGE_IDS.filter(id => (id !== "auto" || props.continuous) && (id !== "general" || props.modern)).map(settingsTabButton)),
         settingsPageElements[settingsPage] || settingsPageElements.budget);
     }
 
@@ -7593,7 +8133,7 @@ window.__ModuleLoader__.load({
                 pageBar(pageData.page, pageData.totalPages, setNeverHitPage, false, FLASHBACK_PAGE_SIZE));
             })() : h("div", { className: "dshi_empty" },
               nodes.length === 0
-                ? "当前 scope 还没有 active 卡片：先用 spark_save 保存几张带触发词的卡片，再来看看命中情况。"
+                ? props.modern ? "暂无活跃闪回，保存卡片后可在这里查看命中情况。" : "当前 scope 还没有 active 卡片：先用 spark_save 保存几张带触发词的卡片，再来看看命中情况。"
                 : "所有卡片都命中过至少一次投递包。")),
           h("div", { className: "dshi_bgroup", "data-role": "flashback-hits" },
             h("div", { className: "dshi_cardTitle" }, "最近命中（" + hitList.length + " 张）"),
@@ -7664,7 +8204,7 @@ window.__ModuleLoader__.load({
       var loadErrorState = useState(null);
       var loadError = loadErrorState[0];
       var setLoadError = loadErrorState[1];
-      var editKindState = useState("l0");
+      var editKindState = useState(props.kind || "l0");
       var editKind = editKindState[0];
       var setEditKind = editKindState[1];
       var draftsState = useState({});
@@ -7785,7 +8325,7 @@ window.__ModuleLoader__.load({
       var personas = personaOptionsFrom(status);
       var personaEditOptions = personaSelectValues(personas, statusScope);
       var occupancy = status && status.occupancy && typeof status.occupancy === "object" ? status.occupancy : null;
-      var indexStats = l1 ? soulIndexStats(l1.text) : null;
+      var indexStats = !props.modern && l1 ? soulIndexStats(l1.text) : null;
       var revisionText = l1 && l1.revision ? shortRev(l1.revision) : "";
       var conflict = saveError && saveError.code === "REVISION_CONFLICT";
       // 13-5：「正在编辑」换卡——走壳层 props.onSwitchPersona（personaWrite 链路，
@@ -7855,7 +8395,9 @@ window.__ModuleLoader__.load({
           switchBusy ? h("div", { className: "dshi_hint", "data-role": "soul-edit-persona-busy" }, "正在切换人设卡…") : null,
           switchOk ? h("div", { className: "dshi_ok", "data-role": "soul-edit-persona-ok" }, switchOk) : null,
           switchError ? ErrorBox(switchError) : null,
-          h("div", { className: "dshi_hint" }, editKind === "l0"
+          h("div", { className: "dshi_hint" }, props.modern
+            ? (editKind === "l0" ? "每轮对话都会带上这张人设卡，单独计算容量。" : "核心记忆和专题目录共用容量。保存冲突时会保留草稿。")
+            : editKind === "l0"
             ? "人设卡（L0）：整段注入每次对话，不计入记忆核心水位。"
             : "核心记忆（L1）：计水位；保存带 revision 校验，别处先改会提示冲突并保留草稿。"),
           h("textarea", {
@@ -7887,12 +8429,25 @@ window.__ModuleLoader__.load({
           saveOk ? h("div", { className: "dshi_ok", "data-role": "soul-save-ok" }, saveOk) : null,
           saveError ? ErrorBox(saveError) : null,
           conflict ? h("div", { className: "dshi_conflict", "data-role": "soul-conflict" },
-            "记忆已在别处更新：你的草稿仍保留在编辑框里；点下方「刷新」取回最新版本后再保存。") : null),
-        // 卡③ 每轮注入的顺序（数字来自 DTO，取不到写 —）
-        h("div", { className: "dshi_card", "data-role": "soul-order-card" },
+            "记忆已在别处更新。草稿已保留，请刷新后对比改动再保存。") : null,
+          props.modern && (conflict || loadError) ? btn06("刷新", load) : null),
+        // 旧服务仍使用合并页。新版编辑器不挂载常驻内容说明卡。
+        props.modern ? null : h("div", { className: "dshi_card", "data-role": "soul-order-card" },
           h("div", { className: "dshi_row" },
             h("span", { className: "dshi_cardTitle" }, "每轮注入的顺序"),
             h("button", { className: "dshi_btn", onClick: load }, "刷新")),
+          l1 && l1.lastAssembly ? h("div", { className: "dshi_hint", "data-role": "index-assembly" },
+            "本会话最近一次装配 · " + ({
+              current: "使用当时的目录", fallback: "超限，沿用上次有效内容", overridden: "宿主完整提示词覆盖",
+              placeholder: "超限，只有修复提示", unavailable: "未完成", unknown: "暂无记录"
+            })[l1.lastAssembly] + "。装配结果不代表模型已收到。") : null,
+          l1 && Array.isArray(l1.indexDiagnostics) ? l1.indexDiagnostics.map(function (d, i) {
+            return h("div", { className: "dshi_hint", key: i }, d.group + " · "
+              + (d.reason === "missing-summary" ? "补充分组简介后可申请折叠" :
+                 d.reason === "invalid-label" ? "请检查分组标识与名称，名称应为单行" :
+                 d.reason === "key-conflict" ? "与专题标识冲突，请迁移至其他组" : "分组不存在，请重新指定分组")
+              + "。活跃专题仍可直读。");
+          }) : null,
           h("div", { className: "dshi_hint" }, "只读说明：下面五个数字来自 getStatus occupancy 与 getMemoryView，取不到就显示「—」，不做本地推算。"),
           h("div", { className: "dshi_items" },
             h("div", { className: "dshi_item", "data-role": "soul-order-1" },
@@ -7900,7 +8455,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "dshi_item", "data-role": "soul-order-2" },
               h("span", null, "2 核心记忆（" + soulCharText(occupancy ? occupancy.l1Chars : undefined) + " 字，计水位）")),
             h("div", { className: "dshi_item", "data-role": "soul-order-3" },
-              h("span", null, "3 专题索引（" + (indexStats ? String(indexStats.lines) : "—") + " 行 " + (indexStats ? String(indexStats.chars) : "—") + " 字，超硬水位从尾部截断）")),
+              h("span", null, "3 专题索引（" + (indexStats ? String(indexStats.lines) : "—") + " 行 " + (indexStats ? String(indexStats.chars) : "—") + " 字，超过上限时不截断）")),
             h("div", { className: "dshi_item", "data-role": "soul-order-4" },
               h("span", null, "4 冷专题提示（一行）")),
             h("div", { className: "dshi_item", "data-role": "soul-order-5" },
@@ -8497,7 +9052,7 @@ window.__ModuleLoader__.load({
               pageBar(neverPageData.page, neverPageData.totalPages, setNeverPage, false))
             : h("div", { className: "dshi_empty" },
               coverage.length === 0
-                ? "当前 scope 没有 active 卡片：先用 spark_save 保存几张卡，运行一段时间后再来体检。"
+                ? props.modern ? "暂无活跃闪回，保存卡片后可在这里查看投递情况。" : "当前 scope 没有 active 卡片：先用 spark_save 保存几张卡，运行一段时间后再来体检。"
                 : "窗口内每张卡都至少投出过一次。")),
           h("div", { className: "dshi_bgroup" },
             h("div", { className: "dshi_cardTitle" }, "高频投递但低使用（" + lowUse.length + " 张）"),
@@ -8542,7 +9097,7 @@ window.__ModuleLoader__.load({
     // 旧 id → 新 id 别名：既有用例/深链挂载 status / memory / graph 时仍渲染对应
     // 合并页（不发死路由、不出现灰 tab）。别名只影响渲染与高亮判定，tab 状态本身
     // 保留用户/测试传入的原值。
-    var TAB_ALIASES = { status: "overview", memory: "topics", graph: "flashbacks" };
+    var TAB_ALIASES = { status: "overview", memory: "topics", groups:"topics", "candidates/groups":"topics", "soul/core":"core", graph: "flashbacks" };
     function resolveTabId(id) {
       var raw = String(id == null ? "" : id);
       return Object.prototype.hasOwnProperty.call(TAB_ALIASES, raw) ? TAB_ALIASES[raw] : raw;
@@ -8642,6 +9197,2581 @@ window.__ModuleLoader__.load({
 
     // 各数据页置灰提示（按钮 disabled + 页内一行黄字说明原因）。
     var READONLY_HINT_TEXT = "另一实例正在写入，当前只读：写操作已停用，恢复后可再次编辑。";
+
+    // 0.6 面板。旧宿主没有目录能力时仍走原面板，不向模型增加工具。
+    const sections06 = [
+      ["overview", "概览", "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"],
+      ["soul", "人设卡", "M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21a8 8 0 0 1 16 0", "记忆管理"],
+      ["core", "核心记忆", "M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"],
+      ["topics", "专题记忆", "M5 3h14v18l-7-5-7 5z"],
+      ["flashbacks", "闪回图谱", "M14 2 4 14h7l-1 8 10-13h-7z"],
+      ["candidates", "整理建议", "M10 4q0 9 8 9-8 0-8 9 0-9-8-9 8 0 8-9 M19 2v6m-3-3h6", "记忆维护"],
+      ["archive", "已归档", "M3 4h18v5H3z M5 9v11h14V9 M10 13h4"],
+      ["timeline", "最近变更", "M3 4v6h6 M3 10a9 9 0 1 1 1 7 M12 7v6l4 2", "活动与诊断"],
+      ["delivery", "召回诊断", "M2 12h5l3-9 4 18 3-9h5"],
+      [
+        "budgets",
+        "设置",
+        "M3 6h6m4 0h8 M3 12h12m4 0h2 M3 18h3m4 0h11 M9 4h4v4H9z M15 10h4v4h-4z M6 16h4v4H6z",
+        " ",
+      ],
+    ];
+    function icon06(path) {
+      return h(
+        "svg",
+        {
+          "aria-hidden": true,
+          width: 17,
+          height: 17,
+          viewBox: "0 0 24 24",
+          fill: "none",
+          stroke: "currentColor",
+          strokeWidth: 1.65,
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+        },
+        h("path", { d: path }),
+      );
+    }
+    const el06 = (cls, ...children) => h("div", { className: "si-" + cls }, ...children);
+    const btn06 = (label, click, cls = "", props = {}) =>
+      h("button", { type: "button", className: "si-btn " + cls, onClick: click, ...props }, label);
+    const option06 = (value, label) => h("option", { key: value, value }, label);
+    const fmt06 = n => Number(n || 0).toLocaleString("en-US");
+    // 定稿中的小图是入口标志。卡片数量来自本卡的簇概览，图上的圆点不代表实际记忆。
+    function MiniGraph06() {
+      return h("svg", { className: "si-mini", "aria-hidden": true, width: 69, height: 37, viewBox: "0 0 69 37" },
+        h("path", { d: "M9 11 31 20 50 6M31 20 15 30M31 20 60 27", stroke: "currentColor", fill: "none", strokeWidth: 1.6 }),
+        h("circle", { cx: 31, cy: 20, r: 6, fill: "var(--accent)" }),
+        h("circle", { cx: 9, cy: 11, r: 4, fill: "#4584e7" }),
+        h("circle", { cx: 15, cy: 30, r: 3.5, fill: "var(--good)" }),
+        h("circle", { cx: 50, cy: 6, r: 4.5, fill: "#9562e2" }),
+        h("circle", { cx: 60, cy: 27, r: 4, fill: "#4584e7" }));
+    }
+
+    function Home06({ status, go, library, dsh, sessionId, preview }) {
+      const [cards, setCards] = useState(null);
+      const enabled = status.capabilities.l2;
+      useEffect(() => {
+        setCards(null);
+        if (!enabled) return;
+        let active = true;
+        dsh.call("getGraph", sessionId, { level: 1 }).then(graph => {
+          if (active && graph?.scope === status.scope && Number.isInteger(graph.total)) setCards(graph.total);
+        }).catch(() => {}); // 统计不可用时仍可进入图谱。
+        return () => { active = false; };
+      }, [sessionId, status.scope, enabled]);
+      const pending = library?.review?.items?.filter(i => !i.ignored).length;
+      const sparkText = !enabled ? "闪回已关闭" : cards === null ? "" : fmt06(cards) + " 张卡片";
+      const caption = (title, text) => h("span", { className: "si-caption" },
+        h("strong", null, title), h("small", null, text));
+      const arrow = () => h("span", { className: "si-arrow", "aria-hidden": true }, "›");
+      const o = status.occupancy || {},
+        soft = status.diagnostics.coreSoftAt;
+      function gauge(title, n, max, tab, threshold) {
+        const p = max ? (n / max) * 100 : 0,
+          warn = n >= threshold;
+        return el06(
+          "gauge",
+          el06(
+            "line",
+            h("strong", null, title),
+            h("small", { className: warn ? "si-warn" : "si-good" }, warn ? "建议整理" : "正常"),
+            el06("space"),
+            fmt06(n) + " / " + fmt06(max),
+            h("b", null, p.toFixed(1) + "%"),
+          ),
+          el06(
+            "meter",
+            h("i", { style: { width: Math.min(100, p) + "%", background: warn ? "#ea7113" : "#0ba77e" } }),
+            threshold < max && h("em", { style: { left: (threshold / max) * 100 + "%" } }),
+          ),
+          el06(
+            "line",
+            h("small", null, tab === "soul" ? "独立额度 · 不占核心空间" : "含专题目录 · 软水位 " + fmt06(soft)),
+            el06("space"),
+            btn06("查看 ›", () => go(tab), "link"),
+          ),
+        );
+      }
+      const features = [
+        ["l2", "闪回记忆", 4],
+        ["organize", "候选整理", 5],
+        ["forgetting", "遗忘归档", 6],
+        ["semantic", "语义召回", 8],
+        ["tools", "记忆工具", 2],
+        ["sections", "分区写入", 3],
+      ];
+      const active = features.filter(([k]) => status.capabilities[k]).length;
+      return el06(
+        "home",
+        el06(
+          "title",
+          h("h2", null, "概览"),
+          el06("space"),
+          h("small", { className: "si-good" }, status.diagnostics.readonly?.writable === false ? "只读" : "运行中"),
+        ),
+        el06(
+          "ribbon",
+          h("span", null, preview ? "预览人设" : "当前人设"),
+          h("strong", null, status.scope || "global"),
+          h("i"),
+          h("i"),
+          h("i"),
+        ),
+        el06(
+          "paper",
+          el06("line", h("h3", null, "记忆水位"), el06("space"), h("small", null, "按 UTF-16 计数")),
+          el06(
+            "gauges",
+            gauge("人设卡", o.l0Chars, o.l0Budget, "soul", o.l0Budget),
+            gauge("核心记忆", o.l1Chars, o.l1HardCap, "core", soft),
+          ),
+        ),
+        el06(
+          "paper",
+          el06(
+            "line",
+            h("h3", null, "功能状态"),
+            h("small", null, "已启用 " + active + " / 6"),
+            el06("space"),
+            btn06("管理功能 ›", () => go("budgets"), "link"),
+          ),
+          el06(
+            "features",
+            features.map(([k, label, i]) =>
+              h(
+                ["semantic","l2","forgetting","tools"].includes(k) ? "button" : "div",
+                { key: k, className: status.capabilities[k] ? "si-feature on" : "si-feature",
+                  onClick: ["semantic","l2","forgetting","tools"].includes(k) ? ()=>go("budgets",({semantic:"recall",l2:"spark",forgetting:"auto",tools:"general"})[k]) : undefined },
+                icon06(sections06[i][2]),
+                label,
+                el06("space"),
+                h("small", null, status.capabilities[k] ? "开启" : "关闭"),
+              ),
+            ),
+          ),
+        ),
+        el06(
+          "shortcuts",
+          btn06(h(fragment, null,
+            icon06(sections06[4][2]),
+            caption("闪回图谱", [status.scope, sparkText].filter(Boolean).join(" · ")),
+            h(MiniGraph06), arrow()),
+            () => go("flashbacks"), "si-jump", { "data-role": "home-graph" }),
+          el06("topic-jump",
+            btn06(h(fragment, null, icon06(sections06[3][2]),
+              caption("专题记忆", library ? "当前可见 · " + fmt06(library.topics.filter(t => !t.archived).length) + " 篇" : "查看专题")),
+              () => go("topics"), "jump-main", { "data-role": "home-topics" }),
+            status.diagnostics.suggestionsVersion && btn06(h(fragment, null, icon06(sections06[5][2]),
+              pending ? fmt06(pending) + " 条建议" : "整理建议"),
+              () => go("candidates"), "suggest", { "data-role": "home-suggestions" }),
+            arrow()),
+        ),
+      );
+    }
+
+    function Archived06({ call, scope, focus }) {
+      const [list, setList] = useState(null),
+        [id, setId] = useState(""),
+        [detail, setDetail] = useState(null);
+      const [error, setError] = useState(""),
+        [q, setQ] = useState("");
+      useEffect(() => {
+        let live = true;
+        call("getMemoryView", { archivedSparks: true })
+          .then(v => {
+            if (v.scope !== scope) throw Error("人设已变化，请刷新。");
+            if (live) setList(v.archivedSparks);
+          })
+          .catch(e => {
+            if (live) setError(e.message);
+          });
+        return () => {
+          live = false;
+        };
+      }, [scope]);
+      useEffect(() => {
+        if (focus?.type === "spark") setId(focus.id);
+      }, [focus?.seq]);
+      useEffect(() => {
+        if (!id) return;
+        let live = true;
+        setDetail(null);
+        setError("");
+        call("executeTool", { name: "spark_read", args: { id } })
+          .then(card => {
+            if (card.scope !== scope || card.state !== "archived") throw Error("该卡片已变化，请重新查找。");
+            if (live) setDetail(card);
+          })
+          .catch(e => {
+            if (live) setError(e.message);
+          });
+        return () => {
+          live = false;
+        };
+      }, [id]);
+      if (!list?.length && !id && !error) return null;
+      return el06(
+        "paper",
+        el06("line", h("h3", null, "已归档闪回"), h("small", null, "仅供查看 · 当前版本不支持恢复")),
+        error && el06("warn", error),
+        list?.length > 0 &&
+          h(
+            "details",
+            null,
+            h("summary", null, "查看 " + list.length + " 张卡片"),
+            h("input", { placeholder: "筛选已归档闪回", value: q, onChange: e => setQ(e.target.value) }),
+            list
+              .filter(s => (s.title + " " + s.summary).toLowerCase().includes(q.trim().toLowerCase()))
+              .map(s => btn06(s.title, () => setId(s.id), "link", { key: s.id })),
+          ),
+        id &&
+          h(
+            Dialog06,
+            { title: detail?.title || "已归档闪回", close: () => setId("") },
+            error || (detail ? h("pre", { className: "si-body" }, detail.content) : "读取中…"),
+          ),
+      );
+    }
+
+    const toolLabels06 = {full:"完整",standard:"标准",lite:"轻量"};
+    function ToolMode06({scope, surface, readOnly, setSnapshot, snap}) {
+      const [draft, choose] = useState(null), [busy,setBusy] = useState(false), [error,setError] = useState("");
+      if (!surface || surface.degraded) return null;
+      const saved = snap?.value?.toolMode ?? surface.mode;
+      const selected = draft || saved, profiles = surface.profiles;
+      const costs = profiles[selected], base = profiles.full.json;
+      const save = async () => {
+        if (readOnly || busy || !draft || draft === saved) return;
+        setBusy(true);
+        setError("");
+        try {
+          const result = await scope.mutate([{op:"set",path:["toolMode"],value:draft}],snap.revision);
+          const next = scope.getSnapshot();
+          setSnapshot(next);
+          if (result === false || next?.status !== "ready" || next.value?.toolMode !== draft)
+            throw Error("请重新打开设置核对所选模式。");
+          choose(null);
+        } catch (e) { setError("未能确认保存。" + e.message); }
+        finally { setBusy(false); }
+      };
+      return h("div",{className:"si-paper","data-role":"tool-mode"},
+        el06("line",h("h3",null,"模型工具"),el06("space"),h("small",null,
+          "运行中 · " + toolLabels06[surface.mode] + " · " + profiles[surface.mode].count + " 个")),
+        h("small",null,"只调整模型可用的工具。记忆面板保留全部管理能力，三档都提醒助手主动记录长期记忆。"),
+        h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,210px),1fr))",gap:12}},
+          ["full","standard","lite"].map(key=>{
+            const item = profiles[key], active = selected === key;
+            return h("button",{type:"button",key,"data-role":"tool-mode-"+key,"aria-pressed":active,
+              className:"si-btn", disabled:busy, onClick:()=>{choose(key);setError("");},
+              style:{display:"block",textAlign:"left",whiteSpace:"normal",padding:14,
+                borderColor:active?"var(--accent)":undefined,background:active?"var(--hover)":undefined}},
+              el06("line",h("strong",null,toolLabels06[key] + " · " + item.count + " 个"),
+                key==="standard" && h("small",{className:"si-good"},"推荐")),
+              el06("meter",h("i",{style:{width:item.json/base*100+"%"}})),
+              h("small",null,fmt06(item.json)+" 字符 · "+(key==="full"?"全部工具":"减少 "+((1-item.json/base)*100).toFixed(1)+"%")));
+          })),
+        h("div",null,({
+          full:"保留全部工具，适合依赖原工具名称的工作流。",
+          standard:"保留人设、核心、专题和闪回的日常读写。分组、连线、图谱和反馈通过面板管理。",
+          lite:"在标准模式基础上，人设编辑和闪回归档也交给你在面板操作。"
+        })[selected]),
+        h("small",null,"工具说明 "+fmt06(costs.top)+" 字符 · 参数说明 "+fmt06(costs.params)+" 字符。上图统计名称、说明和输入格式的 JSON 长度，不含宿主包装，不计入核心水位。"),
+        saved!==surface.mode && el06("warn","已保存「"+toolLabels06[saved]+"」。重启 DSH 后生效，当前仍使用「"+toolLabels06[surface.mode]+"」。"),
+        error && el06("warn",error),
+        el06("line",btn06(busy?"保存中…":"保存工具模式",save,"primary",{
+          disabled:busy || readOnly || selected===saved || snap?.status!=="ready" || !scope?.mutate}),
+          h("small",null,"重启 DSH 后生效，适用于所有工作区。")));
+    }
+
+    function Health06({ status, call }) {
+      const [view, setView] = useState(null),
+        [error, setError] = useState("");
+      useEffect(() => {
+        let live = true;
+        call("getMemoryView", {})
+          .then(v => {
+            if (live && v.scope === status.scope) setView(v);
+          })
+          .catch(e => {
+            if (live) setError(e.message);
+          });
+        return () => {
+          live = false;
+        };
+      }, [status.scope]);
+      const d = status.diagnostics,
+        semantic = d.semantic;
+      const labels = {
+        current: "使用当时的目录",
+        fallback: "沿用上次有效内容",
+        overridden: "宿主完整提示词覆盖",
+        placeholder: "超限，仅有修复提示",
+        unavailable: "未完成",
+        unknown: "暂无记录",
+      };
+      return el06(
+        "paper",
+        el06(
+          "line",
+          h("h3", null, "系统诊断"),
+          h("small", null, d.started ? "服务已就绪" : "尚未就绪"),
+          h("small", null, d.readonly?.writable === false ? "只读" : "可写"),
+        ),
+        error && el06("warn", error),
+        view &&
+          el06(
+            "line",
+            "最近装配",
+            labels[view.l1.lastAssembly] || view.l1.lastAssembly || "暂无记录",
+            h("small", null, "装配结果不代表已投递"),
+          ),
+        view?.l1.indexDiagnostics?.map((v, i) => h("small", { key: i }, v.message || v.code || String(v))),
+        el06(
+          "line",
+          "语义召回",
+          !semantic?.enabled
+            ? "未启用"
+            : semantic.lastError
+              ? "处理失败"
+              : !semantic.modelInstalled
+                ? "缺少模型"
+                : !semantic.ready
+                  ? "模型尚未就绪"
+                  : "已就绪",
+          semantic?.enabled &&
+            h("small", null, semantic.model + " · " + (semantic.vectors ?? "未知") + " 条向量"),
+        ),
+        h(
+          "details",
+          null,
+          h("summary", null, "存储位置与写入权"),
+          el06(
+            "stack",
+            "记忆目录 · " + (d.dataRoot || "未配置"),
+            "运行记录 · " + (d.stateRoot || "未配置"),
+            d.readonly?.writable === false && readonlyBannerText(d.readonly),
+          ),
+        ),
+      );
+    }
+
+    function Model06({ scope, readOnly, runtime }) {
+      const snap = scope?.getSnapshot?.(),
+        cfg = snap?.value?.semantic;
+      const [draft, setDraft] = useState(null),
+        [notice, setNotice] = useState(""),
+        [busy, setBusy] = useState(false);
+      if (!cfg || snap.status !== "ready") return el06("warn", "暂时无法读取语义召回设置。");
+      const presets = [
+        ["Small · 标准", "Xenova/bge-small-zh-v1.5", 512, "fp32"],
+        ["Small · 轻量", "Xenova/bge-small-zh-v1.5", 512, "q8"],
+        ["Base · 量化", "Xenova/bge-base-zh-v1.5", 768, "q8"],
+        ["M3 · 多语言", "Xenova/bge-m3", 1024, "q8"],
+      ];
+      const v = draft || { ...cfg.local, provider: cfg.provider, revision: snap.revision };
+      const index = presets.findIndex(
+        ([, model, dims, dtype]) => model === v.model && dims === v.dims && dtype === v.dtype,
+      );
+      const save = async () => {
+        if (!draft || busy) return;
+        setBusy(true);
+        setNotice("");
+        try {
+          const local = { ...cfg.local, model: v.model, dims: v.dims, dtype: v.dtype };
+          const saved = await scope.mutate(
+            [{ op: "set", path: ["semantic"], value: { ...cfg, provider: v.provider, local } }],
+            v.revision,
+          );
+          if (saved !== true) return setNotice("召回设置未保存，请刷新配置后重试。");
+          setNotice("已保存。重启 DSH 后可下载所选模型并重建向量。");
+          setDraft(null);
+        } catch (e) {
+          setNotice(e.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+      const pending =
+        runtime &&
+        (runtime.provider !== cfg.provider || ["model", "dtype", "dims"].some(k => runtime[k] !== cfg.local[k]));
+      return el06(
+        "paper",
+        h("h3", null, "语义召回"),
+        el06(
+          "line",
+          h(
+            "label",
+            null,
+            "使用方式 ",
+            h(
+              "select",
+              {
+                value: v.provider,
+                disabled: busy || readOnly,
+                onChange: e => setDraft({ ...v, provider: e.target.value }),
+              },
+              option06("none", "关闭"),
+              option06("local", "本地模型"),
+              (cfg.provider === "api" || cfg.api?.endpoint) && option06("api", "已有接口配置"),
+            ),
+          ),
+          h(
+            "label",
+            null,
+            "向量模型 ",
+            h(
+              "select",
+              {
+                value: index,
+                disabled: busy || readOnly,
+                onChange: e => {
+                  const [, model, dims, dtype] = presets[Number(e.target.value)];
+                  setDraft({ ...v, model, dims, dtype });
+                },
+              },
+              index === -1 && option06(-1, v.model + " · " + v.dtype),
+              presets.map(([name, , dims, dtype], i) => option06(i, name + " · " + dims + " 维 / " + dtype)),
+            ),
+          ),
+          btn06("保存召回设置", save, "primary", { disabled: busy || readOnly || !draft }),
+        ),
+        h("small", null, "当前运行时采用平均池化。切换模型后需要重启并重建索引。模型越大，通常占用的内存越多。"),
+        (notice || pending) && el06("info", notice || "新设置将在重启 DSH 后生效。下方显示正在运行的配置。"),
+      );
+    }
+
+    // 选卡只改变面板。仅保存默认卡或确认对话绑定时写宿主配置。
+    function Cards06({ p, cards, shown, pick, editor, disabled, afterWrite, children }) {
+      const [dialog, setDialog] = useState(null);
+      const [name, setName] = useState(""),
+        [body, setBody] = useState("");
+      const [target, setTarget] = useState(""),
+        [choice, setChoice] = useState("");
+      const [error, setError] = useState(""),
+        [pending, setPending] = useState(false);
+      const scope = p.dsh.configScope?.(),
+        snap = scope?.getSnapshot?.();
+      const cfg = snap?.status === "ready" ? snap.value : null;
+      const path = normalizeWorkspaceKey(p.workspaceTargetPath);
+      const mapped = cfg?.sessionPersonas?.find(s => s.sessionId === p.sessionId);
+      const spaces = cfg?.workspacePersonas || [];
+      const exact = spaces.find(s => normalizeWorkspaceKey(s.workspace) === path);
+      const inherited = spaces
+        .filter(s => isWorkspacePrefix(normalizeWorkspaceKey(s.workspace), path))
+        .sort((a, b) => b.workspace.length - a.workspace.length)[0];
+      const fallback = exact || inherited;
+      const base = (fallback ? fallback.persona : cfg?.defaultPersona) || "global";
+      const lock = disabled || pending || p.readOnly;
+      const open = type => {
+        setName("");
+        setBody(type === "copy" ? editor?.l0.text || "" : "");
+        setError("");
+        setDialog({ type, snap, destination: shown.name });
+        setTarget(path ? "workspace" : "all");
+        setChoice(path ? (exact ? exact.persona || "global" : "") : cfg?.defaultPersona || "global");
+      };
+      const close = () => {
+        if (!pending) setDialog(null);
+      };
+      const save = async () => {
+        if (lock) return;
+        setPending(true);
+        setError("");
+        const type = dialog.type,
+          fresh = type === "new" || type === "copy";
+        try {
+          if (fresh) {
+            if (!name.trim() || !body.trim()) throw Error("请填写卡名和人设正文。");
+            await p.dsh.call("executeTool", p.sessionId, {
+              name: "soul_update",
+              createCard: name.trim(),
+              args: { content: body, expectedRevision: null },
+            });
+          } else {
+            const before = dialog.snap,
+              values = before.value;
+            const patch = async (key, value) => {
+              const saved = await scope.mutate([{ op: "set", path: [key], value }], before.revision);
+              if (saved !== true) throw Error("人设设置未保存，请重新打开确认框并核对配置。");
+            };
+            const persona = value => (value === "global" ? null : value);
+            if (type === "defaults") {
+              if (target === "all") await patch("defaultPersona", persona(choice));
+              else {
+                const next = (values.workspacePersonas || []).filter(
+                  s => normalizeWorkspaceKey(s.workspace) !== path,
+                );
+                if (choice) next.push({ workspace: p.workspaceTargetPath, persona: persona(choice) });
+                await patch("workspacePersonas", next);
+              }
+            } else {
+              const next = (values.sessionPersonas || []).filter(s => s.sessionId !== p.sessionId);
+              if (type === "apply") next.push({ sessionId: p.sessionId, persona: persona(dialog.destination) });
+              await patch("sessionPersonas", next);
+            }
+          }
+          setDialog(null);
+          await afterWrite(
+            fresh ? "已创建人设卡，尚未应用到对话。" : "已保存，下一轮对话生效。",
+            fresh ? name.trim() : null,
+          );
+        } catch (e) {
+          setError(e.message || "保存失败，请刷新后重试");
+        } finally {
+          setPending(false);
+        }
+      };
+      const options = [...new Set([...cards.map(c => c.name), base, cfg?.defaultPersona].filter(Boolean))];
+      const type = dialog?.type;
+      const session = p.sessions.find(s => s.sessionId === p.sessionId);
+      return el06(
+        "persona",
+        el06(
+          "line",
+          h("h2", null, "人设卡"),
+          el06("space"),
+          btn06("复制人设", () => open("copy"), "", { disabled: lock || !editor?.l0.text }),
+          btn06("新建人设卡", () => open("new"), "primary", { disabled: lock }),
+        ),
+        el06(
+          "decks",
+          el06(
+            "paper si-library",
+            h("h3", null, "我的人设卡"),
+            cards.map(c =>
+              btn06(
+                h(
+                  fragment,
+                  null,
+                  h("b", { className: "si-initial" }, Array.from(c.name)[0].toUpperCase()),
+                  h(
+                    "span",
+                    null,
+                    c.name,
+                    h(
+                      "small",
+                      null,
+                      [c.name === p.scope && "对话使用", c.name === base && "默认"].filter(Boolean).join(" · "),
+                    ),
+                  ),
+                ),
+                () => pick(c.name),
+                "deck",
+                { key: c.ref, "aria-pressed": shown.name === c.name },
+              ),
+            ),
+            h("small", null, "选卡只预览，人设、核心和闪回会一起切换。保存修改会写入选中的卡。"),
+          ),
+          el06(
+            "stack",
+            el06(
+              "paper",
+              el06(
+                "line",
+                h("h3", null, path ? "工作区默认人设" : "默认人设"),
+                h("strong", null, cfg ? base : "暂不可用"),
+                path && !exact && h("small", null, inherited ? "继承上级工作区" : "跟随全局"),
+                el06("space"),
+                btn06("设置默认人设", () => open("defaults"), "", { disabled: lock || !cfg }),
+              ),
+              h(
+                "div",
+                {
+                  className: "si-session",
+                  onChangeCapture: e => {
+                    if (disabled && !window.confirm("切换对话会放弃未保存的修改，继续吗？")) e.stopPropagation();
+                  },
+                },
+                p.sessionControl,
+                mapped && btn06("恢复默认", () => open("clear"), "", { disabled: lock }),
+                btn06(
+                  shown.name === p.scope ? "设为专属" : "使用 " + shown.name,
+                  () => open("apply"),
+                  "primary",
+                  { disabled: lock || !cfg || (!!mapped && shown.name === p.scope) },
+                ),
+              ),
+              h("small", null, "对话使用 " + p.scope + (mapped ? " · 对话专属" : " · 跟随默认")),
+            ),
+            children,
+          ),
+        ),
+        dialog &&
+          h(
+            Dialog06,
+            {
+              title: {
+                new: "新建人设卡",
+                copy: "复制人设",
+                apply: "切换对话人设",
+                clear: "恢复默认人设",
+                defaults: "设置默认人设",
+              }[type],
+              close,
+            },
+            type === "new" || type === "copy"
+              ? h(
+                  fragment,
+                  null,
+                  h(
+                    "label",
+                    null,
+                    "卡名",
+                    h("input", {
+                      value: name,
+                      onChange: e => setName(e.target.value),
+                      maxLength: 128,
+                      autoFocus: true,
+                    }),
+                  ),
+                  h(
+                    "label",
+                    null,
+                    "人设正文",
+                    h("textarea", { value: body, rows: 9, onChange: e => setBody(e.target.value) }),
+                  ),
+                  h("small", null, "只创建人设正文，不复制记忆，也不会自动应用到对话。"),
+                )
+              : type === "defaults"
+                ? h(
+                    fragment,
+                    null,
+                    h(
+                      "label",
+                      null,
+                      "使用范围",
+                      h(
+                        "select",
+                        {
+                          value: target,
+                          onChange: e => {
+                            setTarget(e.target.value);
+                            setChoice(
+                              e.target.value === "all"
+                                ? cfg.defaultPersona || "global"
+                                : exact
+                                  ? exact.persona || "global"
+                                  : "",
+                            );
+                          },
+                        },
+                        path && option06("workspace", "仅当前工作区"),
+                        option06("all", "所有工作区的后备默认卡"),
+                      ),
+                    ),
+                    h(
+                      "label",
+                      null,
+                      "默认人设",
+                      h(
+                        "select",
+                        { value: choice, onChange: e => setChoice(e.target.value) },
+                        target === "workspace" && option06("", "跟随上级或全局"),
+                        options.map(v => option06(v, v)),
+                      ),
+                    ),
+                    h("small", null, "仅影响跟随默认的对话。生效卡变化时，下一轮会重建上下文缓存。"),
+                  )
+                : h(
+                    fragment,
+                    null,
+                    h("strong", null, session?.title || p.sessionId),
+                    el06("info", p.scope + " → " + (type === "clear" ? "跟随默认" : dialog.destination)),
+                    h("p", null, "下一轮使用目标卡的人设、核心和闪回。原有记忆保留，换卡会重建上下文缓存。"),
+                  ),
+            error && el06("warn", error),
+            btn06(
+              pending
+                ? "保存中…"
+                : {
+                    new: "创建人设卡",
+                    copy: "创建人设卡",
+                    defaults: "保存默认人设",
+                    apply: "确认应用",
+                    clear: "确认恢复默认",
+                  }[type],
+              save,
+              "primary",
+              { disabled: lock },
+            ),
+          ),
+      );
+    }
+
+    function Editor06({ layer, view, shown, dirty, setChanged, readOnly, call, afterWrite, refresh }) {
+      const [draft, setDraft] = useState(null),
+        [diff, setDiff] = useState(false);
+      const [error, setError] = useState(""),
+        [pending, setPending] = useState(false);
+      const [rejected, setRejected] = useState(null);
+      const core = layer === "l1",
+        data = view?.[layer];
+      const original = (core ? data?.body : data?.text) || "",
+        text = draft ?? original;
+      const changed = text !== original;
+      const conflicted = rejected !== null && rejected.revision === data?.revision;
+      useEffect(() => {
+        if (!data) return;
+        dirty.current = changed;
+        setChanged(changed);
+      }, [data, changed]);
+      const edit = value => {
+        setDraft(value);
+        dirty.current = value !== null && value !== original;
+        setChanged(dirty.current);
+        if (!conflicted) setError("");
+      };
+      useEffect(
+        () => () => {
+          dirty.current = false;
+          setChanged(false);
+        },
+        [],
+      );
+      const save = async () => {
+        if (conflicted || !changed || pending || readOnly || !data) return;
+        setPending(true);
+        setError("");
+        try {
+          await call("executeTool", {
+            name: core ? "core_write" : "soul_update",
+            cardRef: shown.ref,
+            args: { content: text, expectedRevision: data.revision },
+          });
+          edit(null);
+          setDiff(false);
+          await afterWrite(core ? "核心记忆已保存。" : "人设卡已保存。", shown.name);
+        } catch (e) {
+          if (e.code === "REVISION_CONFLICT") setRejected({ revision: data.revision });
+          setError(e.code === "REVISION_CONFLICT" ? "内容已变化，草稿已保留。请先读取最新版本并核对差异。" : e.message);
+        } finally {
+          setPending(false);
+        }
+      };
+      return el06(
+        "paper",
+        el06(
+          "line",
+          h("h3", null, core ? "核心记忆" : "人设正文"),
+          h("strong", null, shown.name),
+          el06("space"),
+          h("small", null, changed ? "有未保存的修改" : core ? "与专题目录共用容量" : "独立计算容量"),
+        ),
+        data &&
+          h("textarea", {
+            className: "si-editor",
+            "aria-label": core ? "核心正文" : "人设正文",
+            value: text,
+            readOnly: readOnly || pending,
+            onChange: e => edit(e.target.value),
+          }),
+        data &&
+          el06(
+            "line",
+            btn06(pending ? "保存中…" : "保存修改", save, "primary", {
+              disabled: conflicted || pending || readOnly || !changed,
+            }),
+            btn06(diff ? "收起改动" : "对比改动", () => setDiff(!diff)),
+            btn06(
+              "还原",
+              () => {
+                edit(null);
+                setDiff(false);
+              },
+              "",
+              { disabled: !changed || pending },
+            ),
+            el06("space"),
+            h(
+              "small",
+              null,
+              fmt06(text.length) +
+                " / " +
+                fmt06(core ? data.hardCap : data.budget) +
+                " 字符" +
+                (core ? " · 另有目录 " + fmt06(data.chars - original.length) + " 字符" : ""),
+            ),
+          ),
+        error && el06("warn", error,
+          btn06("读取最新版本", () => { setDiff(true); setError(""); refresh(); }, "link")),
+        data && diff &&
+          el06(
+            "compare",
+            el06("stack", h("strong", null, "已保存"), h("pre", null, original)),
+            el06("stack", h("strong", null, "草稿"), h("pre", null, text)),
+          ),
+      );
+    }
+
+    function Find06({ call, close, visit, term, change, scope }) {
+      const [rows, setRows] = useState(null),
+        [issue, setIssue] = useState("");
+      const q = term.trim();
+      useEffect(() => {
+        setRows(null);
+        setIssue("");
+        if (!q) return;
+        let alive = true;
+        const timer = setTimeout(
+          () =>
+            call("getMemoryView", { lookup: q })
+              .then(view => {
+                if (!alive) return;
+                if (view.scope !== scope || !Array.isArray(view.results)) throw Error("会话已变化，请刷新。");
+                setRows(view.results);
+              })
+              .catch(e => {
+                if (alive) setIssue(e.message);
+              }),
+          180,
+        );
+        return () => {
+          alive = false;
+          clearTimeout(timer);
+        };
+      }, [q, scope]);
+      return h(
+        Dialog06,
+        { title: "搜索记忆", close },
+        h("input", {
+          autoFocus: true,
+          value: term,
+          placeholder: "搜索人设、核心、专题和闪回",
+          "aria-label": "搜索记忆",
+          onChange: e => change(e.target.value),
+        }),
+        h("small", null, "当前对话 · " + scope + " · 含已归档记忆"),
+        issue
+          ? el06("warn", issue)
+          : q &&
+              (rows === null
+                ? "正在查找…"
+                : rows.length
+                  ? rows.map(r =>
+                      btn06(
+                        h(
+                          fragment,
+                          null,
+                          h(
+                            "small",
+                            null,
+                            (r.archived ? "已归档 · " : "") +
+                              { soul: "人设", core: "核心", topic: "专题", spark: "闪回" }[r.type],
+                          ),
+                          h("strong", null, r.title),
+                          h("span", null, r.excerpt),
+                        ),
+                        () => visit(r),
+                        "result",
+                        { key: r.type + r.id },
+                      ),
+                    )
+                  : "没有找到相关记忆"),
+      );
+    }
+
+    function Library(p) {
+      const [dark, setDark] = useState(
+        () => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches,
+      );
+      const [open, setOpen] = useState(false),
+        [compact, setCompact] = useState(false);
+      const [data, setData] = useState(null),
+        [err, setErr] = useState(null),
+        [reload, setReload] = useState(0);
+      const [query, setQuery] = useState("");
+      const ws = p.workspaceId;
+      const targetSession = ws && p.sessions.find(s => p.workspaceOfSession[s.sessionId] === ws);
+      const empty = !!ws && p.haveSessions && !targetSession;
+      const switching = targetSession && p.workspaceOfSession[p.sessionId] !== ws;
+      useEffect(() => {
+        if (switching && !p.busy && !dirty.current) p.pickWorkspace(ws, targetSession.sessionId);
+      }, [ws, targetSession?.sessionId, switching, p.busy]);
+      const root = useRef(null),
+        dirty = useRef(false),
+        search = useRef(null);
+      const id = JSON.stringify([p.workspaceId, p.sessionId, p.scope, p.status.diagnostics.generation]);
+      const current = useRef(id),
+        readNo = useRef(0);
+      current.current = id;
+      useEffect(() => {
+        setQuery("");
+      }, [id]);
+      const tab = p.activeTab,
+        ready = !p.busy && !empty && !switching;
+      const reviewing = tab === "candidates" && !!p.status.diagnostics.suggestionsVersion;
+      const directory = data?.id === id && (!reviewing || data.directory?.review) ? data.directory : null;
+      const readDirectory = mode => {
+        const overview = tab === "overview" && p.status.diagnostics.suggestionsVersion;
+        return call("getMemoryView", {
+          includeDirectory: true,
+          ...(reviewing || overview ? { review: mode || "normal" } : {}),
+        });
+      };
+      const call = (method, args) => p.dsh.call(method, p.sessionId, args);
+      const confirmLeave = () => !dirty.current || window.confirm("有尚未保存的修改。放弃这些修改吗？");
+      const cards = p.status.diagnostics.cards;
+      const [picked, setPicked] = useState(null),
+        [memory, setMemory] = useState(null);
+      const [flash, setFlash] = useState(""),
+        [finding, setFinding] = useState(false);
+      const [term, setTerm] = useState(""),
+        [result, setResult] = useState(null);
+      const [settings, setSettings] = useState("general");
+      const locations = useRef(new Map());
+      const [changed, setChanged] = useState(false);
+      const shown =
+        cards?.find(c => picked?.id === id && c.name === picked.name) || cards?.find(c => c.name === p.scope);
+      const preview = shown && shown.name !== p.scope;
+      const cardId = id + (shown?.ref || "");
+      const now = useRef(cardId);
+      now.current = cardId;
+      const editor = memory?.id === cardId ? memory.view : null;
+      const pick = name => {
+        if (!confirmLeave()) return;
+        dirty.current = false;
+        setPicked({ id, name });
+        setFlash("");
+        setResult(null);
+      };
+      const afterWrite = async (message, name) => {
+        if (now.current !== cardId) return;
+        try {
+          const fresh = await call("getStatus", {});
+          if (now.current !== cardId) return;
+          setFlash(message);
+          setPicked(name ? { id, name } : null);
+          setMemory(null);
+          setReload(n => n + 1);
+          p.refreshStatus(fresh);
+        } catch (e) {
+          if (now.current === cardId) setErr("已保存，刷新失败，请重新读取。");
+        }
+      };
+      useEffect(() => {
+        setResult(null);
+        setFinding(false);
+        setTerm("");
+        setPicked(null);
+        setFlash("");
+        setErr(null);
+        locations.current.clear();
+        dirty.current = false;
+      }, [id]);
+      useEffect(() => {
+        if (!ready || !shown || !(["soul", "core"].includes(tab) || (preview && tab === "overview"))) return;
+        let live = true;
+        setMemory(null);
+        setErr(null);
+        call("getMemoryView", { cardRef: shown.ref })
+          .then(view => {
+            if (view.scope !== shown.name) throw Error("人设已变化，请刷新。");
+            if (live) setMemory({ id: cardId, view });
+          })
+          .catch(e => {
+            if (live) setErr(e.message);
+          });
+        return () => {
+          live = false;
+        };
+      }, [cardId, ready, tab, reload]);
+      const editPage = shown && ["soul", "core"].includes(tab);
+      const field =
+        editPage &&
+        h(Editor06, {
+          key: cardId + tab + (result?.seq || ""),
+          layer: tab === "core" ? "l1" : "l0",
+          view: editor,
+          shown,
+          dirty,
+          setChanged,
+          refresh: () => setReload(n => n + 1),
+          readOnly: p.readOnly,
+          call,
+          afterWrite,
+        });
+      const selectedPage =
+        tab === "soul"
+          ? h(Cards06, { key: id, p, cards, shown, pick, editor, disabled: changed, afterWrite }, field)
+          : field;
+      const visit = r => {
+        if (!confirmLeave()) return;
+        dirty.current = false;
+        setFlash("");
+        setFinding(false);
+        setQuery("");
+        setPicked(null);
+        setResult({ ...r, seq: (result?.seq || 0) + 1 });
+        p.setTab(
+          r.archived ? "archive" : r.type === "topic" ? "topics" : r.type === "spark" ? "flashbacks" : r.type,
+        );
+      };
+      const find = () => {
+        if (ready && !root.current?.querySelector("dialog[open]")) setFinding(true);
+      };
+      const activeGraph = shown && tab === "flashbacks";
+      const cardApi = !shown
+        ? p.dsh
+        : {
+            call(method, sid, args) {
+              if (preview && method !== "getGraph" && !(method === "executeTool" && args.name === "spark_read"))
+                return Promise.reject(Error("预览模式下请先切换到这张卡。"));
+              return p.dsh.call(
+                method,
+                sid,
+                method === "getGraph" || method === "executeTool" ? { ...args, cardRef: shown.ref } : args,
+              );
+            },
+          };
+      const present =
+        preview && editor
+          ? {
+              ...p.status,
+              scope: shown.name,
+              occupancy: {
+                l0Chars: editor.l0.chars,
+                l1Chars: editor.l1.chars,
+                l0Budget: editor.l0.budget,
+                l1HardCap: editor.l1.hardCap,
+              },
+            }
+          : p.status;
+
+      const go = (tabId, section) => {
+        if (tabId === tab) {
+          setOpen(false);
+          return;
+        }
+        if (!confirmLeave()) return;
+        dirty.current = false;
+        setOpen(false);
+        if (tabId === "budgets") setSettings(section || "general");
+        setResult(null);
+        setFlash("");
+        p.setTab(tabId);
+      };
+      useEffect(() => {
+        if (!ready || (!reviewing && !["overview", "topics", "archive", "timeline"].includes(tab))) return;
+        let alive = true;
+        const request = ++readNo.current;
+        setErr(null);
+        readDirectory()
+          .then(view => {
+            if (request !== readNo.current) return;
+            if (alive && view.scope === p.scope) setData({ id, directory: view.directory });
+            else if (alive) setErr("人设已切换，请刷新");
+          })
+          .catch(e => {
+            if (alive && request === readNo.current) setErr(e.message || "读取目录失败");
+          });
+        return () => {
+          alive = false;
+          readNo.current++;
+        };
+      }, [id, reload, ready, tab, reviewing]);
+      useEffect(() => {
+        const leave = e => {
+          if (dirty.current) {
+            e.preventDefault();
+            e.returnValue = "";
+          }
+        };
+        window.addEventListener?.("beforeunload", leave);
+        return () => window.removeEventListener?.("beforeunload", leave);
+      }, []);
+      const refresh = async mode => {
+        const request = ++readNo.current;
+        const view = await readDirectory(mode || (directory?.review?.recheck ? "all" : "normal"));
+        if (request !== readNo.current || current.current !== id || view.scope !== p.scope)
+          throw Error("当前会话已变化");
+        setData({ id, directory: view.directory });
+        setErr(null);
+        call("getStatus", {})
+          .then(s => {
+            if (current.current === id) p.refreshStatus(s);
+          })
+          .catch(() => {});
+        return view.directory;
+      };
+      const initialSpace = useRef(false);
+      useEffect(() => {
+        if (!initialSpace.current && p.workspaceOptions.length && !p.busy) {
+          initialSpace.current = true;
+          const initial = p.workspaceOfSession[p.sessionId];
+          if (!ws && initial && !dirty.current) p.pickWorkspace(initial, p.sessionId);
+        }
+      }, [p.workspaceOptions.length, p.sessionId, p.busy]);
+      const choose = e => {
+        if (!confirmLeave()) return;
+        const key = e.target.value;
+        initialSpace.current = true;
+        dirty.current = false;
+        setFlash("");
+        setQuery("");
+        p.pickWorkspace(key);
+      };
+      const switchWorkspace = el06(
+        "scope",
+        icon06("M2 6h8l2 2h10v12H2z"),
+        "工作区",
+        h(
+          "select",
+          { value: ws, onChange: choose, "aria-label": "工作区" },
+          option06("", "全部工作区"),
+          p.workspaceOptions.map(s => option06(s.workspaceId, s.title)),
+        ),
+        el06("space"),
+        ["core", "flashbacks", "delivery", "archive", "timeline", "topics"].includes(tab) &&
+          h(
+            "small",
+            null,
+            preview && ["core", "flashbacks"].includes(tab)
+              ? "预览人设 · " + shown.name
+              : "当前人设 · " + p.scope,
+          ),
+        preview &&
+          ["overview", "core", "flashbacks", "soul"].includes(tab) &&
+          btn06("返回 " + p.scope, () => pick(p.scope), "link"),
+      );
+      const o =
+        preview && ["overview", "soul", "core", "flashbacks"].includes(tab)
+          ? editor
+            ? present.occupancy
+            : null
+          : p.status.occupancy;
+
+      const title = sections06.find(r => r[0] === tab)?.[1];
+      const folderPages = reviewing || ["topics", "archive", "timeline"].includes(tab);
+      return h(
+        "div",
+        {
+          className: "dshi_root si-root" + (p.workbench ? " dshi_rootMain" : ""),
+          "data-main": p.workbench ? "true" : undefined,
+          ref: root,
+          "data-theme": dark ? "dark" : "light",
+          onKeyDown: e => {
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !e.defaultPrevented) {
+              if (!dirty.current && !root.current?.querySelector("dialog[open]")) {
+                e.preventDefault();
+                if (shown) find();
+                else {
+                  go("topics");
+                  setTimeout(() => search.current?.focus(), 60);
+                }
+              }
+            }
+            if (e.key === "Escape") setOpen(false);
+          },
+        },
+        el06(
+          "frame",
+          el06(
+            "head",
+            btn06(icon06("M3 5h18M3 12h18M3 19h18"), () => setOpen(!open), "mobile", {
+              title: "导航",
+              "aria-label": "导航",
+            }),
+            btn06(
+              h(
+                fragment,
+                null,
+                h("span", {
+                  className: "si-seal",
+                  style: {
+                    "--si-logo":
+                      "url(data:image/png;base64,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)",
+                  },
+                }),
+                "Shiori",
+              ),
+              () => go("overview"),
+              "brand",
+            ),
+            el06("space"),
+            shown &&
+              btn06(
+                h(
+                  fragment,
+                  null,
+                  icon06("M17 17l5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0"),
+                  "搜索记忆",
+                  h("small", null, "Ctrl K"),
+                ),
+                find,
+                "find",
+                { disabled: !ready },
+              ),
+            btn06(
+              icon06(
+                dark
+                  ? "M12 6a6 6 0 1 0 .1 0M12 1v2m0 18v2M1 12h2m18 0h2"
+                  : "M20 15A9 9 0 1 1 9 3a9 9 0 0 0 11 12Z",
+              ),
+              () => setDark(!dark),
+              "icon",
+              { title: "切换明暗主题", "aria-label": "切换明暗主题" },
+            ),
+          ),
+          h(
+            "div",
+            { className: "si-layout" + (compact ? " compact" : "") + (open ? " opened" : "") },
+            h(
+              "nav",
+              { "aria-label": "记忆面板" },
+              sections06.map(([key, label, path, heading]) =>
+                h(
+                  fragment,
+                  { key },
+                  heading && h("small", null, heading),
+                  btn06(
+                    h(fragment, null, icon06(path), h("span", null, label)),
+                    () => go(key),
+                    tab === key ? "active" : "",
+                    { title: label, "aria-label": label, "aria-current": tab === key ? "page" : undefined },
+                  ),
+                ),
+              ),
+              el06("space"),
+              o &&
+                el06(
+                  "usage",
+                  el06("line", "核心占用", el06("space"), ((o.l1Chars / o.l1HardCap) * 100).toFixed(1) + "%"),
+                  el06(
+                    "meter",
+                    h("i", { style: { width: Math.min(100, (o.l1Chars / o.l1HardCap) * 100) + "%" } }),
+                  ),
+                  fmt06(o.l1Chars) + " / " + fmt06(o.l1HardCap) + " 字符",
+                ),
+              btn06(icon06("M3 4h18v16H3z M9 4v16"), () => setCompact(!compact), "fold", {
+                title: compact ? "展开导航" : "折叠导航",
+                "aria-label": "切换导航宽度",
+              }),
+            ),
+            h(
+              "main",
+              null,
+              switchWorkspace,
+              ready &&
+                finding &&
+                h(Find06, {
+                  key: id,
+                  call,
+                  scope: p.scope,
+                  term,
+                  change: setTerm,
+                  visit,
+                  close: () => setFinding(false),
+                }),
+              ready && result && btn06("← 返回搜索结果", find, "link"),
+              flash && h("p", { role: "status", className: "si-good" }, flash),
+              p.readOnly && el06("warn", readonlyBannerText(p.readonlyInfo)),
+              err &&
+                el06(
+                  "warn",
+                  err,
+                  btn06("刷新", async () => {
+                    try {
+                      const next = await call("getStatus", {});
+                      if (current.current === id) {
+                        p.refreshStatus(next);
+                        setReload(n => n + 1);
+                      }
+                    } catch (e) {
+                      if (current.current === id) setErr(e.message);
+                    }
+                  }),
+                ),
+              !ready
+                ? el06("paper", empty ? "工作区还没有对话，请先在 DSH 新建对话。" : "正在切换会话…")
+                : tab === "overview"
+                  ? preview && !editor
+                    ? "正在读取预览…"
+                    : h(Home06, {
+                        key: cardId,
+                        go,
+                        preview,
+                        status: present,
+                        library: directory,
+                        dsh: cardApi,
+                        sessionId: p.sessionId,
+                      })
+                  : h(
+                      fragment,
+                      null,
+                      editPage && selectedPage,
+                      activeGraph &&
+                        el06(
+                          "stack",
+                          el06(
+                            "line",
+                            h("h2", null, "闪回图谱"),
+                            h("small", null, preview ? "预览只读" : "实线为手动关联，虚线为自动关联"),
+                          ),
+                          h(GraphTab, {
+                            key: cardId + (result?.seq || ""),
+                            modern: true,
+                            dsh: cardApi,
+                            sessionId: p.sessionId,
+                            onSessionUnavailable: p.onSessionUnavailable,
+                            readOnly: p.readOnly || preview,
+                            focusTarget: result?.type === "spark" ? result : preview ? null : p.focus,
+                          }),
+                          !preview &&
+                            h(FlashbacksTab, {
+                              modern: true,
+                              key: id,
+                              dsh: cardApi,
+                              sessionId: p.sessionId,
+                              onSessionUnavailable: p.onSessionUnavailable,
+                              readOnly: p.readOnly,
+                            }),
+                        ),
+                      shown &&
+                        tab === "archive" &&
+                        h(Archived06, { key: id, call, scope: p.scope, focus: result }),
+                      !shown &&
+                        tab === "soul" &&
+                        el06(
+                          "persona",
+                          h("h2", null, "人设卡"),
+                          el06("paper", h("h3", null, ws ? "工作区默认人设" : "默认人设"), p.defaultControl),
+                          el06(
+                            "paper",
+                            h("h3", null, "对话人设"),
+                            el06("session", p.sessionControl, p.cardControl),
+                            p.cardForm,
+                            h("small", null, "仅在确认切换后改变对话。下一轮生效，会重新构建上下文。"),
+                          ),
+                        ),
+                      folderPages &&
+                        (directory
+                          ? h(Directory06, {
+                              key: id + tab + (result?.seq || ""),
+                              tab,
+                              directory,
+                              refresh,
+                              call,
+                              dirty,
+                              search,
+                              query,
+                              setQuery,
+                              sessions: p.sessions,
+                              locations,
+                              focus: result || p.focus,
+                              readOnly: p.readOnly,
+                              go,
+                              organize: p.status.capabilities.organize,
+                            })
+                          : !err && "正在读取专题…"),
+                      !reviewing &&
+                        tab === "candidates" &&
+                        el06(
+                          "line",
+                          h("h2", null, "整理建议"),
+                          el06("space"),
+                          btn06("手动整理分组", () => go("topics")),
+                        ),
+                      !editPage &&
+                        !activeGraph &&
+                        !reviewing &&
+                        !["topics", "archive"].includes(tab) &&
+                        (tab !== "timeline" || directory || err) &&
+                        el06(
+                          "legacy",
+                          tab !== "soul" && tab !== "candidates" && h("h2", null, title),
+                          shown && tab === "delivery" && h(Health06, { key: id, status: p.status, call }),
+                          shown && tab === "budgets"
+                            ? h(BudgetsTab, {
+                                ...p.settingsProps,
+                                key: id,
+                                modern: true,
+                                initial: settings,
+                                runtime: p.status.diagnostics.semantic,
+                                l2: p.status.capabilities.l2,
+                                toolSurface: p.status.diagnostics.toolSurface,
+                              })
+                            : p.classicBody,
+                        ),
+                    ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    function Dialog06({ title, close, children }) {
+      const ref = useRef(null);
+      useEffect(() => {
+        const dialog = ref.current;
+        dialog?.showModal?.();
+        return () => dialog?.close?.();
+      }, []);
+      return h(
+        "dialog",
+        {
+          className: "si-dialog",
+          ref,
+          "aria-label": title,
+          onCancel: e => {
+            e.preventDefault();
+            close();
+          },
+        },
+        el06("line", h("h2", null, title), el06("space"), btn06("关闭", close)),
+        children,
+      );
+    }
+
+    const actionNames06 = {
+      move: "移到分组",
+      attach: "添加附加归属",
+      "remove-all": "移出全部分组",
+      "create-and-move": "新建分组并移入",
+      "create-group": "新建分组",
+      "update-group": "编辑分组",
+      "expand-all": "全部展开",
+      "delete-group": "删除分组",
+      pin: "置顶保护",
+      visibility: "显示方式",
+      retention: "保留策略",
+      lock: "锁定归属",
+      undo: "撤销整理",
+      "edit-topic": "保存专题",
+      archive: "归档专题",
+      restore: "恢复专题",
+      pick: "从专题库添加",
+    };
+    function Suggestions06({ directory, refresh, call, go, busy, open, prepare, organize, onEdit }) {
+      const { topics, groups, binding, review } = directory;
+      const [filter, setFilter] = useState("全部"),
+        [skipped, setSkipped] = useState([]),
+        [selected, setSelected] = useState([]),
+        [reading, setReading] = useState(null),
+        [pending, setPending] = useState(false),
+        [error, setError] = useState("");
+      const mounted = useRef(true);
+      useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+      }, []);
+      useEffect(() => {
+        setSelected([]);
+        setReading(null);
+      }, [review.signature, review.recheck]);
+      const note = key => topics.find(t => t.key === key);
+      const group = key => groups.find(g => g.key === key);
+      const mode = review.recheck ? "all" : "normal";
+      const categories = { create: "建议归组", move: "建议归组", rename: "建议归组", direct: "建议归组",
+        choose: "建议归组", shorten: "精简简介", duplicate: "疑似重复", cold: "长期未用" };
+      const bucket = item => item.ignored ? "已忽略" : skipped.includes(item.id) ? "稍后处理" : categories[item.kind];
+      const matching = f => review.items.filter(i => f === "全部" ? !i.ignored && !skipped.includes(i.id) : bucket(i) === f);
+      const shown = matching(filter);
+      const act = async task => {
+        if (pending) return;
+        setPending(true);
+        setError("");
+        try { await task(); }
+        catch (e) { if (mounted.current) setError(String(e.message || e)); }
+        finally { if (mounted.current) setPending(false); }
+      };
+      const check = next => act(async () => {
+        await refresh(next);
+        setSkipped([]);
+        setFilter("全部");
+        setSelected([]);
+      });
+      const decide = i => act(async () => {
+        await call("onboardingMark", {
+          expectedBinding: binding, review: mode, suggestionId: i.id, decision: i.ignored ? "restore" : "ignore",
+        });
+        setSelected([]);
+        await refresh(mode);
+      });
+      const read = (i, edit = false) => act(async () => {
+        const notes = await Promise.all(i.keys.map(async key => (await call("getMemoryView", { topicKey: key })).topic));
+        if (!mounted.current) return;
+        if (notes.some(t => t.binding !== binding)) throw Error("人设已切换，请重新检查");
+        if (edit) onEdit(notes[0]);
+        else setReading(notes);
+      });
+      const action = (name, click, style = "") => btn06(name, click, style, { disabled: pending || busy });
+      const pick = (i, keys = i.keys) => {
+        if (i.kind === "rename") return open("update-group", [], i.target, { title: i.title });
+        if (i.kind === "direct") return prepare({ action: "visibility", topicKeys: keys, indexVisibility: "direct" });
+        if (i.kind === "create") return open("create-and-move", keys, "", { original: i.keys, title: i.title, summary: i.summary });
+        open("move", keys, i.target || "", { original: i.keys });
+      };
+      const card = i => {
+        const { kind, keys, stats } = i;
+        const grouping = ["move", "choose", "create"].includes(kind);
+        const later = skipped.includes(i.id);
+        const heading = ({ create: "新建「" + i.title + "」", move: "移入「" + i.title + "」",
+          rename: "改名为「" + i.title + "」" })[kind] || i.title;
+        const change = stats && (stats.delta === 0 ? "目录长度不变" :
+          (stats.delta < 0 ? "每轮减少 " : "每轮增加 ") + Math.abs(stats.delta) + " 字符");
+        return h("section", { key: i.id, className: "si-paper si-idea" },
+          el06("line", h("h3", null, heading), h("small", null, keys.length + " 篇"), el06("space"),
+            stats && h("small", { className: stats.delta < 0 ? "si-good" : "si-warn" }, change)),
+          i.target && group(i.target) && h("small", null, "现有组 · ", group(i.target).title, " · ", group(i.target).summary),
+          el06("ideas", i.usage.map(({ key, reads }) => {
+            const t = note(key);
+            const checked = selected.includes(key);
+            return h("div", { key, className: "si-log" },
+              grouping && !later && !i.ignored && h("input", {
+                type: "checkbox", checked, disabled: pending || busy, "aria-label": "选择" + t.title,
+                onChange: () => setSelected(checked ? selected.filter(x => x !== key) : [...selected, key]),
+              }),
+              h("div", { className: "si-caption" }, h("strong", null, t.title),
+                h("small", null, t.summary)),
+              h("small", null, group(t.group[0])?.title || "独立", " · 读取 ", reads, " 次"),
+              btn06("查看", () => read({ keys: [key] }), "link", { disabled: pending }));
+          })),
+          h("div", null, i.reasons.map((r, j) => h("p", { key: j, className: "si-reason" }, r))),
+          stats && kind !== "direct" && el06("line",
+            i.caution && h("small", { className: "si-warn" }, i.caution),
+            i.target && h("small", null, "该组目录读取 ", i.groupReads, " 次"),
+            i.breakEven != null && h("details", null, h("summary", null, "收纳成本估算"),
+              h("small", null, "按本建议全部收纳，一次额外查组的成员信息约 ", stats.memberChars,
+                " 字符，约需 ", i.breakEven, " 轮节省抵消。直接读专题或复用目录时无需这次查询。未计工具封装和缓存。",
+                i.net !== null && i.net !== undefined && h("p", null, "按近 30 天的 ", i.sampled, " 次水位采样估算，扣除原有查组增加的成员信息后，净节省 ", i.net, " 字符。若额外查组一次，净节省 ", i.net - stats.memberChars, " 字符。负数表示增加。")))),
+          el06("line", i.ignored
+            ? action("恢复建议", () => decide(i))
+            : later ? btn06("放回待处理", () => setSkipped(skipped.filter(x => x !== i.id)))
+            : h(fragment, null,
+                kind === "shorten" ? action("编辑简介", () => read(i, true), "primary")
+                : kind === "duplicate" ? btn06("对照正文", () => read(i), "primary", { disabled: pending })
+                : kind === "cold" ? btn06("阅读并判断", () => read(i), "primary", { disabled: pending })
+                : action(grouping ? (kind === "choose" ? "选择分组" : "选择专题与分组") : "查看调整",
+                    () => pick(i, grouping ? keys.filter(k => selected.includes(k)) : keys), "primary"),
+                btn06("稍后处理", () => {
+                  setSkipped([...skipped, i.id]);
+                  setSelected(selected.filter(k => !keys.includes(k)));
+                }, "link", { disabled: pending }),
+                action("忽略这条建议", () => decide(i), "link"))));
+      };
+      return h(fragment, null,
+        el06("line", h("h2", null, "整理建议"), el06("space"),
+          btn06("手动整理", () => go("topics"), "link"),
+          btn06("重新检查", () => check(mode), "", { disabled: pending })),
+        el06("line", h("small", null, "仅在本机分析 · 近 30 天 · 当前目录与核心正文 ", fmt06(review.chars),
+          " / 软水位 ", fmt06(review.soft), " 字符"),
+          el06("space"), h("label", { className: "si-check" },
+            h("input", { type: "checkbox", checked: review.recheck, disabled: pending,
+              onChange: e => check(e.target.checked ? "all" : "normal") }), "重新检查已有分组")),
+        el06("line", ["全部", "建议归组", "精简简介", "疑似重复", "长期未用", "稍后处理", "已忽略"].map(f =>
+          btn06(f + " " + matching(f).length, () => { setFilter(f); setSelected([]); },
+            f === filter ? "primary" : "", { key: f, disabled: pending, "aria-pressed": f === filter }))),
+        error && el06("warn", error),
+        !review.enough && h("small", null, review.skipped ? "访问记录不完整，读取次数可能偏低，已暂停长期未用建议。" : "暂无足够记录判断长期未用。新专题、常用专题可保持独立。"),
+        selected.length > 0 && el06("info", "已选 " + selected.length + " 篇",
+          action("移入已有分组", () => open("move", selected, "")),
+          action("新建分组并移入", () => open("create-and-move", selected)),
+          action("保持当前归属", () => prepare({ action: "lock", topicKeys: selected, groupLocked: true })),
+          btn06("取消选择", () => setSelected([]), "link")),
+        pending && h("small", { role: "status" }, "正在更新…"),
+        shown.length ? shown.map(card) : el06("empty", h("strong", null,
+          filter === "全部" ? "暂时没有需要处理的建议" : "此分类暂无建议"),
+          h("small", null, "独立专题可以继续保留。新增或修改专题后可重新检查。")),
+        filter === "已忽略" && h("small", null, "忽略仅对当前人设生效。专题或相关分组变化后可再次出现。"),
+        reading && h(Dialog06, { title: reading.length > 1 ? "对照正文" : "专题详情",
+          close: () => setReading(null),
+          children: el06("compare", reading.map(t => h("div", { key: t.key },
+            h("h3", null, t.title), h("small", null, t.key), h("p", null, t.summary), h("pre", null, t.content),
+            !t.archived && t.writableScope && action("编辑专题", () => { setReading(null); onEdit(t); }),
+            !t.archived && t.writableScope && organize && action("预览归档", () => {
+              setReading(null);
+              prepare({ kind: "archive-topic", topicKey: t.key, archive: true, expectedBinding: binding, expectedVersion: t.version });
+            })))) }),
+      );
+    }
+
+    function Directory06({
+      tab,
+      directory,
+      refresh,
+      call,
+      dirty,
+      search,
+      query,
+      setQuery,
+      focus,
+      sessions,
+      locations,
+      readOnly,
+      go,
+      organize,
+    }) {
+      const { topics, groups, history, binding } = directory;
+      const archive = tab === "archive",
+        timeline = tab === "timeline";
+      const [filter, setFilter] = useState(""),
+        [page, setPage] = useState(0),
+        [selected, setSelected] = useState([]);
+      const [detail, setDetail] = useState(null),
+        [wide, setWide] = useState(false),
+        [draft, setDraft] = useState(null);
+      const [form, setForm] = useState(null),
+        [preview, setPreview] = useState(null),
+        [matches, setMatches] = useState(null);
+      const [pending, setPending] = useState(false),
+        [issue, setIssue] = useState(""),
+        [notice, setNotice] = useState(null);
+      const [failed, setFailed] = useState(false),
+        [compare, setCompare] = useState(null);
+      const anchor = useRef(""),
+        seq = useRef(0),
+        alive = useRef(true),
+        sending = useRef(false);
+      const row = k => topics.find(t => t.key === k),
+        group = k => groups.find(g => g.key === k);
+      const titles = new Map();
+      for (const t of topics) titles.set(t.title, (titles.get(t.title) || 0) + 1);
+      const current = group(filter),
+        active = topics.filter(t => t.archived === archive);
+      const groupName = k => group(k)?.title || k || "独立";
+      const keysOf = list => list.filter(t => t.writableScope).map(t => t.key);
+      const q = query.trim().toLowerCase();
+      const filtered = active.filter(
+        t =>
+          (!filter || (filter === ":none" ? !t.group.length : t.group.includes(filter))) &&
+          (!q ||
+            [t.key, t.title, t.summary].some(x => x.toLowerCase().includes(q)) ||
+            (matches?.q === q && matches.keys.includes(t.key))),
+      );
+      const limit = 24,
+        max = Math.max(0, Math.ceil(filtered.length / limit) - 1),
+        pos = Math.min(page, max);
+      const visible = filtered.slice(pos * limit, pos * limit + limit);
+      const hidden = selected.filter(k => !filtered.some(t => t.key === k)).length;
+      const error = e => String(e?.message || e?.code || e || "操作失败");
+      const busy = readOnly || pending || failed;
+      const button = (text, click, cls = "", disabled = false) =>
+        btn06(text, click, cls, { disabled: busy || disabled, title: readOnly ? "当前宿主只读" : undefined });
+      const ensureClean = () => !dirty.current || window.confirm("放弃尚未保存的修改吗？");
+      const edit = value => {
+        dirty.current = !!value;
+        setDraft(value);
+        setCompare(null);
+      };
+      const close = () => {
+        if (pending || (draft && !ensureClean())) return;
+        edit(null);
+        setForm(null);
+        setIssue("");
+        setPreview(null);
+      };
+      const load = async k => {
+        const n = ++seq.current;
+        setDetail({ key: k, loading: true });
+        try {
+          const r = await call("getMemoryView", { topicKey: k });
+          if (!alive.current || seq.current !== n) return;
+          if (r.topic.binding !== binding) throw Error("会话已切换，请刷新。");
+          setDetail(r.topic);
+        } catch (e) {
+          if (n === seq.current) setDetail({ key: k, error: error(e) });
+        }
+      };
+      useEffect(() => {
+        alive.current = true;
+        return () => {
+          alive.current = false;
+          seq.current++;
+          dirty.current = false;
+        };
+      }, []);
+      useEffect(() => {
+        if (["topics","archive"].includes(tab) && focus?.type === "topic") {
+          if (row(focus.id)?.archived === archive) { setFilter(""); setPage(Math.floor(active.findIndex(t=>t.key===focus.id)/limit)); load(focus.id); }
+          else setIssue("该专题已移动或不存在，请在专题和归档中查找。");
+        }
+      }, [focus?.seq]);
+      useEffect(() => {
+        if (!q || timeline || tab === "candidates") return;
+        let ok = true;
+        const timer = setTimeout(
+          () =>
+            call("getMemoryView", { searchText: q })
+              .then(v => {
+                if (ok) setMatches({ q, keys: v.matches || [] });
+              })
+              .catch(e => {
+                if (ok) setIssue(error(e));
+              }),
+          180,
+        );
+        return () => {
+          ok = false;
+          clearTimeout(timer);
+        };
+      }, [q, directory]);
+      function toggle(k, shift) {
+        const add = !selected.includes(k),
+          i = filtered.findIndex(t => t.key === anchor.current),
+          j = filtered.findIndex(t => t.key === k);
+        const range = shift && i >= 0 ? keysOf(filtered.slice(Math.min(i, j), Math.max(i, j) + 1)) : [k];
+        setSelected(add ? Array.from(new Set([...selected, ...range])) : selected.filter(x => !range.includes(x)));
+        anchor.current = k;
+      }
+      function chooseFilter(k) {
+        setFilter(k);
+        setPage(0);
+        setWide(false);
+        anchor.current = "";
+      }
+      const open = (action, keys = [], target = current?.key || groups[0]?.key || "", preset = {}) => {
+        setIssue("");
+        setPreview(null);
+        setForm({
+          action,
+          keys,
+          original: keys,
+          target,
+          title: "",
+          summary: "",
+          mode: "folded",
+          ...(action === "update-group"
+            ? {
+                title: group(target).title,
+                summary: group(target).summary,
+                mode: group(target).indexMode || "expanded",
+              }
+            : {}),
+          ...preset,
+        });
+      };
+      async function prepare(fields) {
+        if (sending.current) return;
+        sending.current = true;
+        setPending(true);
+        setIssue("");
+        try {
+          const request =
+            fields.kind === "archive-topic"
+              ? fields
+              : { kind: "group-adjustment", expectedBinding: binding,
+                  ...(tab === "candidates" && !["undo", "edit-topic"].includes(fields.action)
+                    ? { expectedSignature: directory.review.signature } : {}), ...fields };
+          const plan = await call("previewPlan", request);
+          if (alive.current) setPreview({ plan, fields, operationId: newId() });
+        } catch (e) {
+          setIssue(error(e));
+          if (fields.action === "edit-topic" && fields.expectedVersion) {
+            try {
+              const live = await call("getMemoryView", { topicKey: fields.topicKey });
+              if (live.topic.binding === binding && live.topic.version !== fields.expectedVersion)
+                setCompare(live.topic);
+            } catch {}
+          }
+        } finally {
+          setPending(false);
+          sending.current = false;
+        }
+      }
+      async function sync(k, committed = false) {
+        setFailed(false);
+        try {
+          const latest = await refresh();
+          if (!alive.current) return;
+          if (filter && filter !== ":none" && !latest.groups.some(g => g.key === filter)) chooseFilter("");
+          if (k && latest.topics.some(t => t.key === k && t.archived === archive)) load(k);
+          else {
+            seq.current++;
+            setDetail(null);
+            setWide(false);
+          }
+        } catch (e) {
+          if (committed) setFailed(true);
+          else setIssue("刷新失败 · " + error(e));
+        }
+      }
+      async function commit() {
+        if (!preview || sending.current) return;
+        const { fields, operationId, plan } = preview;
+        sending.current = true;
+        setPending(true);
+        setIssue("");
+        try {
+          const receipt = await call("executePlan", {
+            operationId,
+            planId: plan.planId,
+            planDigest: plan.planDigest,
+            confirmed: true,
+            ...(fields.action === "edit-topic" ? { content: fields.content } : {}),
+          });
+          if (!alive.current) return;
+          const created = fields.action === "create-group" || fields.action === "create-and-move";
+          const newGroup = created ? plan.diff.find(d => d.path.startsWith("groups/"))?.path.slice(7) : null;
+          setNotice({
+            retry: receipt.result?.recordingPending ? preview : null,
+            text: receipt.result?.warning || (fields.action === "undo" ? "已撤销整理" : "已保存"),
+            undo: receipt.result?.undoPlanId,
+            add: fields.action === "create-group" ? newGroup : null,
+          });
+          setPreview(null);
+          setForm(null);
+          setSelected([]);
+          edit(null);
+          if (newGroup) chooseFilter(newGroup);
+          if (fields.action === "edit-topic" && !fields.expectedVersion) {
+            chooseFilter("");
+            setQuery("");
+          }
+          await sync(fields.topicKey || detail?.key, true);
+        } catch (e) {
+          setIssue(error(e));
+        } finally {
+          setPending(false);
+          sending.current = false;
+        }
+      }
+      const undo = sourcePlanId => prepare({ action: "undo", sourcePlanId });
+      const select = (value, opts, change, label) =>
+        h("select", { value, "aria-label": label, onChange: e => change(e.target.value) }, opts);
+      function formView() {
+        const { action, keys, target } = form;
+        const update = patch => setForm({ ...form, ...patch });
+        const pick = action === "pick",
+          remove = action === "delete-group";
+        const choices = ["move", "attach", "create-and-move", "remove-all"];
+        const creating = action === "create-group" || action === "create-and-move" || action === "update-group";
+        const affected = topics.filter(t => t.writableScope && t.group.includes(target));
+        const list = pick
+          ? topics.filter(t => !t.archived && t.writableScope && t.group[0] !== target)
+          : form.original.map(row).filter(Boolean);
+        const submit = () => {
+          const a = pick ? "move" : action,
+            fields = { action: a };
+          if (pick || choices.includes(a)) fields.topicKeys = keys;
+          if (["move", "attach", "delete-group", "update-group"].includes(a)) fields.groupKey = target;
+          if (creating) Object.assign(fields, { title: form.title, summary: form.summary, indexMode: form.mode });
+          if (remove && form.to) fields.migrateTo = form.to;
+          if ((a === "move" || a === "create-and-move") && form.adopt) fields.adoptRetention = true;
+          prepare(fields);
+        };
+        return h(
+          fragment,
+          null,
+          choices.includes(action) &&
+            select(
+              action,
+              choices.map(k => option06(k, actionNames06[k])),
+              a => update({ action: a }),
+              "整理方式",
+            ),
+          (action === "move" || action === "attach") &&
+            h(
+              "label",
+              null,
+              "目标分组",
+              select(
+                target,
+                [option06("", "请选择"), ...groups.map(g => option06(g.key, g.title +
+                  (groups.filter(x => x.title === g.title).length > 1 ? " · " + g.key : "")))],
+                k => update({ target: k, adopt: false }),
+                "目标分组",
+              ),
+            ),
+          (action === "move" || action === "attach") && group(target) && h("small", null,
+            group(target).summary, " · 成员 ", topics.filter(t => t.group.includes(target))
+              .slice(0, 4).map(t => t.title).join("、") || "暂无"),
+          pick && h("strong", null, "添加到「" + groupName(target) + "」"),
+          ((action === "move" && target) || action === "create-and-move") &&
+            h(
+              "label",
+              { className: "si-check" },
+              h("input", {
+                type: "checkbox",
+                checked: !!form.adopt,
+                onChange: e => update({ adopt: e.target.checked }),
+              }),
+              "采用目标组的保留策略（" +
+                (action === "move" && group(target)?.retention === "historical" ? "可冷却" : "常驻") +
+                "），默认保留各篇原策略",
+            ),
+          creating &&
+            h(
+              fragment,
+              null,
+              h(
+                "label",
+                null,
+                "分组名称",
+                h("input", { value: form.title, onChange: e => update({ title: e.target.value }) }),
+              ),
+              h(
+                "label",
+                null,
+                "给助手看的简介",
+                h("input", {
+                  value: form.summary,
+                  onChange: e => update({ summary: e.target.value }),
+                  placeholder: "用一句话概括这些专题",
+                }),
+              ),
+              select(
+                form.mode,
+                [option06("folded", "折叠为一行"), option06("expanded", "逐篇显示")],
+                mode => update({ mode }),
+                "目录显示",
+              ),
+            ),
+          action === "update-group" && button("删除分组", () => open("delete-group", [], target), "danger"),
+          remove &&
+            h(
+              fragment,
+              null,
+              h("strong", null, "删除「" + groupName(target) + "」"),
+              affected.length > 0 &&
+                select(
+                  form.to || "",
+                  [
+                    option06("", "请选择成员迁移目标"),
+                    ...groups.filter(g => g.key !== target).map(g => option06(g.key, g.title)),
+                  ],
+                  to => update({ to }),
+                  "迁移目标",
+                ),
+              el06(
+                "scroll",
+                affected.map(t =>
+                  h(
+                    "div",
+                    { key: t.key },
+                    t.group[0] === target ? "主组 · " : "附加归属 · ",
+                    t.title,
+                    t.archived ? "（已归档）" : "",
+                  ),
+                ),
+              ),
+            ),
+          (choices.includes(action) || pick) &&
+            h(
+              fragment,
+              null,
+              h("strong", null, "已选 " + keys.length + " 篇"),
+              el06(
+                "scroll",
+                list.length
+                  ? list.map(t =>
+                      h(
+                        "label",
+                        { className: "si-check", key: t.key },
+                        h("input", {
+                          type: "checkbox",
+                          checked: keys.includes(t.key),
+                          onChange: e =>
+                            update({ keys: e.target.checked ? [...keys, t.key] : keys.filter(k => k !== t.key) }),
+                        }),
+                        t.title,
+                        h("small", null, groupName(t.group[0])),
+                      ),
+                    )
+                  : "没有可添加的专题",
+              ),
+            ),
+          action === "remove-all" && el06("warn", "将清空主组和所有附加归属，正文保留。"),
+          button(
+            "生成预览",
+            submit,
+            "primary",
+            ((choices.includes(action) || pick) && !keys.length) ||
+              (["move", "attach"].includes(action) && !target) ||
+              (creating && (!form.title.trim() || (form.mode === "folded" && !form.summary.trim()))) ||
+              (remove && affected.length > 0 && !form.to),
+          ),
+        );
+      }
+      function previewView() {
+        const { plan, fields } = preview,
+          b = plan.indexBudget;
+        const delta = b ? b.candidateChars - b.currentChars : 0;
+        const names = {
+          group: "归属",
+          pinned: "置顶",
+          indexVisibility: "显示",
+          groupLocked: "锁定",
+          retention: "保留",
+          title: "标题",
+          summary: "简介",
+          chars: "正文字符数",
+          indexMode: "目录",
+        };
+        const translate = value =>
+          new Map(
+            Object.entries({
+              standing: "常驻",
+              historical: "可冷却",
+              follow: "跟随分组",
+              direct: "单独显示",
+              true: "是",
+              false: "否",
+              folded: "折叠",
+              expanded: "展开",
+            }),
+          ).get(String(value)) ?? value;
+        const describe = text => {
+          try {
+            const obj = JSON.parse(text);
+            if (!obj) return "无";
+            return Object.keys(obj)
+              .filter(k => names[k])
+              .map(
+                k =>
+                  names[k] +
+                  " · " +
+                  (k === "group"
+                    ? obj[k]
+                        .map(key =>
+                          groupName(key) === key && fields.action === "create-and-move"
+                            ? fields.title
+                            : groupName(key),
+                        )
+                        .join("、") || "独立"
+                    : translate(obj[k])),
+              )
+              .join("，");
+          } catch {
+            return text;
+          }
+        };
+        return h(
+          fragment,
+          null,
+          fields.kind === "archive-topic"
+            ? el06(
+                "warn",
+                fields.archive ? "归档后将从常驻目录移除，仍可在已归档中阅读。" : "恢复后将重新参与目录显示。",
+                row(fields.topicKey)?.title,
+              )
+            : h(
+                fragment,
+                null,
+                h("strong", null, plan.summary),
+                fields.action === "expand-all" && h("small", null,
+                  "作用于当前卡的所有折叠组。确认后，助手会逐篇看到常驻专题。可在「最近变更」撤销。"),
+                el06(
+                  "scroll",
+                  plan.diff.map(d => fields.action === "expand-all"
+                    ? h("div", { key: d.path }, h("strong", null, groupName(d.path.slice(7))),
+                        " · ", topics.filter(t => t.group[0] === d.path.slice(7) && !t.archived).length, " 篇未归档专题")
+                    : h(
+                      "div",
+                      { key: d.path },
+                      h(
+                        "strong",
+                        null,
+                        row(d.path.slice(7))?.title || (d.path.startsWith("groups/") ? "分组" : "专题"),
+                      ),
+                      h("div", null, describe(d.oldText), " → ", describe(d.newText)),
+                    ),
+                  ),
+                  plan.unchanged?.map(k => h("small", { key: k }, row(k)?.title, " · 不变 ")),
+                ),
+                el06(
+                  "compare",
+                  ["l1Before", "l1Preview"].map((key, i) =>
+                    h(
+                      "section",
+                      { key },
+                      h("strong", null, i ? "调整后目录" : "当前目录"),
+                      h("pre", null, plan[key] || "（空）"),
+                    ),
+                  ),
+                ),
+              ),
+          fields.action === "edit-topic" &&
+            h(
+              "details",
+              null,
+              h("summary", null, "检查即将保存的正文"),
+              h("pre", { className: "si-scroll" }, fields.content || "（空正文）"),
+            ),
+          b &&
+            el06(
+              b.allowed ? "info" : "warn",
+              "常驻空间 " +
+                b.currentChars +
+                " → " +
+                b.candidateChars +
+                "（" +
+                (delta > 0 ? "+" : "") +
+                delta +
+                " 字符）",
+              !b.allowed
+                ? fields.action === "expand-all"
+                  ? " · 超出可用预算，已保留原目录。请先减少常驻内容。"
+                  : " · 超出可用预算，请缩短简介或减少常驻内容"
+                : b.candidateChars >= b.softAt
+                  ? " · 已达软水位"
+                  : "",
+            ),
+          el06(
+            "line",
+            btn06(
+              form || draft ? "返回修改" : "取消",
+              () => {
+                setPreview(null);
+                setIssue("");
+              },
+              "",
+              { disabled: pending },
+            ),
+            el06("space"),
+            button(
+              pending
+                ? "提交中…"
+                : "确认" +
+                    (fields.kind === "archive-topic"
+                      ? fields.archive
+                        ? "归档"
+                        : "恢复"
+                      : fields.action === "undo"
+                        ? "撤销"
+                        : "保存"),
+              commit,
+              "primary",
+              plan.executable === false || b?.allowed === false,
+            ),
+          ),
+        );
+      }
+      function editor() {
+        const field = (key, label, multi = false) =>
+          h(
+            "label",
+            null,
+            label,
+            h(multi ? "textarea" : "input", {
+              value: draft[key],
+              rows: 12,
+              maxLength: key === "summary" ? 60 : key === "title" ? 200 : undefined,
+              onChange: e => setDraft({ ...draft, [key]: e.target.value }),
+            }),
+          );
+        return h(
+          fragment,
+          null,
+          !draft.expectedVersion && field("topicKey", "专题标识（可修改，保存后固定）"),
+          field("title", "标题"),
+          field("summary", "给助手看的简介（最多 60 字符）"),
+          field("content", "专题正文", true),
+          compare &&
+            el06(
+              "paper",
+              h("strong", null, "最新版本 · " + compare.title),
+              h("p", null, compare.summary),
+              h("pre", null, compare.content),
+              btn06("保留草稿，与此版本重新比较", () => {
+                setDraft({ ...draft, expectedVersion: compare.version });
+                setCompare(null);
+                setIssue("");
+              }),
+            ),
+          button(
+            "预览修改",
+            () => prepare(draft),
+            "primary",
+            !draft.title.trim() || !draft.summary.trim() || !draft.topicKey.trim(),
+          ),
+        );
+      }
+      const dialog =
+        preview || draft || form
+          ? h(Dialog06, {
+              title: preview
+                ? "确认调整"
+                : draft
+                  ? draft.expectedVersion
+                    ? "编辑专题"
+                    : "新建专题"
+                  : actionNames06[form.action],
+              close,
+              children: h(
+                fragment,
+                null,
+                issue && el06("warn", issue),
+                preview ? previewView() : draft ? editor() : formView(),
+              ),
+            })
+          : null;
+      const feedback = h(
+        fragment,
+        null,
+        !dialog &&
+          issue &&
+          el06(
+            "warn",
+            issue,
+            btn06("关闭", () => setIssue(""), "link"),
+          ),
+        notice &&
+          el06(
+            "info",
+            notice.text,
+            notice.retry && btn06("补记回执", () => setPreview(notice.retry), "link"),
+            notice.undo && button("撤销", () => undo(notice.undo), "link"),
+            notice.add && button("从专题库添加", () => open("pick", [], notice.add), "link"),
+            btn06("关闭", () => setNotice(null), "link"),
+          ),
+        failed &&
+          el06(
+            "warn",
+            "已保存，列表刷新失败",
+            btn06("重试读取", () => sync(detail?.key, true)),
+          ),
+      );
+      if (tab === "candidates") return el06("directory", feedback, dialog,
+        h(Suggestions06, {
+          directory, refresh, call, go, busy, open, prepare, organize,
+          onEdit: t => edit({ action: "edit-topic", topicKey: t.key, title: t.title, summary: t.summary,
+            expectedVersion: t.version, content: t.content }),
+        }));
+      if (timeline)
+        return el06(
+          "paper",
+          h("h3", null, "专题整理记录"),
+          feedback,
+          dialog,
+          history.length
+            ? history.map(r =>
+                h(
+                  "div",
+                  { key: r.planId, className: "si-log" },
+                  h("strong", null, actionNames06[r.action]),
+                  r.summary,
+                  h("small", null, new Date(r.at).toLocaleString()),
+                  r.canUndo ? button("撤销", () => undo(r.planId)) : h("small", null, r.reason),
+                ),
+              )
+            : "当前会话没有整理记录。若记录已丢失，无法撤销。",
+        );
+      const picked = detail && row(detail.key);
+      const selectedGroup = group(filter);
+      const moveKeys = (keys, target) => open(groups.length ? "move" : "create-and-move", keys, target);
+      const toggleSetting = (action, field, value) => prepare({ action, topicKeys: [picked.key], [field]: value });
+      function reader(t) {
+        return h(
+          "article",
+          { className: "si-reader" },
+          el06(
+            "line",
+            btn06(
+              "‹ 返回列表",
+              () => {
+                setDetail(null);
+                setWide(false);
+                seq.current++;
+              },
+              "link",
+            ),
+            el06("space"),
+            btn06(wide ? "分栏" : "展开全文", () => setWide(!wide), "link"),
+            !archive &&
+              t.writableScope &&
+              button(
+                "编辑",
+                () =>
+                  edit({
+                    action: "edit-topic",
+                    topicKey: t.key,
+                    expectedVersion: detail.version,
+                    title: detail.title,
+                    summary: detail.summary,
+                    content: detail.content,
+                  }),
+                "link",
+                !!detail.loading || !!detail.error,
+              ),
+          ),
+          detail.loading
+            ? "读取中…"
+            : detail.error
+              ? el06("warn", detail.error)
+              : h(
+                  fragment,
+                  null,
+                  h("h2", null, detail.title),
+                  el06(
+                    "line",
+                    h("small", null, t.key),
+                    btn06(
+                      "复制标识",
+                      () =>
+                        navigator.clipboard
+                          .writeText(t.key)
+                          .then(() => setNotice({ text: "标识已复制" }))
+                          .catch(() => setIssue("复制失败，请手动选择标识")),
+                      "link",
+                    ),
+                  ),
+                  archive &&
+                    el06(
+                      "info",
+                      detail.archiveOrigin === "auto-inactive" ? "自动归档 · 长期未使用" : detail.archiveKnown === false ? "归档原因未记录" : "手动归档",
+                      detail.archivedAt && new Date(detail.archivedAt).toLocaleString(),
+                    ),
+                  h("p", { className: "si-summary" }, detail.summary),
+                  h("pre", { key: t.key, className: "si-body", tabIndex: 0,
+                    ref:node=>{if(node)node.scrollTop=locations.current.get(binding+t.key) || 0;},
+                    onScroll:e=>locations.current.set(binding+t.key,e.currentTarget.scrollTop)
+                  }, detail.content || "尚未填写正文"),
+                  h("small", null, "内容更新 · " + detail.updated.slice(0, 10)),
+                  h("small",null,detail.origin ? ["创建于 "+(detail.origin.created?.slice(0,10) || "未知日期"),
+                    sessions?.find(s=>s.sessionId===detail.origin.session)?.title || detail.origin.session,
+                    detail.origin.harness || "宿主未知"].join(" · ") : "创建来源未记录"),
+                  !t.writableScope
+                    ? h("small", null, "此专题来自其他记忆范围，仅可查看。")
+                    : el06(
+                        "line",
+                        !archive && button("整理分组", () => moveKeys([t.key])),
+                        !archive &&
+                          h(
+                            "details",
+                            null,
+                            h("summary", null, "显示与保护"),
+                            el06(
+                              "settings",
+                              button(t.indexVisibility === "direct" ? "跟随分组" : "在目录中单独显示", () =>
+                                toggleSetting(
+                                  "visibility",
+                                  "indexVisibility",
+                                  t.indexVisibility === "direct" ? "follow" : "direct",
+                                ),
+                              ),
+                              button(t.groupLocked ? "解除归属锁定" : "锁定归属", () =>
+                                toggleSetting("lock", "groupLocked", !t.groupLocked),
+                              ),
+                              button(t.pinned ? "取消置顶" : "置顶并防止冷却", () =>
+                                toggleSetting("pin", "pinned", !t.pinned),
+                              ),
+                              button(t.retention === "historical" ? "设为常驻" : "允许冷却", () =>
+                                toggleSetting(
+                                  "retention",
+                                  "retention",
+                                  t.retention === "historical" ? "standing" : "historical",
+                                ),
+                              ),
+                            ),
+                          ),
+                        organize
+                          ? button(
+                              archive ? "恢复" : "归档",
+                              () =>
+                                prepare({
+                                  kind: "archive-topic",
+                                  topicKey: t.key,
+                                  archive: !archive,
+                                  expectedBinding: binding,
+                                  expectedVersion: detail.version,
+                                }),
+                              "link",
+                            )
+                          : h("small", null, "候选整理关闭，归档暂不可用"),
+                      ),
+                ),
+        );
+      }
+      const counts = k => active.filter(t => t.group[0] === k).length;
+      const expansion = directory.expansion;
+      const issues = expansion?.diagnostics || [];
+      const issueLabels = {
+        "missing-group": "分组不存在于当前卡",
+        "missing-summary": "缺少简介",
+        "invalid-label": "分组名称或标识无效",
+        "key-conflict": "分组标识与专题相同",
+      };
+      const folders = [
+        ["", "全部专题", active.length],
+        [":none", "未分组", counts(undefined)],
+        ...groups.map(g => [g.key, g.title, counts(g.key)]),
+      ];
+      const selectAll = list => setSelected(Array.from(new Set([...selected, ...keysOf(list)])));
+      return el06(
+        "directory",
+        el06(
+          "title",
+          h("h2", null, archive ? "已归档" : "专题记忆"),
+          h("small", null, active.length + " 篇"),
+          el06("space"),
+          !archive && expansion && groups.some(g => g.indexMode === "folded") &&
+            button("预览全部展开", () => prepare({ action: "expand-all", expectedSignature: expansion.signature }), "link"),
+          !archive && button("新建分组", () => open("create-group")),
+          !archive &&
+            button(
+              "＋ 新建专题",
+              () =>
+                edit({
+                  action: "edit-topic",
+                  topicKey: "topic-" + newId().slice(-10),
+                  expectedVersion: null,
+                  title: "",
+                  summary: "",
+                  content: "",
+                }),
+              "primary",
+            ),
+        ),
+        feedback,
+        dialog,
+        !archive && issues.length > 0 && h("details", { className: "si-warn" },
+          h("summary", null, "有 " + issues.length + " 处未能按组显示，相关专题仍可单独阅读"),
+          el06("scroll", issues.map((item, i) => h("div", { key: i },
+            item.topic ? (row(item.topic)?.title || item.topic) + " · " : "",
+            groupName(item.group), " · ", issueLabels[item.reason] || "请检查分组设置",
+          ))),
+        ),
+        el06(
+          "filters",
+          select(
+            filter,
+            folders.map(([key, name, n]) => option06(key, name + " · " + n)),
+            chooseFilter,
+            "按分组筛选",
+          ),
+          h("input", {
+            ref: search,
+            placeholder: "搜索标题、简介或正文",
+            type: "search",
+            value: query,
+            "aria-label": "搜索专题",
+            onChange: e => {
+              setQuery(e.target.value);
+              setPage(0);
+            },
+          }),
+          !archive && current && button("从专题库添加", () => open("pick", [], filter)),
+          !archive && current && button("编辑分组", () => open("update-group", [], filter)),
+          btn06("刷新", () => sync(detail?.key), "link", { disabled: pending }),
+        ),
+        selected.length > 0 &&
+          el06(
+            "info",
+            "已选 " + selected.length + " 篇" + (hidden ? "，含筛选外 " + hidden + " 篇" : ""),
+            button("移到分组", () => moveKeys(selected), "primary"),
+            button("新建分组并移入", () => open("create-and-move", selected)),
+            button("移出全部分组", () => open("remove-all", selected)),
+            button("批量置顶", () => prepare({ action: "pin", topicKeys: selected, pinned: true })),
+            btn06("清除选择", () => setSelected([]), "link"),
+          ),
+        h(
+          "div",
+          { className: "si-columns" + (picked ? " reading" : "") + (wide ? " expanded" : "") },
+          h(
+            "aside",
+            { "aria-label": "专题分组" },
+            folders.map(([key, label, n]) =>
+              btn06(
+                h(fragment, null, h("span", null, label), el06("space"), n),
+                () => chooseFilter(key),
+                filter === key ? "chosen" : "",
+                {
+                  key,
+                  title: label + " · 主组 " + n + " 篇",
+                  onDragOver: e => {
+                    if (key && !archive) e.preventDefault();
+                  },
+                  onDrop: e => {
+                    e.preventDefault();
+                    const k = e.dataTransfer.getData("application/x-shiori");
+                    if (!busy && key && row(k))
+                      key === ":none"
+                        ? open("remove-all", selected.includes(k) ? selected : [k])
+                        : moveKeys(selected.includes(k) ? selected : [k], key);
+                  },
+                },
+              ),
+            ),
+          ),
+          el06(
+            "list",
+            !archive &&
+              visible.length > 0 &&
+              el06(
+                "line",
+                button("本页全选", () => selectAll(visible), "link"),
+                button("选中全部匹配项", () => selectAll(filtered), "link"),
+                el06("space"),
+                h("small", null, filtered.length + " 篇"),
+              ),
+            el06(
+              "rows",
+              visible.length
+                ? visible.map(t =>
+                    h(
+                      "div",
+                      {
+                        key: t.key,
+                        className: "si-row" + (picked?.key === t.key ? " chosen" : ""),
+                        draggable: !busy && !archive && t.writableScope,
+                        onDragStart: e => e.dataTransfer.setData("application/x-shiori", t.key),
+                        onContextMenu: e => {
+                          if (!busy && !archive && t.writableScope) {
+                            e.preventDefault();
+                            moveKeys(selected.includes(t.key) ? selected : [t.key]);
+                          }
+                        },
+                      },
+                      !archive &&
+                        h("input", {
+                          type: "checkbox",
+                          "aria-label": "选择 " + t.title,
+                          disabled: !t.writableScope || busy,
+                          checked: selected.includes(t.key),
+                          onChange: e => toggle(t.key, e.nativeEvent?.shiftKey),
+                        }),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "si-entry",
+                          title: t.title + " · " + t.key,
+                          onClick: () => load(t.key),
+                        },
+                        h("strong", null, t.title),
+                        h("small", null, titles.get(t.title) > 1 ? t.key + " · " : "", t.summary),
+                        h(
+                          "small",
+                          { className: "si-tags" },
+                          [
+                            groupName(t.group[0]) + (t.group.length > 1 ? " +" + (t.group.length - 1) : ""),
+                            t.pinned ? "置顶" : "",
+                            t.indexVisibility === "direct" ? "单独显示" : "",
+                            t.groupLocked ? "已锁定" : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · "),
+                        ),
+                      ),
+                      !archive &&
+                        t.writableScope &&
+                        btn06("⋯", () => moveKeys([t.key]), "link", {
+                          disabled: busy,
+                          "aria-label": "整理 " + t.title,
+                          title: "整理分组",
+                        }),
+                    ),
+                  )
+                : el06(
+                    "empty",
+                    q ? "没有找到匹配的专题" : archive ? "暂无已归档专题" : "这里还没有专题",
+                    current && !archive && button("从专题库添加", () => open("pick", [], filter)),
+                  ),
+            ),
+            max > 0 &&
+              el06(
+                "line",
+                btn06("上一页", () => setPage(pos - 1), "", { disabled: !pos }),
+                pos + 1 + " / " + (max + 1),
+                btn06("下一页", () => setPage(pos + 1), "", { disabled: pos === max }),
+              ),
+          ),
+          picked && reader(picked),
+        ),
+      );
+    }
 
     function ShioriSection(props) {
       ensureStyle();
@@ -9242,19 +12372,7 @@ var personaScopeTarget = personaScopeExplicit
       // data-main 只在 workbench 模式输出（详情页根不挂该属性）。
       var rootProps = { className: workbench ? "dshi_root dshi_rootMain" : "dshi_root" };
       if (workbench) rootProps["data-main"] = "true";
-      return h("div", rootProps,
-        h("div", { className: "dshi_hero" },
-          h("span", { className: "dshi_logo" }, "栞"),
-          h("div", { className: "dshi_heroText" },
-            h("div", { className: "dshi_title" }, "Shiori 记忆面板"),
-            h("div", { className: "dshi_titleSub" }, "dsh-shiori · 原生 bundle 面板 · 记忆的分层视图"))),
-        h("div", { className: "dshi_sticky" },
-          // F7 黄条：只读态横幅（非报错、非红色；恢复写后随轮询自动消失）。
-          readonlyNow ? h("div", { className: "dshi_roBanner", "data-role": "readonly-banner" }, readonlyBannerText(readonlyInfo)) : null,
-          // S2-3：选择器统一成一条水平行（窄屏 flex-wrap 换行）：
-          // 选工作区 / 选会话 / 记忆卡按钮 / 工作区默认卡（S2-3 从预算页搬来）。
-          h("div", { className: "dshi_selectorRow", "data-role": "selector-row" },
-            workspaceOptions.length > 0
+      var workspaceControl = workspaceOptions.length > 0
               ? h("label", { className: "dshi_label" }, "工作区（先选工作区，再选会话）",
                   h("select", {
                     className: "dshi_select",
@@ -9272,8 +12390,8 @@ var personaScopeTarget = personaScopeExplicit
                       var label = count !== undefined ? item.title + "（" + count + " 个会话）" : item.title;
                       return h("option", { key: item.workspaceId, value: item.workspaceId, title: item.path || item.workspaceId }, label);
                     })))
-              : null,
-            h("label", { className: "dshi_label" }, "会话（宿主解析，owner 授权）",
+              : null;
+      var sessionControl = h("label", { className: "dshi_label" }, modeStatus?.diagnostics?.directoryVersion ? "选择对话" : "会话（宿主解析，owner 授权）",
               sessions === null || sessions === undefined
                 ? h("input", { className: "dshi_input", placeholder: "session id", value: sessionId || manual, onChange: function (event) { setManual(event.target.value); setSessionId(event.target.value); } })
                 : h("select", {
@@ -9287,11 +12405,8 @@ var personaScopeTarget = personaScopeExplicit
                       // 有标题显示标题（超长截断），无标题回退 sessionId；
                       // option 的 title 属性放完整 sessionId，便于悬停排查。
                       return h("option", { key: id, value: id, title: id }, sessionOptionLabel(item));
-                    }))),
-            // S4 选卡按钮（评审 q-b8f480de923fa65d A）：壳条内的「会话顶部」，形态
-            // 对齐既有 .dshi_btn；显示当前卡名（getStatus.scope），global 原样显示；
-            // 窄屏卡名截断、全名走 title。不挤掉 / 不重排壳条既有按钮。
-            h("button", {
+                    })));
+      var cardControl = h("button", {
               className: "dshi_btn",
               "data-role": "persona-card-btn",
               disabled: sessionId === "",
@@ -9301,10 +12416,8 @@ var personaScopeTarget = personaScopeExplicit
                 // switched 提示不复位会一直挂着）。
                 setPersonaUi({ open: !personaCardOpen, draft: personaScopeNow === "global" ? "" : personaScopeNow, error: null, switched: false });
               }
-            }, h("span", { className: "dshi_personaName" }, "记忆卡：" + personaScopeNow)),
-            // S2-3 工作区默认卡：与「选工作区」「选会话」同一水平行；人员卡列表
-            // （getStatus.personas）非空时是下拉，空列表退回手填输入框（不锁死）。
-            h("label", {
+            }, h("span", { className: "dshi_personaName" }, (modeStatus?.diagnostics?.directoryVersion ? "切换人设 · " : "记忆卡：") + personaScopeNow));
+      var defaultControl = h("label", {
               className: "dshi_label dshi_personaDefault",
               "data-role": "default-persona",
               title: personaScopeTarget === "workspace"
@@ -9370,7 +12483,10 @@ var personaScopeTarget = personaScopeExplicit
                   "data-role": "default-persona-save",
                   disabled: defaultPersonaBusy || !workspacePersonaScope,
                   onClick: saveWorkspacePersona
-                }, defaultPersonaBusy ? "保存中…" : "保存默认卡")))),
+                }, defaultPersonaBusy ? "保存中…" : "保存默认卡")));
+      var controls = h("div", { className: "dshi_selectorRow", "data-role": "selector-row" },
+        workspaceControl, sessionControl, cardControl, defaultControl);
+      var cardForm =
           // 选卡行（展开时）：输入卡名即切（scope 名 = persona 名，切卡=换整套记忆）；
           // 「清除专属卡」把本会话条目的 persona 写成 null（回落默认解析链）。
           personaCardOpen && sessionId !== "" ? h("div", { className: "dshi_personaRow", "data-role": "persona-card-row" },
@@ -9406,17 +12522,9 @@ var personaScopeTarget = personaScopeExplicit
               onClick: personaClear
             }, "清除专属卡"),
             h("button", { className: "dshi_btn", disabled: personaBusy, onClick: function () { setPersonaUi({ open: false }); } }, "取消"),
-            personaError ? ErrorBox(personaError) : null) : null,
-          h("div", { className: "dshi_tabs" }, TABS.map(function (entry) {
-            return h("button", {
-              key: entry.id,
-              // U8 tab 图标：CSS mask 内联 SVG（dshi_tabIco-<id>，见 var CSS 尾部），
-              // 纯装饰伪元素、不进按钮子节点——label 文本仍是唯一 children，
-              // 既有标签断言与 DOM 形状零改动。
-              className: "dshi_tab dshi_tabIco dshi_tabIco-" + entry.id + (activeTab === entry.id ? " dshi_tabOn" : ""),
-              onClick: function () { setTab(entry.id); }
-            }, entry.label);
-          }))),
+            personaError ? ErrorBox(personaError) : null) : null;
+      const useLibrary = modeStatus?.diagnostics?.directoryVersion && mode === "active" && !sessionBlocked && sessionId;
+      var classicBody = h(fragment, null,
         // S2-3：工作区默认卡的结果提示放在壳条之外（壳条保持纯选择器，不塞提示行）。
         defaultPersonaOk ? h("div", { className: "dshi_ok", "data-role": "default-persona-ok" }, defaultPersonaOk) : null,
         defaultPersonaError ? ErrorBox(defaultPersonaError) : null,
@@ -9451,8 +12559,14 @@ var personaScopeTarget = personaScopeExplicit
                   // 0.5-13-4 评审口径：概览页只读——能力标签 / 水位条 / 健康状况 /
                   // 冷热分布 / 技术细节；一切写操作（整理向导、启用、auto 三档、评估、
                   // 执行、撤销、危险操作）全部落在「专题整理」页。
-                  activeTab === "overview" ? h(StatusTab, { dsh: props.dsh, sessionId: sessionId, view: "overview", onSessionUnavailable: noteSessionUnavailable }) : null,
-                  activeTab === "budgets" ? h(BudgetsTab, { dsh: props.dsh, sessionId: sessionId, notifyRestart: notifyRestart }) : null,
+                  activeTab === "overview" && !useLibrary ? h(StatusTab, { dsh: props.dsh, sessionId: sessionId, view: "overview", onSessionUnavailable: noteSessionUnavailable }) : null,
+                  activeTab === "budgets" ? h(BudgetsTab, {
+                    dsh: props.dsh, sessionId: sessionId, notifyRestart: notifyRestart,
+                    continuous: !!modeStatus?.diagnostics?.suggestionsVersion, readOnly: readonlyNow,
+                    refreshStatus: function (next) {
+                      setModeStatus(previous => previous === modeStatus ? next : previous);
+                    }, onSessionUnavailable: noteSessionUnavailable
+                  }) : null,
                   // 数据 tab（专题记忆/闪回/专题整理/人设与核心/投递体检/最近变更）：
                   // 模式探测中或非 active 时以占位替代，不发数据请求。
                   activeTab !== "overview" && activeTab !== "budgets" && modeStatus === undefined
@@ -9478,10 +12592,11 @@ var personaScopeTarget = personaScopeExplicit
                   // 专题整理（原「遗忘」）：页内二级页签——「记忆整理」= 启用卡 /
                   // 整理向导 / auto 卡 / 危险操作（StatusTab view="organize"）；「候选
                   // 审阅与执行」= 队列 / 候选 / 归档 / 分组。
-                  activeTab === "candidates" && (modeStatus === null || mode === "active") ? h(CandidatesTab, { dsh: props.dsh, sessionId: sessionId, onSessionUnavailable: noteSessionUnavailable, readOnly: readonlyNow }) : null,
+                  activeTab === "candidates" && !modeStatus?.diagnostics?.suggestionsVersion && (modeStatus === null || mode === "active") ? h(CandidatesTab, { dsh: props.dsh, sessionId: sessionId, onSessionUnavailable: noteSessionUnavailable, readOnly: readonlyNow }) : null,
                   // 人设与核心（新页）：编辑 / 每轮注入顺序两张卡（选卡 13-5 已并入壳条）。
-                  activeTab === "soul" && (modeStatus === null || mode === "active")
+                  (activeTab === "soul" || activeTab === "core") && (modeStatus === null || mode === "active")
                     ? h(SoulTab, {
+                      key: activeTab + sessionId, kind: activeTab === "core" ? "l1" : "l0", modern: !!modeStatus?.diagnostics?.directoryVersion,
                       dsh: props.dsh,
                       sessionId: sessionId,
                       onSessionUnavailable: noteSessionUnavailable,
@@ -9495,7 +12610,7 @@ var personaScopeTarget = personaScopeExplicit
                       onSwitchPersona: function (name) { return personaWrite(name, false, { keepViewToken: true }); }
                     }) : null,
                   // 0.5-4D：投递体检（数据源 getStatus.diagnostics.delivery；页面无写操作按钮）。
-                  activeTab === "delivery" && (modeStatus === null || mode === "active") ? h(DeliveryCheckupTab, { dsh: props.dsh, sessionId: sessionId, onSessionUnavailable: noteSessionUnavailable }) : null,
+                  activeTab === "delivery" && (modeStatus === null || mode === "active") ? h(DeliveryCheckupTab, { modern:!!modeStatus?.diagnostics?.cards, dsh: props.dsh, sessionId: sessionId, onSessionUnavailable: noteSessionUnavailable }) : null,
                   // key=sessionId：切会话整组件重挂，分页/批缓存状态一并归零
                   //（评审 attempt-3 阻塞 A 的宿主侧兜底；stub 直渲 tab 不走此路径）。
                   activeTab === "timeline" && (modeStatus === null || mode === "active") ? h(TimelineTab, {
@@ -9546,6 +12661,48 @@ var personaScopeTarget = personaScopeExplicit
                       });
                     }
                   }) : null));
+      if (useLibrary) {
+        return h(Library, {
+          dsh: props.dsh, status: modeStatus, sessionId, workspaceId, workbench, activeTab, setTab,
+          workspaceTargetPath, settingsProps:{dsh:props.dsh,sessionId,notifyRestart,continuous:true,readOnly:readonlyNow,
+            refreshStatus:setModeStatus,onSessionUnavailable:noteSessionUnavailable},
+          sessionControl, cardControl, defaultControl, cardForm, classicBody, scope: personaScopeNow, readOnly: readonlyNow, readonlyInfo,
+          workspaceOptions, workspaceOfSession, haveSessions, sessions: haveSessions ? sessions : [],
+          busy: sessionProbing || availability.sessionId !== sessionId,
+          focus: jumpRef.current, onSessionUnavailable: noteSessionUnavailable,
+          pickWorkspace: function (id, sid) {
+            setWorkspaceId(id);
+            setPersonaUi({ scopeTarget: null, defaultDraft: null, defaultOk: "", defaultError: null });
+            if (sid) setSessionId(sid);
+          },
+          refreshStatus: setModeStatus
+        });
+      }
+      return h("div", rootProps,
+        h("div", { className: "dshi_hero" },
+          h("span", { className: "dshi_logo" }, "栞"),
+          h("div", { className: "dshi_heroText" },
+            h("div", { className: "dshi_title" }, "Shiori 记忆面板"),
+            h("div", { className: "dshi_titleSub" }, "dsh-shiori · 原生 bundle 面板 · 记忆的分层视图"))),
+        h("div", { className: "dshi_sticky" },
+          // F7 黄条：只读态横幅（非报错、非红色；恢复写后随轮询自动消失）。
+          readonlyNow ? h("div", { className: "dshi_roBanner", "data-role": "readonly-banner" }, readonlyBannerText(readonlyInfo)) : null,
+          // S2-3：选择器统一成一条水平行（窄屏 flex-wrap 换行）：
+          // 选工作区 / 选会话 / 记忆卡按钮 / 工作区默认卡（S2-3 从预算页搬来）。
+          controls, cardForm,
+          h("div", { className: "dshi_tabs" }, TABS.map(function (entry) {
+            return h("button", {
+              key: entry.id,
+              // U8 tab 图标：CSS mask 内联 SVG（dshi_tabIco-<id>，见 var CSS 尾部），
+              // 纯装饰伪元素、不进按钮子节点——label 文本仍是唯一 children，
+              // 既有标签断言与 DOM 形状零改动。
+              className: "dshi_tab dshi_tabIco dshi_tabIco-" + entry.id + (activeTab === entry.id ? " dshi_tabOn" : ""),
+              onClick: function () { setTab(entry.id); }
+            }, entry.label);
+          }))),
+        mode==="active" && modeStatus && !modeStatus.diagnostics?.directoryVersion && activeTab==="topics" ?
+          h("div",{className:"dshi_hint"},"当前服务端未提供新版目录接口，手动归组需升级或重新加载插件。") : null,
+        classicBody);
     }
 
     // ── F2 消息底部按钮（conversation.chat.assistant-actions 插槽，5D 重做）──

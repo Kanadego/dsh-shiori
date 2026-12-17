@@ -5,7 +5,7 @@
 // 重新执行组件函数 → DOM 更新）。SYNTHETIC，非浏览器实机。
 //
 // 覆盖任务书面板验收：
-// - 12 项表单（当前值 / 默认值 / 范围 / 单位 / 说明）——默认值与规格一律取自
+// - 12 项表单（当前值 / 默认值 / 范围，中文标签与说明见 ui-budget）——默认值与规格一律取自
 //   服务端 DTO（TEMPERATURE_DTO），测试内不再抄第二份；
 // - 改值 → 预览出现「会冷却 / 会恢复」两张清单与 L1 字符净变化；
 // - 保存顺序：scope.mutate → 快照确认 → recordTemperatureChange → 审计多一条；
@@ -98,7 +98,7 @@ const PREVIEW_DTO = {
   candidate: { tiers: { active: 1, cool: 2, cold: 2, frozen: 0 } },
   transitions: [
     { key: "alpha", scopeId: "amber", from: "active", to: "cold", T_from: 60, T_to: 20, reason: "账本回放：read 0 / updated 1", chars: 20 },
-    { key: "beta", scopeId: "amber", from: "active", to: "cool", T_from: 55, T_to: 24, reason: "账本回放：read 1 / updated 0", chars: 10 },
+    { key: "beta", scopeId: "amber", from: "active", to: "cool", T_from: 55, T_to: 55, reason: "账本回放：read 1 / updated 0", chars: 10 },
     { key: "gamma", scopeId: "amber", from: "cool", to: "cold", T_from: 24, T_to: 18, reason: "账本回放：read 2 / updated 0", chars: 15 },
     { key: "delta", scopeId: "amber", from: "cool", to: "active", T_from: 24, T_to: 70, reason: "账本回放：read 5 / updated 0", chars: 5 },
     { key: "epsilon", scopeId: "amber", from: "cold", to: "cool", T_from: 22, T_to: 30, reason: "账本回放：read 4 / updated 0", chars: 7 },
@@ -223,8 +223,8 @@ async function settle(panel, { rounds = 8, advanceMs = 0 } = {}) {
   }
 }
 
-async function mountBudgets(dsh) {
-  const panel = await harness.mount({ tab: "budgets", dsh });
+async function mountBudgets(dsh, modeStatus) {
+  const panel = await harness.mount({ tab: "budgets", dsh, modeStatus });
   await settle(panel);
   // 0.5 批次 13 · s2：温度参数移到「设置 → 温度」子页；挂载后先切子页。
   // 断言只增不减：原有用例的判据（表单/预览/审计…）逐条保留在下方。
@@ -244,7 +244,25 @@ function auditEntries(panel) {
   return panel.findAll('[data-role="temperature-audit-entry"]');
 }
 
-test("热度参数面板：12 项表单（当前/默认/范围/单位/说明），审计初始为空", async () => {
+test("降温示例初次可见，支持手动回放与编辑后对比，不写入设置", async () => {
+  const order = [], scopeState = makeScope(TEMPERATURE_DTO.defaults, order);
+  const { dsh, calls } = makeDsh({scopeState, order});
+  const panel = await mountBudgets(dsh);
+  try {
+    const example = () => panel.textOf('[data-role="temperature-example"]');
+    assert.match(example(), /满 61 天/);
+    panel.click('[data-role="temperature-run"]');
+    await settle(panel);
+    assert.match(example(), /热 2 · 温 2/);
+    panel.change('input[data-temp-input="s0Days"]', "14");
+    await settle(panel);
+    assert.match(example(), /满 29 天/);
+    assert.equal(calls.filter(c => c.method === "simulateTemperature").length,2);
+    assert.equal(scopeState.mutateCalls.length,0);
+  } finally { panel.unmount(); }
+});
+
+test("热度参数面板：12 项表单（当前/默认/范围，不显示内部参数名），审计初始为空", async () => {
   const scopeState = makeScope(TEMPERATURE_DTO.defaults, []);
   const { dsh } = makeDsh({ scopeState });
   const panel = await mountBudgets(dsh);
@@ -256,8 +274,8 @@ test("热度参数面板：12 项表单（当前/默认/范围/单位/说明）�
       const spec = TEMPERATURE_DTO.specs[key];
       const row = panel.textOf(`[data-temp-key="${key}"]`);
       assert.ok(row.includes("范围 " + spec.min + " ~ " + spec.max), key + " 范围来自 DTO specs");
-      assert.ok(row.includes("（" + spec.unit + "）"), key + " 单位来自 DTO specs");
-      assert.ok(row.includes(spec.description), key + " 说明来自 DTO specs");
+      assert.ok(!row.includes(key));
+      assert.doesNotMatch(row,/无量纲|Topic|Smax|alpha/);
       assert.ok(row.includes("默认 " + TEMPERATURE_DTO.defaults[key]), key + " 默认值来自 DTO defaults");
     }
     const text = panel.textOf('[data-role="temperature-settings"]');
@@ -297,15 +315,15 @@ test("热度参数面板：改值 → 预览两张清单 + L1 净变化；保存
     assert.equal(PREVIEW_DTO.l1DeltaChars, entering - leaving, "l1DeltaChars = 迁入 − 迁出");
 
     const previewText = panel.textOf('[data-role="temperature-preview"]');
-    assert.ok(previewText.includes("active " + PREVIEW_DTO.candidate.tiers.active
-      + " · cool " + PREVIEW_DTO.candidate.tiers.cool
-      + " · cold " + PREVIEW_DTO.candidate.tiers.cold
-      + " · frozen " + PREVIEW_DTO.candidate.tiers.frozen), "候选分级分布三项计数正确");
+    assert.ok(previewText.includes("热 1 · 温 2 · 冷 2 · 冻结 0"));
+    assert.ok(previewText.includes("热 2 · 温 2 · 冷 1 · 冻结 0"));
+    assert.doesNotMatch(previewText,/active|frozen|read |updated /);
     const cooling = panel.textOf('[data-role="temperature-cooling"]');
     const restoring = panel.textOf('[data-role="temperature-restoring"]');
-    assert.ok(cooling.includes("会冷却（3）") && cooling.includes("alpha") && cooling.includes("beta") && cooling.includes("gamma"), "会冷却清单含 alpha/beta/gamma");
-    assert.ok(restoring.includes("会恢复（2）") && restoring.includes("delta") && restoring.includes("epsilon"), "会恢复清单含 delta/epsilon");
-    assert.ok(cooling.includes("active → cold") && cooling.includes("字符 20") && cooling.includes("理由："), "每条含 from→to、字符影响与理由");
+    assert.ok(cooling.includes("降档（3）") && cooling.includes("alpha") && cooling.includes("beta") && cooling.includes("gamma"), "会冷却清单含 alpha/beta/gamma");
+    assert.ok(restoring.includes("升档（2）") && restoring.includes("delta") && restoring.includes("epsilon"), "会恢复清单含 delta/epsilon");
+    assert.match(cooling,/热度未变，分界线改变/);
+    assert.ok(cooling.includes("热 → 冷") && cooling.includes("60.0 → 20.0"));
     assert.ok(panel.textOf('[data-role="temperature-l1-delta"]').includes("+" + PREVIEW_DTO.l1DeltaChars), "L1 字符净变化与夹具一致");
 
     assert.ok(panel.click('[data-role="temperature-save"]'), "保存按钮可点");
@@ -379,7 +397,7 @@ test("热度参数面板：逐项恢复默认 + 恢复全部默认把 12 项复�
   }
 });
 
-test("热度参数面板：非法值当场红字（服务端 INVALID_INPUT 原文），保存禁用", async () => {
+test("热度参数面板：非法值当场红字（中文交叉校验），保存禁用", async () => {
   const order = [];
   const scopeState = makeScope(TEMPERATURE_DTO.defaults, order);
   const { dsh } = makeDsh({ scopeState, order });
@@ -390,8 +408,8 @@ test("热度参数面板：非法值当场红字（服务端 INVALID_INPUT 原�
     const invalid = panel.find('[data-role="temperature-invalid"]');
     assert.ok(invalid, "非法值出现红字");
     const invalidText = panel.textOf('[data-role="temperature-invalid"]');
-    assert.ok(invalidText.includes("restoreThreshold"), "红字使用服务端 message（含键名）");
-    assert.ok(invalidText.includes("coolThreshold + " + TEMPERATURE_DTO.hysteresis), "红字带交叉校验规则");
+    assert.match(invalidText,/恢复线至少要比冷却线高 10 分/);
+    assert.doesNotMatch(invalidText,/restoreThreshold|coolThreshold/);
     const saveButton = panel.find('[data-role="temperature-save"]');
     assert.ok(saveButton && saveButton.getAttribute("disabled") === "true", "预览非法时保存按钮禁用");
     assert.equal(scopeState.mutateCalls.length, 0, "非法值不会写设置");
@@ -559,8 +577,7 @@ test("热度参数面板：预览渲染服务端 warning（有 warning 可见，
     await settle(panel);
     assert.ok(panel.find('[data-role="temperature-preview-warning"]'), "有 warning 时预览块出现告警行");
     const warningText = panel.textOf('[data-role="temperature-preview-warning"]');
-    assert.ok(warningText.includes("⚠"), "告警行带 ⚠ 前缀（与其余降级告警同款样式）");
-    assert.ok(warningText.includes("已跳过 2 个无法读取的 topic 文件"), "告警行逐字渲染服务端 warning");
+    assert.ok(warningText.includes("已跳过 2 个无法读取的专题文件"));
     assert.ok(panel.find('[data-role="temperature-preview"]'), "预览块照常在");
   } finally {
     panel.unmount();
@@ -748,7 +765,17 @@ test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审�
     listSessions: async () => [{ sessionId: "session-e2e" }],
   };
 
-  const panel = await mountBudgets(dsh);
+  // harness 的子组件共用顺序状态槽。以真实探测结果挂载，避免先挂旧壳、异步
+  // 切到分栏壳时把预算页的旧状态槽错配给导航。真实 React 在切树时会重挂。
+  const modeStatus = await dsh.call("getStatus", "session-e2e", {});
+  assert.equal(modeStatus.diagnostics.directoryVersion, 1);
+  // 目录、审计、自动整理来自不同的真实文件读取，等到目标元素出现再断言内容。
+  async function waitForResult(ui, role) {
+    for (let i = 0; i < 120 && !ui.find('[data-role="' + role + '"]'); i++) {
+      await settle(ui, { rounds: 2 });
+    }
+  }
+  const panel = await mountBudgets(dsh, modeStatus);
   try {
     // 表单当前值来自真实服务端 current（装配默认 = DTO 默认值）。
     assert.equal(inputValue(panel, "coolThreshold"), String(TEMPERATURE_DTO.defaults.coolThreshold),
@@ -756,6 +783,7 @@ test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审�
     assert.ok(panel.change('input[data-temp-input="coolThreshold"]', "30"), "改 coolThreshold=30");
     // 真实 RPC 是真 fs I/O：SYNTHETIC 用例的缺省 8 轮 flush 不够等它落地，这里加轮。
     await settle(panel, { rounds: 24 });
+    await waitForResult(panel, "temperature-preview");
     assert.ok(panel.find('[data-role="temperature-preview"]'), "真实 simulateTemperature 预览出现（空库回放不报错）");
 
     assert.ok(panel.click('[data-role="temperature-save"]'), "保存可点");
@@ -769,6 +797,7 @@ test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审�
     assert.equal(rpcCalls.filter((call) => call.method === "executePlan" || call.method === "listCandidates").length, 0,
       "保存当刻 executePlan/listCandidates 零调用");
 
+    await waitForResult(panel, "temperature-saved");
     // 回执端：真实回执 recorded:true（live 比对通过、diff 出 1 项变更）。
     const saved = panel.textOf('[data-role="temperature-saved"]');
     assert.ok(saved.includes("已保存并记录审计（1 项变更）"), `真实回执文案，实际：${saved}`);
@@ -788,8 +817,9 @@ test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审�
 
     // 时间线读取端：真实「最近变更」页（壳层 loadOrgStream → getTemperatureSettings
     // + getAutoStatus 两个真实 RPC）渲染出同一条审计条目。
-    const panelTl = await harness.mount({ tab: "timeline", dsh });
+    const panelTl = await harness.mount({ tab: "timeline", dsh, modeStatus });
     await settle(panelTl, { rounds: 16 });
+    await waitForResult(panelTl, "timeline-org-stream");
     try {
       const stream = panelTl.find('[data-role="timeline-org-stream"]');
       assert.ok(stream, "最近变更页渲染合并流");

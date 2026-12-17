@@ -3,11 +3,13 @@
 ## 0. 先读什么
 
 1. 需要架构、参数、错误码全貌：读 [DESIGN.md](./DESIGN.md)。
-2. 需要验证用户可见行为：读 [USAGE-GUIDE.md](./USAGE-GUIDE.md)。
-3. 需要发布说明与升级动作：读 [CHANGELOG.md](./CHANGELOG.md)。
-4. 本文用于定位源码与约束；**当前代码与测试优先于任何文档**，行号只作导航。
+2. 需要验证用户可见行为：读 [USAGE-GUIDE.md](./docs/USAGE-GUIDE.md)。
+3. 当前系列读 [README](README.md)，升级演练读 DESIGN §7，历史版本读 [CHANGELOG.md](./CHANGELOG.md)。
+4. 本文用于定位源码与约束；**当前代码与测试优先于任何文档**，入口以实际导出和调用点为准。
 
 项目是 Cordis 插件，Node >= 24、纯 ESM `.mjs`、无构建步骤。入口 `index.mjs`；生产主流程在 `src/plugin/controller.mjs`。`src/runtime/` 是另一套高层运行时装配器，不是 controller 的现成替代层。当前工作树的 `package.json/files` 发布 `index.mjs`、`icon.png`、`bin`、`src`、`client`、`scripts`、`test`、`cordis.patch.yml`、`README.md`、`CHANGELOG.md`、`LICENSE`；DESIGN、AGENTS、USAGE-GUIDE 与 `docs/` 只留在仓库里，不随包发布。
+
+**子代理门控**只认 header.origin 为 subagent 或正整数 delegationDepth。证据不可用时放行。四处注入判定需同步，工具调用仍可用，自动调度先于 pre-step 门控。
 
 ## 1. 最短任务路由
 
@@ -17,13 +19,20 @@
 | 新增模型工具 | `src/host/tools.mjs` 或 `src/sparks/tools.mjs` | `src/plugin/tool-schemas.mjs`（**输出**契约）、19 工具数量断言、协议/客户端 tool 清单 |
 | 改工具参数 | 上述两个 tools 文件的 `inputSchema` | execute 校验、host protocol 若有镜像、模型工具集成测试 |
 | 改 scope / 人设选择 | `src/plugin/scope.mjs` | persona 热读、controller 四处注入、工具绑定 scope、防 payload 伪造测试 |
-| 改 L0/L1 注入 | `src/plugin/controller.mjs` 的 sections / waterfall | `src/plugin/persona.mjs`、`src/core/render.mjs`、投影回退与 subagent gate |
+| 改 L0/L1 注入 | `src/plugin/controller.mjs` 的 sections / waterfall | `src/plugin/persona.mjs`、`src/core/index-projection.mjs`、`src/core/render.mjs`、投影回退与 subagent gate |
 | 改 L2 命中 | `src/sparks/match.mjs` | `src/sparks/delivery.mjs`、`src/plugin/state.mjs`、epoch 与 literalHitIds 诊断 |
 | 改事务 / CAS / 崩溃恢复 | `src/storage/store.mjs` | `journal.mjs`、`lockfile.mjs`、service、timeline 与故障注入测试 |
+| 改手动归组或撤销 | `src/plugin/group-adjustment.mjs`、`protocol.mjs` | `management.mjs`、`state.mjs`、service/store 的 indexPatch、`test/plugin/group-adjustment.test.mjs`、`test/storage/crash.test.mjs` |
 | 改组管理 | `src/host/tools.mjs/createGroupManageTool` | `src/core/groups.mjs`、`src/storage/groups.mjs`、service/store groups 原子提交 |
 | 改整理 / 遗忘 / 温度 | `src/forgetting/params.mjs` 或对应 executor | `src/plugin/management.mjs`、auto 调度、plan 授权、撤销与审计 |
+| 改 0.6 选卡与编辑 | `client/index.js` 的 Cards06、Editor06 和 Library | `management.mjs` 的 panelCards、resolveCard，`protocol.mjs`，`test/plugin/panel-cards.test.mjs`。预览不改对话，恢复默认删除专属映射 |
+| 改 0.6 搜索与关联 | Find06、Archived06、Relations06 | getMemoryView.lookup 限当前对话，getGraph.relationsFor 读取原始有向关系。画布边不可用于判断方向 |
+| 改概览快捷卡片 | `client/index.js` 的 `Home06`、`MiniGraph06` | `client/shiori.css` 与内嵌 CSS 同步。核对 `test/plugin/ui-directory.test.mjs` 的概览测试 |
+| 改自动整理设置 | `client/index.js` 的 `BudgetsTab` 与 `StatusTab` 的 `auto` 视图 | 新面板由 `suggestionsVersion` 启用，旧面板走原整理页。核对 `test/plugin/ui-directory.test.mjs` 的启停测试 |
+| 改持续整理建议 | `src/organize/suggestions.mjs`、`client/index.js` 中的 `Suggestions06` | `getMemoryView.review`、`onboardingMark.decision`、`state.suggestionStore`、`test/organize/suggestions.test.mjs`，保留旧向导协议 |
+| 改 0.6 专题主路径 | `client/index.js` 的 Library、Directory06、Dialog06 | `client/shiori.css` 和内嵌 CSS 同步，保留目录能力探测，核对 ui-directory 与 directory-panel 测试 |
 | 改面板 | `client/index.js` | `src/plugin/management.mjs`、`protocol.mjs`、`client-rpc.mjs`、真实响应形状 |
-| 改侧边栏入口 | `client/index.js/readSidebarEntryFlag` | `ui.sidebarEntry` 装配期语义，不标 volatile |
+| 改侧边栏入口 | `client/index.js/sidebarEntryFlagOfSnapshot` | `ui.sidebarEntry` 随 ui 整块 volatile，订阅快照即时注册或释放槽位 |
 | 改语义召回 | `src/semantic/` | controller provider 装配、模型缓存迁移、索引重建与失败回退 |
 | 发布打包 | `package.json` | `scripts/verify-package.mjs`、`npm run test:release`、`npm run verify:package` |
 
@@ -33,22 +42,23 @@
 - 入口：Cordis 具名导出，`name="shiori"`，`inject=["tools","systemPrompt"]`。
 - 默认 `shadow`；active 需 `mode=active` 且 `allowActive=true`。
 - 四层：L0 Persona、L1 Core + 派生索引、L2 Spark、L3 Topic。
-- 双根：`dataRoot` 长期业务数据；`stateRoot` 可重建账本。真实路径不得相同或嵌套。
+- 双根：`dataRoot` 长期业务数据；`stateRoot` 运行账本与派生索引，备份须保留历史。真实路径不得相同或嵌套。
 - scope 优先级：`sessionPersonas > workspacePersonas（最长边界）> defaultPersona > global`。
 - 工具身份由可信宿主固定；payload 不允许自传 scope/root/ownerId。
-- 19 个模型工具 = 11 个 L0/L1/L3 + 8 个 L2。`semantic_rebuild` / `semantic_download` 是 controller 特殊操作，不占这 19 个。
+- `toolMode` 在控制器装配时按 `src/plugin/tool-surface.mjs` 选取 full 19 / standard 12 / lite 10。改声明同时跑 `test/plugin/tool-modes.test.mjs` 与 `tool-surface-baseline.test.mjs`。
+- 完整 19 个模型工具 = 11 个 L0/L1/L3 + 8 个 L2。`semantic_rebuild` / `semantic_download` 是 controller 特殊操作，不占这 19 个。
 - 21 个管理 RPC：`getStatus, getMemoryView, getGraph, executeTool, listCandidates, analyze, reviewCandidate, previewPlan, executePlan, getTimeline, destroyData, onboardingPreview, onboardingApply, onboardingMark, getTemperatureSettings, simulateTemperature, recordTemperatureChange, getAutoStatus, runAutoEvaluation, applyAutoChanges, undoAutoRun`。
 - 方法名由 `src/plugin/client-rpc.mjs/CONTRACT_METHODS`、`protocol.mjs/MANAGEMENT_METHODS`、controller 清单与 client 清单交叉断言；改清单必须同步。
 - 输入 schema 权威：`src/host/tools.mjs`、`src/sparks/tools.mjs`。`src/plugin/tool-schemas.mjs` 是输出 schema，不要拿它推输入必填项。
 
 ## 3. 模型工具参数卡
 
-`?` 表示可选。`service.mutate` 类写工具支持可选 `operationId` 幂等重放；省略由服务端生成，重试同一次写入必须复用同值。`group_manage create/update` 虽在 schema 中接受 `operationId`，但当前未将其用于实际写入，不能据此承诺幂等重试。下表的 `expectedRevision` 是否强制，以 tools 文件当前实现为准。
+`?` 表示可选。`service.mutate` 类写工具支持可选 `operationId` 幂等重放；省略由服务端生成，重试同一次写入必须复用同值。`group_manage create/update`  通过 service 传递 `operationId`。只有相同的底层事务载荷可以重放，工具重新读取后的版本可能不同。下表的 `expectedRevision` 是否强制，以 tools 文件当前实现为准。
 
 | 工具 | 输入要点 | 实现 |
 | --- | --- | --- |
 | `soul_read` | 无 | `host/tools.mjs` |
-| `soul_update` | `content`、`operationId?` | 同上；服务端读当前 revision 后 CAS，不是调用方传 revision |
+| `soul_update` | `content`、`operationId?` | 模型仍由服务端读当前 revision 后 CAS。管理面板另带编辑原版本 |
 | `memory_read` | `topic?` | 同上；无参/core/core.md 读渲染 L1；topic 读正文；非 topic 的组 key 读成员目录，无正文 |
 | `memory_search` | `query`、`limit?`(1–20，默认 5)、`includeArchived?` | 同上；topic 归档默认含摘要，includeArchived 额外控制 Spark 冷卡 |
 | `memory_append` | `section`、`content`、`topic?`、`operationId?` | 同上；read-then-CAS |
@@ -57,7 +67,7 @@
 | `topic_append` | `topic`、`section`、`content`、`group?`、`operationId?` | 同上；topic 必须存在；group 省略则保留原组 |
 | `memory_list_topics` | 无 | 同上；只列元数据，不返回正文 |
 | `topic_create` | `topic`、`title`、`summary`、`group?`、`operationId?` | 同上；summary 必填且单行；title ≤200 UTF-16 chars；core 别名保留 |
-| `group_manage` | `action`(list/create/update/delete/repair)、`key?`、`title?`、`summary?`、`order?`、`migrateTo?`、`operationId?` | 同上；create 需 key/title/order，summary 可省略并落为空串；delete 非空组需 migrateTo；create/update 当前不使用 operationId 写入 |
+| `group_manage` | `action`(list/create/update/delete/repair)、`key?`、`title?`、`summary?`、`order?`、`migrateTo?`、`operationId?` | 同上；create 需 key/title/order，summary 可省略并落为空串；delete 非空组需 migrateTo；create/update 走纯组事务（旧适配器除外） |
 | `spark_save` | `content`、`title`、`triggers`、`vitality` 必填；`summary?`、`entities?`、`links?`、`expectedRevision?`、`operationId?` | `sparks/tools.mjs`；vitality 为 evergreen/ephemeral |
 | `spark_read` | `id` | 同上；含归档/被替代历史，跨 scope 不泄露 |
 | `spark_update` | `id`、`patch`（至少一个允许字段）、`expectedRevision?`、`operationId?` | 同上；patch 不允许 id/scope/state |
@@ -68,65 +78,26 @@
 
 写工具测试若复用 fixture，fixture 必须满足完整服务契约；不要在测试里用过度简化的 fake 掩盖生产校验。
 
-## 4. 模块 F/R/A/S 卡
+## 4. 文件级修改索引
 
-**F** = 核心职责；**R** = 修改时必须一起理解的对象；**A** = 对外接口/契约；**S** = 不能由前三项推断的隐性约束。
+采用 [AOCI-CODE Object FRAS v2](https://github.com/aoci-spec/aoci-code/blob/v0.2.0/spec/public/aoci-object-fras-v2.txt) 的四字段语义。此处为人工维护的 Markdown 导航，未初始化正式 Volume 或标签字典。F 定位职责，R 指向必须联读的仓库路径，A 给出稳定入口，S 只记容易误改的约束。修改前复核目标文件、关联文件与覆盖测试。
 
-### 插件装配与控制器
-
-- **F**：把配置变成 active/shadow 运行态，注册 sections、waterfall、pre-step、工具、RPC，并管理降级与清理。
-- **R**：`index.mjs`、`plugin/config.mjs`、`plugin/scope.mjs`、`plugin/management.mjs`、`plugin/client-rpc.mjs`、`protocol.mjs`。
-- **A**：Cordis `apply`、卸载函数、21 个管理 RPC、19 个模型工具、诊断快照。
-- **S**：生产 shadow 不注册 sections/tools/pre-step，也不能浏览业务数据；根不可写的 active 仍可能注册工具但执行为 `UNSUPPORTED`。`getStatus` 稳态读 pre-step 快照，首轮或快照重算失败兜底可能读盘，因此不纳入 in-flight drain。清理逆序执行并保留原异常。
-
-### 配置与 live refs
-
-- **F**：唯一配置规范化入口；拒绝未知键、校验真实根、派生水位与温度。
-- **R**：`src/core/config.mjs`、`src/forgetting/params.mjs`、`index.mjs/buildLiveRefs`、controller 设置快照。
-- **A**：`normalizePluginConfig`、`verifyPluginRoots`、`Config`、`DEFAULT_CONFIG`。
-- **S**：`softChars/hardChars` 优先于 ratio。volatile 只说明宿主可热写：人设映射下一次调用读取，温度/forgetting 执行层读取，budgets/mode/allowActive 等仍受装配快照限制。非法温度不 clamp。
-
-### Scope 与子代理门控
-
-- **F**：从宿主证据确定 scope，并统一四处注入的子代理判定。
-- **R**：`plugin/persona.mjs`、controller 的 waterfall/sections/pre-step、工具工厂的 scope 绑定。
-- **A**：scope resolver、`isSubagentAgent`、`sessionEvidenceFromAgent`。
-- **S**：只读 `header.origin === "subagent"` 或整数 `delegationDepth > 0`；不读 `parentSession`。header 缺失/异常 fail-open。工具路径不受影响，auto 调度位于 pre-step 子代理门控之前。
-
-### Storage、事务与锁
-
-- **F**：Core/Topic 持久化、CAS、两阶段提交、崩溃恢复与跨进程互斥。
-- **R**：`storage/store.mjs`、`journal.mjs`、`lockfile.mjs`、`paths.mjs`、service、timeline。
-- **A**：`commit/mutate`、revision、operationId、journal phase、稳定错误码。
-- **S**：发现目标文件被外部改动时不得覆盖回滚。Core 正文与派生索引分离；完整渲染预算才决定 L1 是否超限。不要手改 journal/staging 来“修复”运行中的库。
-
-### 多宿主座位
-
-- **F**：选唯一写权宿主并维持心跳。
-- **R**：`host/seat.mjs`、`host/readonly-guard.mjs`、controller 诊断与降级。
-- **A**：座位 JSON、held/owner 状态、heartbeat/release 诊断。
-- **S**：按仍存活座位最早 `startedAt` 决胜，同值按 `instanceId`；不是启动顺序锁。心跳失败不立即转只读。座位目录不可写时 fail-open，单写保证降级必须可观测。
-
-### Spark 召回与投递
-
-- **F**：0 跳种子、seen 锚点、1 跳关联、附件投递与去重账。
-- **R**：`sparks/match.mjs`、`delivery.mjs`、`store.mjs`、`plugin/state.mjs`、`host/compress-probe.mjs`。
-- **A**：`matchSparks`、`seenKeyFor`、seeds/related/anchors/literalHitIds、delivery 状态机。
-- **S**：seen 过滤发生在 seed 截断前；NFC + 英文大小写折叠；ASCII 词用词边界；实体出现 >5 不扩散；显式 link 优先。epoch 只由成功压缩证据推进。`literalHitIds` 包含被截断命中，不能为“命中未入槽”误报 literal_miss。
-
-### 自动冷却与温度
-
-- **F**：按可信人类轮、开关与周期计算候选；suggest 出清单，auto 执行可逆归档/恢复。
-- **R**：`forgetting/params.mjs`、`decay.mjs`、`topic-temperature.mjs`、`auto.mjs`、`executor.mjs`、`plugin/state.mjs`、`plugin/management.mjs`。
-- **A**：12 参数、auto 状态/评估/apply/undo RPC、run 账与诊断。
-- **S**：默认 enabled=false；开启后 autoMode 默认 suggest。auto 满足条件直接 apply，无逐操作确认。只允许 archive-topic/unarchive-topic；手动归档不自动恢复；不自动改写正文、拆并、删组。保存温度本身不触发 auto。
-
-### 管理 RPC 与面板
-
-- **F**：把服务状态、图谱、整理、温度、时间线和危险操作暴露给面板。
-- **R**：`plugin/protocol.mjs`、`client-rpc.mjs`、`management.mjs`、controller 特殊操作、`client/index.js`。
-- **A**：21 方法清单、每方法 input/output schema、诊断与错误码。
-- **S**：新增方法必须同步四处清单，否则挂载即失败。计划摘要绑定底层版本，过期需重新预览。`destroyData` 仅允许 active、已启动、可写宿主的 owner principal 调用；confirm 必须精确等于当前 dataRoot，只删 dataRoot，不删除 stateRoot。
+```text
+index.mjs: F:接入 Cordis 生命周期 | R:code:src/plugin/config.mjs,code:src/plugin/controller.mjs | A:apply | S:保留宿主活引用，卸载逆序释放并保留原异常。
+src/plugin/controller.mjs: F:装配宿主记忆能力 | R:code:src/plugin/scope.mjs,code:src/plugin/management.mjs,code:src/plugin/tool-surface.mjs | A:createShioriPluginController | S:shadow 不注册注入和工具。active 根不可写时注册成功仍可能返回 UNSUPPORTED。
+src/plugin/config.mjs: F:规范化并验证插件配置 | R:code:src/core/config.mjs,code:src/forgetting/params.mjs,code:index.mjs | A:Config,normalizePluginConfig,verifyPluginRoots | S:显式字符数覆盖比例。volatile 允许宿主更新，不保证已装配策略切换。非法温度直接拒绝。
+src/plugin/scope.mjs: F:由宿主证据解析记忆范围 | R:code:src/plugin/controller.mjs,code:src/plugin/persona.mjs | A:personaForSession,scopeIdForPersona | S:显式 null 固定全局卡，删除映射才恢复继承。不可凭 parentSession 判断子代理。
+src/plugin/tool-surface.mjs: F:生成模型可见声明 | R:code:src/host/tools.mjs,code:src/sparks/tools.mjs,code:src/plugin/controller.mjs | A:projectTools,modelToolAllowed,declarationStats | S:按名称绑定原执行器。精简保留主动记录提示与触发词要求。不要同步裁剪面板管理能力。
+src/core/index-projection.mjs: F:生成常驻专题目录 | R:code:src/core/render.mjs,code:src/service/index.mjs | A:buildIndexProjection | S:主组决定折叠，缺组和命名冲突保留直读。派生目录不得写回核心正文。
+src/plugin/group-adjustment.mjs: F:提交有预览依据的目录修改 | R:code:src/plugin/management.mjs,code:src/plugin/protocol.mjs,code:src/service/index.mjs | A:previewAdjustment,executeAdjustment | S:确认时重验范围、签名和容量。纯组修改也要算预算。撤销不可覆盖后来加入的成员或正文编辑。
+src/organize/suggestions.mjs: F:生成可解释的专题建议 | R:code:src/core/index-projection.mjs,code:src/forgetting/topic-temperature.mjs | A:reviewDirectory | S:同卡近 30 天至少 3 次 read 排除收纳，但保留其组内匹配证据。搜索和查组不计阅读。允许零建议。
+src/storage/store.mjs: F:提交跨文件记忆事务 | R:code:src/storage/journal.mjs,code:src/storage/lockfile.mjs,code:src/storage/paths.mjs | A:createFileStore | S:同一重试保留 operationId。发现外部改写必须停止覆盖式回滚。不要手改运行中 journal 或 staging。
+src/host/seat.mjs: F:选出活动写入宿主 | R:code:src/host/readonly-guard.mjs,code:src/plugin/controller.mjs | A:createSeatGuard,createSeatRegistry | S:存活者按 startedAt 再按 instanceId 排序。单次心跳失败不立即切只读。座位目录不可写时须暴露单写保障降级。
+src/sparks/match.mjs: F:选择闪回种子和一跳关联 | R:code:src/sparks/delivery.mjs,code:src/plugin/state.mjs,code:src/host/compress-probe.mjs | A:matchSparks | S:先过滤已见再截断。literalHitIds 含被截断命中。只有压缩成功的证据推进 epoch。
+src/forgetting/auto.mjs: F:调度可逆冷却与恢复 | R:code:src/forgetting/executor.mjs,code:src/forgetting/params.mjs,code:src/plugin/management.mjs | A:createAutoEngine | S:手动归档不自动恢复。保存参数不触发评估。自动执行只允许归档和恢复，不改正文或归属。
+src/plugin/management.mjs: F:授权并处理面板请求 | R:code:src/plugin/protocol.mjs,code:src/plugin/client-rpc.mjs,code:src/plugin/controller.mjs | A:getMemoryView,previewPlan,executePlan,destroyData | S:销毁限已启动且可写的 active 宿主 owner。确认值须精确匹配 dataRoot，绝不连带删除 stateRoot。
+client/index.js: F:挂载 DSH 面板 | R:code:client/shiori.css,code:src/plugin/client-rpc.mjs,code:src/plugin/protocol.mjs | A:ModuleLoader,Typert | S:切对话或卡时丢弃旧响应。选卡只做预览。保持内嵌样式与样式表同步。卸载清理定时器和侧栏槽位。
+```
 
 ## 5. 红线与验证
 
@@ -149,6 +120,7 @@ npm run test:p3          # organize
 npm run test:integration # service + integration
 npm run test:p1          # runtime/completion/acceptance
 npm test                 # 全套 dev；汇总 main 与 serial-pool 数，不要只看最后一个数
+node scripts/verify-upgrade.mjs  # 仓库内对照 0.5.3，依赖 Git 历史和 tar
 npm run test:release     # 发版前完整验证
 npm run verify:package   # 导出与包结构
 ```
@@ -157,7 +129,10 @@ npm run verify:package   # 导出与包结构
 
 ## 6. 任务收尾
 
-1. 更新直接受影响的文档：行为/参数 → [DESIGN.md](./DESIGN.md)；操作路径 → [USAGE-GUIDE.md](./USAGE-GUIDE.md)；升级动作 → [CHANGELOG.md](./CHANGELOG.md)；源码导航 → 本文。
+1. 更新直接受影响的文档：行为/参数 → [DESIGN.md](./DESIGN.md)；操作路径 → [USAGE-GUIDE.md](./docs/USAGE-GUIDE.md)；当前系列 → README；旧系列 → [CHANGELOG.md](./CHANGELOG.md)；源码导航 → 本文。
 2. 报告改了哪些文件、跑了哪些测试、哪些未跑，并给 `file:line` 证据。
 3. 如果事实来自推测，明确标注推测；不要把文档愿望写成已实现能力。
 4. 未收到明确指令不要提交、推送、改依赖或清理用户未提交工作。
+
+
+维护五份主文档。README 只列当前系列，跨系列时将历史移入 CHANGELOG。DESIGN 保留实现边界和排障路径。docs/USAGE-GUIDE.md 只写用户任务、实际按钮、结果和恢复办法，不放代码块、配置键或内部层级。AGENTS 更新受影响文件的 F/R/A/S 与最短验证路径。阶段报告单独交付。

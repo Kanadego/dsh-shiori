@@ -17,6 +17,7 @@
  * - 不静默截断：memory_read 返回全文，无 truncated 逻辑（与 soul-md 的 20000 字符截断不同，
  *   属有意分歧，见 REPORT.md）。
  */
+import { isIsoDateOrTimestamp } from "../storage/fsutil.mjs";
 import { randomUUID } from "node:crypto";
 import { INVALID_INPUT, INVALID_STATE, UNSUPPORTED } from "./errors.mjs";
 import { TOOL_OUTPUT_SCHEMAS, renderToolOutput } from "../plugin/tool-schemas.mjs";
@@ -254,7 +255,9 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
             limit: personaMaxChars,
           });
         }
-        const current = await service.readPersona();
+        // 面板保存携带打开编辑器时取得的版本，模型仍使用原有读后提交路径。
+        const current = Object.hasOwn(a, "expectedRevision")
+          ? { revision: a.expectedRevision } : await service.readPersona();
         const result = await service.mutate({
           operationId: typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID(),
           changes: [{
@@ -274,7 +277,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
       inputSchema: {
         topic: {
           type: "string",
-          description: "Optional key. Omit or pass core/core.md for the rendered core view (legacy alias). Topic key → that topic's full body. Group key (not a topic) → the group's member directory (metadata only, no bodies).",
+          description: "Optional key. Omit this field for the rendered core view. Topic key → that topic's full body. Group key (not a topic) → the group's member directory (metadata only, no bodies).",
         },
       },
       outputSchema: TOOL_OUTPUT_SCHEMAS["memory_read"],
@@ -328,7 +331,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           // t.group[0] 且计数含归档。绝不含正文。
           const topics = await service.listTopics();
           const members = (Array.isArray(topics) ? topics : [])
-            .filter((x) => Array.isArray(x?.group) && x.group.includes(group.key))
+            .filter((x) => (x?.scopeId == null || x.scopeId === sessionScope) && Array.isArray(x?.group) && x.group.includes(group.key))
             .map((x) => ({
               key: x.key,
               title: x.title,
@@ -451,7 +454,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
       inputSchema: {
         section: { type: "string", required: true, description: "Short heading for the entry." },
         content: { type: "string", required: true, description: "The markdown text to remember." },
-        topic: { type: "string", description: "Optional topic key. Omit or pass core/core.md for the core body (legacy alias)." },
+        topic: { type: "string", description: "Optional topic key. Omit this field for the core body." },
         operationId: { type: "string", description: "Idempotency key; reuse it verbatim on retry (P5)." },
       },
       outputSchema: TOOL_OUTPUT_SCHEMAS["memory_append"],
@@ -501,7 +504,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
       description: "Replace one memory body in the CURRENT scope: omit topic for the core body, or pass a topic key to replace that topic's body (topic front-matter metadata is preserved by the service). Keep bodies accurate — stale wording is worse than no memory. Build the new content from memory_read output unless you deliberately drop entries.",
       inputSchema: {
         content: { type: "string", required: true, description: "The new full body content (markdown)." },
-        topic: { type: "string", description: "Optional topic key. Omit or pass core/core.md for the core body (legacy alias)." },
+        topic: { type: "string", description: "Optional topic key. Omit this field for the core body." },
         operationId: { type: "string", description: "Idempotency key; reuse it verbatim on retry (P5)." },
       },
       outputSchema: TOOL_OUTPUT_SCHEMAS["memory_rewrite"],
@@ -748,6 +751,8 @@ export function createTopicCreateTool({ service, getSessionInfo, now, readonlyGu
       );
     }
     const updated = clock().toISOString();
+    let createdIn;
+    try { createdIn = getSessionInfo?.()?.sessionId; } catch { /* 旧宿主无来源证据 */ }
     // S3：可选 group（缺省 [] = 未分组）；组存在性由 store.commit 校验，
     // 超软上限只给 warning 文本不报错。
     const group = a.group;
@@ -756,6 +761,7 @@ export function createTopicCreateTool({ service, getSessionInfo, now, readonlyGu
       changes: [{
         kind: "topic",
         key: topicArg,
+        ...(createdIn ? { createdIn } : {}),
         expectedRevision: null, // active scope 内创建（store 对新文件执行 null CAS）
         text: "",
         topic: { title, summary, updated, ...(group !== undefined ? { group } : {}) },
@@ -827,8 +833,12 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
   }
   validateReadonlyGuard(readonlyGuard);
 
+  function validUpdated({ updated }) {
+    return isIsoDateOrTimestamp(updated) ? { updated } : {};
+  }
+
   function topicSnapshotOf(topics) {
-    return (Array.isArray(topics) ? topics : []).map((t) => ({
+    return (Array.isArray(topics) ? topics : []).filter(t => t?.scopeId == null || t.scopeId === scopeId).map((t) => ({
       key: String(t?.key ?? ""),
       group: Array.isArray(t?.group) ? t.group : [],
     }));
@@ -849,6 +859,15 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
       }
     }
     return dangling;
+  }
+
+  // 支持目录投影的 service 必须走同一把锁、预算和 journal。兼容旧适配器。
+  async function commitGroups(groups, expectedRevision, operationId) {
+    if (typeof service.readIndexSnapshot !== "function") {
+      return writeGroups({ dataRoot, scopeId, groups, expectedRevision });
+    }
+    const receipt = await service.mutate({ operationId, changes: [], groups: { groups, expectedRevision } });
+    return { revision: receipt.changes.find(c => c.kind === "groups").afterRevision };
   }
 
   async function readGroupsOrEmpty() {
@@ -939,9 +958,7 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
             { key: entry.key, known: data.groups.map((g) => g.key) },
           );
         }
-        const written = await writeGroups({
-          dataRoot, scopeId, groups: [...data.groups, entry], expectedRevision: revision,
-        });
+        const written = await commitGroups([...data.groups, entry], revision, operationId);
         return { scope: scopeId, action, key: entry.key, created: true, revision: written.revision };
       }
       if (action === "update") {
@@ -957,11 +974,9 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
         const title = optionalString(a, "title") ?? existing.title;
         const summary = optionalString(a, "summary") ?? existing.summary;
         const order = a.order === undefined ? existing.order : a.order;
-        const entry = validateGroupEntry({ key, title, summary, order }, "group_manage.update");
+        const entry = validateGroupEntry({ ...existing, key, title, summary, order }, "group_manage.update");
         const next = data.groups.map((g) => (g.key === key ? entry : g));
-        const written = await writeGroups({
-          dataRoot, scopeId, groups: next, expectedRevision: revision,
-        });
+        const written = await commitGroups(next, revision, operationId);
         return { scope: scopeId, action, key, updated: true, revision: written.revision };
       }
       if (action === "delete") {
@@ -996,6 +1011,10 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
             { key, members },
           );
         }
+        if (!members.length && typeof service.readIndexSnapshot === "function") {
+          const written = await commitGroups(data.groups.filter(g => g.key !== key), revision, operationId);
+          return { scope: scopeId, action, key, deleted: true, migrated: [], revision: written.revision };
+        }
         let migrated = [];
         if (members.length > 0) {
           // 同一提交里完成全部组内 topic 的改挂（此刻组仍在清单里，中途失败
@@ -1009,7 +1028,7 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
               key: item.topicKey,
               expectedRevision: current.revision,
               text: current.body ?? "",
-              topic: { title: current.title, summary: current.summary, group: item.group },
+              topic: { title: current.title, summary: current.summary, ...validUpdated(current), group: item.group },
             });
           }
           // P2#12b 删组单事务（0.5-1A）：成员重挂（changes）与组条目删除（groups
@@ -1143,6 +1162,7 @@ export function createGroupManageTool({ service, dataRoot, scopeId, now, readonl
               topic: {
                 title: current.title,
                 summary: current.summary,
+                ...validUpdated(current),
                 // 只摘除悬空引用：字符串挂载里指向不存在组的条目，其余原样保留。
                 group: currentGroup.filter((g) => !(typeof g === "string" && ghosts.has(g))),
               },

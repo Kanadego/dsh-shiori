@@ -185,7 +185,7 @@ export function validateGroupEntryShared(entry, where) {
 /**
  * 校验单个组条目（groups.json 元素 / create 参数）。
  * 必填：key/title/summary/order（与文档 §S3.2 结构一致）；未知字段读取时容忍
- * （前向兼容），归一化时丢弃——清单重写后文件里保留契约四字段 + 可选 retention。
+ * （前向兼容），归一化时丢弃——清单重写后文件里保留契约四字段 + 可选 retention 和 indexMode。
  * 0.5 债收口 R2：key/title/summary 共享规则走 validateGroupEntryShared 单一
  * 实现（换行禁令由此对写入侧生效——此前写入侧放行含换行摘要、渲染侧拒绝，
  * 是两份同名契约漂移的实证）；本函数只叠加记录层字段：summary/order 必填、
@@ -195,8 +195,12 @@ export function validateGroupEntryShared(entry, where) {
  * 成员，非法值 INVALID_INPUT（不许静默纠正）；缺省时归一化结果不带该键
  * （老清单文件字节形状不变）。
  */
-export function validateGroupEntry(entry, where) {
+export function validateGroupEntry(entry, where, { legacy = false } = {}) {
   const shared = validateGroupEntryShared(entry, where);
+  // 允许读取旧清单以便逐篇显示和修复，禁止新写入不可用于目录的标题。
+  if (!legacy && (!shared.title.trim() || /[\r\n]/.test(shared.title))) {
+    throw invalidInput(`${where}: title must be a non-blank single line`);
+  }
   for (const field of ['summary', 'order']) {
     if (!Object.prototype.hasOwnProperty.call(entry, field)) {
       throw invalidInput(`${where} is missing required property "${field}"`);
@@ -215,6 +219,12 @@ export function validateGroupEntry(entry, where) {
     }
     normalized.retention = entry.retention;
   }
+  if (entry.indexMode !== undefined) {
+    if (!['folded', 'expanded'].includes(entry.indexMode)) {
+      throw invalidInput(where + '.indexMode must be folded or expanded');
+    }
+    normalized.indexMode = entry.indexMode;
+  }
   return normalized;
 }
 
@@ -222,7 +232,7 @@ export function validateGroupEntry(entry, where) {
  * 校验并归一化整个组清单数据：{version, groups}。
  * version 只认 GROUPS_VERSION；组 key 不得重复；返回全新归一化对象。
  */
-export function validateGroupsData(data, where = 'groups.json') {
+export function validateGroupsData(data, where = 'groups.json', options) {
   if (data === null || typeof data !== 'object' || Array.isArray(data)) {
     throw invalidState(`${where} 顶层必须是对象`);
   }
@@ -237,7 +247,7 @@ export function validateGroupsData(data, where = 'groups.json') {
   const seen = new Set();
   const groups = [];
   for (let i = 0; i < data.groups.length; i += 1) {
-    const entry = validateGroupEntry(data.groups[i], `${where}.groups[${i}]`);
+    const entry = validateGroupEntry(data.groups[i], `${where}.groups[${i}]`, options);
     if (seen.has(entry.key)) {
       throw invalidState(`${where} 组 key 重复: "${entry.key}"`);
     }
@@ -298,7 +308,7 @@ export function parseGroupsFile(raw, fileLabel) {
     throw invalidState(`${fileLabel} 不是合法 JSON: ${error.message}`);
   }
   try {
-    return validateGroupsData(data, fileLabel);
+    return validateGroupsData(data, fileLabel, { legacy: true });
   } catch (error) {
     if (error?.code === 'INVALID_INPUT') {
       throw invalidState(error.message, error.details);

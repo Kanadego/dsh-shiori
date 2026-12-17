@@ -9,7 +9,7 @@
 //   工具 / section / 锁；同一 scope 资源复用（不每会话另开同 scope 独占锁）；
 // - inert：shadow 且 dataRoot/stateRoot 皆 null → 不启 runtime、不接管工具 /
 //   section、不读写业务数据；仅 management.getStatus 可用，其余 NOT_CONFIGURED；
-// - active：19 工具（9 兼容 + topic_create + group_manage + 8 Spark，0.5-5C 17→19）经真实 defineTool 注册；
+// - active：按 toolMode 经真实 defineTool 注册 19 / 12 / 10 个工具。
 //   L0/L1 真实 async system-prompt/assemble waterfall 刷新；L2 经 agent/pre-step
 //   投递（仅 l2.enabled）；压缩探针订阅完成事件（同 callId direct/PTC 仅推进一次）；
 // - 0.5：语义向量写后增量维护——spark 写工具成功 → 防抖批量 embed/upsert（forget
@@ -19,7 +19,7 @@
 // - shadow（配置了 root）：纯内存只读挂载 —— 不注册工具 / section / waterfall /
 //   pre-step，不打开 completion 锁 / scope 资源 / receipt（抢独占锁会把真的
 //   active 实例挤成 LOCK_BUSY）；management 仅纯内存 getStatus。
-// - degraded（P1#8：active 但任一根 mkdir 失败）：只读/内存态降级挂载 —— 19 工具
+// - degraded（P1#8：active 但任一根 mkdir 失败）：只读/内存态降级挂载 —— 所选工具
 //   照常注册但执行一律 UNSUPPORTED（宿主工具入口 registeredToolDefs 的降级闸 +
 //   management.executeTool 的降级前置检查——面板路径不再先撞 requireStarted 的
 //   INVALID_STATE），跳过一切触盘步骤，started 不宣称；诊断经
@@ -95,6 +95,7 @@ import {
   sessionEvidenceFromAgent, rejectIdentityFields, NULL_PERSONA_SCOPE, scopeIdForPersona,
   liveSettingsForScope, readLiveRefs, normalizeForgettingConfig, isSubagentAgent,
 } from "./scope.mjs";
+import { TOOL_MODES, projectTools, declarationStats, modelToolAllowed } from "./tool-surface.mjs";
 import { TOOL_OUTPUT_SCHEMAS, renderToolOutput } from "./tool-schemas.mjs";
 import { validateRoots } from "../runtime/index.mjs";
 
@@ -125,7 +126,7 @@ const ALL_TOOL_NAMES = Object.freeze([
 // F1b：语义向量重建的保留名。它不是宿主工具——绝不加入 ALL_TOOL_NAMES、绝不
 // 经 defineTool 注册；只经 management.executeTool（wire 的 name 是自由字符串，
 // protocol.mjs 未收缩枚举）在本文件内部分发拦截，供面板「重建向量」按钮调用。
-// dispatchTool 在 ALL_TOOL_NAMES 检查之前识别它（见该函数），宿主工具面保持 19 个不变。
+// dispatchTool 在 ALL_TOOL_NAMES 检查之前识别它（见该函数），只经面板调用。
 const SEMANTIC_REBUILD_TOOL = "semantic_rebuild";
 
 // S5：模型下载的保留名（与 semantic_rebuild 同一通道：不是宿主工具，绝不加入
@@ -327,7 +328,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
      *  getStatus.diagnostics.roots 透出面板可见。
      *  每次 start 重算（修复权限 stop→start 后自动恢复完整挂载）。 */
     rootDiagnostics: [],
-    /** R3：降级挂载是否已把 19 工具注册进宿主（started 仍为 false）。真实
+    /** R3：降级挂载是否已把所选工具注册进宿主（started 仍为 false）。真实
      *  bindings 上不 stop 再 start 会二次注册同名工具——requireStartable 以此
      *  拦下并给出明确错误；cleanupGeneration 的 disposeAll 之后复位。 */
     degradedRegistered: false,
@@ -339,6 +340,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     grants: new Set(),
     /** L0/L1 同步 section 缓存（waterfall 前的安全占位；waterfall 刷新）。 */
     sectionCache: new Map(),
+    indexAssembly: new Map(),
+    toolSurface: null,
+    flashPreview: new Map(),
     /** L2 投递消息创建器（start 时装载）。 */
     createUserMessage: null,
     /** M2：写工具按 (scope, tool) 串行化的 promise 尾。 */
@@ -763,6 +767,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 同类隐私/陈旧数据回归）。此处运行时调用，两 Map 的 const 初始化早已完成
     // （无 TDZ）；清空后下一次 getStatus 走兜底重算（scope 已关 → available:
     // false / scope-not-open，重开后从零开始）。
+    ctrl.flashPreview.clear();
     deliveryCheckupSnapshots.clear();
     deliveryCheckupRefreshChains.clear();
     return errors;
@@ -1292,7 +1297,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   /** 工具注册形态（真实 defineTool 之外的统一执行入口）。 */
   function registeredToolDefs() {
-    return ALL_TOOL_NAMES.map((name) => ({
+    const definitions = ALL_TOOL_NAMES.map((name) => ({
       name,
       description: toolDescription(name),
       inputSchema: toolInputSchema(name),
@@ -1300,6 +1305,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       outputRender: renderToolOutput,
       isConcurrencySafe: () => !WRITE_TOOL_NAMES.has(name),
       async execute(args, exec) {
+        if (!modelToolAllowed(settings.toolMode, name)) fail("UNSUPPORTED","tool unavailable in current mode",{});
         const evidence = sessionEvidenceFromExec(exec);
         // P1#8 降级闸（R2 起是宿主工具路径上唯一的一道，dispatchTool 里的重复
         // 死代码已删）：降级挂载不宣称 started，这里的 started 检查会先把调用
@@ -1326,6 +1332,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       },
       presentCall: (args) => ({ card: "generic", title: name, kind: "other", rawInput: args }),
     }));
+    const profiles = {};
+    let selected;
+    for (const mode of TOOL_MODES) {
+      const tools = projectTools(definitions, mode);
+      profiles[mode] = declarationStats(tools);
+      if (mode === settings.toolMode) selected = tools;
+    }
+    ctrl.toolSurface = { mode:settings.toolMode, profiles, measuredAt:nowIso(), degraded:ctrl.rootDiagnostics.length > 0 };
+    return selected;
   }
 
   /** 工具描述 / 输入 schema 取自每 scope 资源的原型定义（惰性创建最小资源描述）。 */
@@ -1377,6 +1392,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     return assembly.sections.find((s) => s?.name === name);
   }
 
+  // 每个会话只留最近一次装配状态，绝不把面板重读当成投递证据。
+  function noteIndex(sessionId, scopeId, status) {
+    const records = ctrl.indexAssembly;
+    records.delete(sessionId);
+    records.set(sessionId, { scopeId, status });
+    if (records.size > 128) records.delete(records.keys().next().value);
+  }
+
   async function assembleWaterfall(assembly, context, next) {
     const result = await next();
     // 子代理注入门控（唯一口径 isSubagentAgent，scope.mjs）：子代理会话不注入
@@ -1416,6 +1439,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       ? entryComplete.map((s) => ({ name: String(s?.name), scope: "entry" }))
       : scopedProbe.state === "ok" ? scopedProbe.sections : [];
     if (shadowSections.length > 0) {
+      const session = sessionEvidenceFromAgent(context?.agent);
+      if (session) noteIndex(session.sessionId, null, "overridden");
       ctrl.diag.assemblyCompleteShadowed += 1;
       ctrl.diag.assemblySkips.push(
         `complete(${shadowSections.map((s) => `${s.name}@${s.scope}`).join(",")}): `
@@ -1449,6 +1474,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
       // B7：逐段错误隔离——一张坏卡只降级自己，不打挂整轮提示词装配。
       // 只替换成功读取的 section；读取失败的保留宿主原样并计诊断。
+      let indexStatus = "current";
       const readable = new Map();
       try {
         const persona = await resources.service.readPersona();
@@ -1469,8 +1495,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           const lastvalid = await state.projectionStore.loadL1(scope.scopeId);
           ctrl.diag.l1OverBudget += 1;
           if (lastvalid !== null && lastvalid.text.length <= hardCap) {
+            indexStatus = "fallback";
             coreText = lastvalid.text;
           } else {
+            indexStatus = "placeholder";
             coreText = "[shiori] L1 core view exceeds the configured hard cap and no last-valid "
               + "projection exists; delivering diagnostic placeholder instead of truncated rules. "
               + "Repair the core file (net reduction) before the next request.";
@@ -1528,8 +1556,11 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         entry.text = readable.get(name);
         replaced += 1;
       }
+      noteIndex(evidence.sessionId, scope.scopeId,
+        !readable.has(SECTION_CORE) || !sectionEntryOf(result, SECTION_CORE) ? "unavailable" : indexStatus);
       if (replaced > 0) ctrl.diag.assembliesRefreshed += 1;
     } catch (error) {
+      noteIndex(evidence.sessionId, null, "unavailable");
       // B7：本包刷新失败绝不外抛（宿主 waterfall 是每轮必经路径）；
       // 降级为「本轮无本包改写」，保留错误诊断供面板查看。
       ctrl.diag.assemblyErrors.push(`${error?.code ?? "UNCODED"}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1864,6 +1895,12 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     //  - 非阻塞：appendRecord 不 await（topic-activity 同款异步缓冲；账本层
     //    IO 失败折叠为 {ok:false} 只计数），写失败只进 ctrl.diag 计数。
     const writeDiagnosticsRecord = (appendedIds) => {
+      // Bounded per-session evidence for the last processed human input. No card content.
+      const recent = ctrl.flashPreview;
+      recent.delete(scope.sessionId);
+      recent.set(scope.sessionId, { scopeId:scope.scopeId, at:nowIso(), count:appendedIds.length,
+        chars:appendedIds.length ? delivery.text.length : 0 });
+      if (recent.size > 128) recent.delete(recent.keys().next().value);
       try {
         if (settings.stateRoot === null) return;
         if ((ctrl.readonlyGuard?.status?.().writable ?? true) !== true) return;
@@ -2144,6 +2181,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 的 auto 块，wire 上 additionalProperties:true 纯增量）。
     autoEngine,
     autoDiagnostics: () => ({ ...ctrl.auto }),
+    flashPreview(sessionId,scopeId) {
+      const row = ctrl.flashPreview.get(sessionId);
+      return row?.scopeId === scopeId ? {at:row.at, count:row.count, chars:row.chars} : null;
+    },
+    indexAssembly(sessionId, scopeId) {
+      if (ctrl.completeShadowed.length) return "overridden";
+      const last = ctrl.indexAssembly.get(sessionId);
+      return last && (last.scopeId === null || last.scopeId === scopeId) ? last.status : "unknown";
+    },
     // 0.4 S6（review-rework a1 中-2）：仅 destroyData 使用的 scope 资源缓存
     // 失效入口——复用 stop 的清理路径 closeAllScopes（async，返回 Promise<string[]>
     // 的 close 错误数组；调用方 management.destroyData 必须 await），不新造缓存
@@ -2335,6 +2381,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 子代理门控计数同批注入（subagentGateSkips，纯内存），面板getStatus 可直接读。
     status.diagnostics = {
       ...(status.diagnostics ?? {}),
+      toolSurface: ctrl.toolSurface ? structuredClone(ctrl.toolSurface) : null,
       roots: [...ctrl.rootDiagnostics],
       subagentGateSkips: ctrl.diag.subagentGateSkips,
     };
@@ -2373,7 +2420,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
   function requireStartable() {
     if (ctrl.starting) fail("INVALID_STATE", "controller start already in progress", {});
     if (ctrl.started) fail("INVALID_STATE", "controller already started; call stop() first", {});
-    // R3：降级挂载不宣称 started，但 19 个宿主工具已经注册。此时不 stop 直接
+    // R3：降级挂载不宣称 started，但所选宿主工具已经注册。此时不 stop 直接
     // 再 start 会在真实 bindings 上二次注册同名工具（撞名抛错，且依赖底层报错
     // 文本才看得懂）。重启的唯一合法路径是 stop()→start()；这里给出明确错误，
     // 不让「直接重启」这句旧注释继续骗人。
@@ -2448,7 +2495,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       // 诊断）。apply 的 verify 降级调用不再因 mkdir 失败 throw——这里以磁盘真值
       // 决定挂载形态：任一根不可写 → 降级只读/内存态（零落盘：不建组清单 / 锁 /
       // 索引 / 座位文件）：
-      // 19 工具照常注册（宿主工具面不变，执行统一 UNSUPPORTED：宿主工具走
+      // 所选工具照常注册（宿主工具面不变，执行统一 UNSUPPORTED：宿主工具走
       // registeredToolDefs 的入口降级闸，面板走 management.executeTool 的降级
       // 前置检查），跳过一切触盘步骤（completion 锁 / 座位 / persona 预校验 /
       // scope 资源 / L0/L1 / L2）；started 不宣称（getStatus 走纯内存投影，
@@ -2598,7 +2645,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       // 真实 async waterfall：固定可信 scope → await 刷新/校验 → 仅替换本包
       // section。B4：入口排空追踪；B7：体内错误隔离。
       bindings.registerAssembleWaterfall((assembly, context, next) => trackInFlight(assembleWaterfall(assembly, context, next)));
-      // 19 工具经真实 defineTool 注册。
+      // 所选工具经真实 defineTool 注册。
       for (const def of registeredToolDefs()) {
         await bindings.registerTool(def);
       }
@@ -2637,7 +2684,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       // 触数据方法按 INVALID_STATE 拒绝，与未启动同口径），工具层经宿主工具入口
       // 的降级闸 / management.executeTool 的降级前置检查返回 UNSUPPORTED。
       // R3（语义修正）：started 留 false，但修复权限后**只有 stop()→start()**
-      // 才是合法重启——降级态已把 19 个工具注册进宿主，不 stop 再 start 会二次
+      // 才是合法重启——降级态已把所选工具注册进宿主，不 stop 再 start 会二次
       // 注册同名工具；requireStartable 以 degradedRegistered 给出明确 INVALID_STATE。
       if (result?.degraded !== true) {
         ctrl.started = true;
@@ -2772,6 +2819,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 6) 关闭 spark stores、清缓存。
     errors.push(...(await closeAllScopes()));
     ctrl.sectionCache.clear();
+    ctrl.indexAssembly.clear();
+    ctrl.toolSurface = null;
+    ctrl.flashPreview.clear();
     return errors;
   }
 

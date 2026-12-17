@@ -197,6 +197,10 @@ export function validateTopic(topic, where) {
       seenGroups.add(groupKey);
     }
   }
+  if (topic.groupLocked !== undefined && typeof topic.groupLocked !== "boolean") fail("INVALID_INPUT", where + ".groupLocked must be boolean");
+  if (topic.indexVisibility !== undefined && !["direct", "follow"].includes(topic.indexVisibility)) {
+    fail("INVALID_INPUT", where + ".indexVisibility must be direct or follow");
+  }
   if (topic.pinned !== undefined && typeof topic.pinned !== "boolean") {
     fail("INVALID_INPUT", `${where}: pinned must be a boolean when present`);
   }

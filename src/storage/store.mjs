@@ -37,7 +37,7 @@ import {
   groupsFilePath,
 } from './paths.mjs';
 import { withLock } from './lockfile.mjs';
-import { serializeTopicFile, parseTopicFile } from './frontmatter.mjs';
+import { serializeTopicFile, parseTopicFile, patchTopicIndex } from './frontmatter.mjs';
 import {
   computePayloadHash, readJournal, saveJournal, listJournals, newJournal,
 } from './journal.mjs';
@@ -52,12 +52,18 @@ import { assertEncodableUtf8, decodeUtf8Strict } from './fsutil.mjs';
 import {
   assertGroupsExist, GROUPS_VERSION, validateGroupsData, serializeGroupsFile, parseGroupsFile,
 } from '../core/groups.mjs';
+import { buildIndexProjection } from '../core/index-projection.mjs';
 import { readGroups } from './groups.mjs';
 // 0.5 批次 2 A 线：retention/archiveOrigin 枚举与默认值以 core/topics.mjs 为唯一
 // 权威（storage → core 单向依赖，与 groups 同向；frontmatter.mjs 已同款引用）。
 import { RETENTION_VALUES, ARCHIVE_ORIGIN_VALUES } from '../core/topics.mjs';
 
 const FAULT_POINTS = new Set(['prepare', 'backup', 'first-rename', 'renames', 'marker']);
+
+function creationFields(meta) {
+  return Object.fromEntries(['createdIn', 'createdOn', 'createdByHost']
+    .filter(key => meta[key] !== undefined).map(key => [key, meta[key]]));
+}
 
 function crashNow() {
   // 故障注入：模拟进程在持久阶段被强杀（仅当 factory 显式传入 faultAfter 时可达）
@@ -322,6 +328,10 @@ class FileStore {
         byKey.set(key, {
           key, title: meta.title, summary: meta.summary, scopeId,
           revision, updated: meta.updated, body, group, pinned,
+          ...creationFields(meta),
+          ...(meta.archiveRecord ? { archiveRecord: meta.archiveRecord } : {}),
+          ...(meta.groupLocked === 'true' ? { groupLocked: true } : {}),
+          ...(meta.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
           // 0.5 A 线：保留策略两字段随解析结果透传（缺省即 standing / manual）
           retention, archiveOrigin,
           ...(isCanonicalIso(meta.archivedAt) ? { archivedAt: meta.archivedAt } : {}),
@@ -385,7 +395,11 @@ class FileStore {
         return {
           key, title: meta.title, summary: meta.summary, scopeId,
           revision: sha256Buffer(raw), updated: meta.updated, body,
+          ...creationFields(meta),
+          ...(meta.archiveRecord ? { archiveRecord: meta.archiveRecord } : {}),
           group: parsed.group, pinned: parsed.pinned,
+          ...(parsed.meta.groupLocked === 'true' ? { groupLocked: true } : {}),
+          ...(parsed.meta.indexVisibility ? { indexVisibility: parsed.meta.indexVisibility } : {}),
           retention: parsed.retention, archiveOrigin: parsed.archiveOrigin,
           ...(isCanonicalIso(meta.archivedAt) ? { archivedAt: meta.archivedAt } : {}),
         };
@@ -394,13 +408,24 @@ class FileStore {
     });
   }
 
-  async snapshot() {
+  async #groupsLocked() {
+    try {
+      const { revision, data } = await readGroups({ dataRoot: this.rootReal, scopeId: this.activeScopeId });
+      return { groups: data.groups, groupsRevision: revision };
+    } catch (error) {
+      if (error.code !== 'NOT_FOUND') throw error;
+      return { groups: [], groupsRevision: null };
+    }
+  }
+
+  async snapshot({ includeGroups = false } = {}) {
     return this.withLock(async () => {
       await this.#reconcileLocked();
       const generation = await this.#readGenerationLocked();
       const { core, topics } = await this.#effectiveView();
       return {
         generation,
+        ...(includeGroups ? await this.#groupsLocked() : {}),
         core: { text: core.text, revision: core.revision, scopeId: core.scopeId },
         topics,
       };
@@ -461,13 +486,34 @@ class FileStore {
 
   // ---------- 提交 ----------
 
-  async commit({ operationId, expectedGeneration, changes, groups }) {
+  // 只允许同一范围、同一已确认请求取回回执。普通事务仍走完整 payloadHash 比对。
+  async readApprovedCommit(operationId, approvalDigest) {
     validateOperationId(operationId);
+    if (!isHex64(approvalDigest)) throw invalidInput('invalid approval digest');
+    return this.withLock(async () => {
+      const entry = await readJournal(this.rootReal, operationId);
+      if (!entry || entry.phase !== 'committed') return null;
+      if (entry.scopeId !== this.activeScopeId || entry.operationId !== operationId ||
+          entry.approvalDigest !== approvalDigest) {
+        throw revisionConflict('operationId 已被其他请求使用', { operationId });
+      }
+      if (!isCanonicalIso(entry.approvedAt) || !Array.isArray(entry.result?.changes)) {
+        throw invalidState('已提交的确认回执不完整', { operationId });
+      }
+      return { approvedAt: entry.approvedAt, result: entry.result };
+    });
+  }
+
+  async commit({ operationId, expectedGeneration, changes, groups, approvalDigest, approvedAt }, checkIndex) {
+    validateOperationId(operationId);
+    if (approvedAt !== undefined && (!isCanonicalIso(approvedAt) || !isHex64(approvalDigest))) {
+      throw invalidInput('invalid approval metadata');
+    }
     if (expectedGeneration !== undefined && expectedGeneration !== null
         && (!Number.isInteger(expectedGeneration) || expectedGeneration < 0)) {
       throw invalidInput('expectedGeneration 必须是非负整数、null 或 undefined', { expectedGeneration });
     }
-    if (!Array.isArray(changes) || changes.length === 0) {
+    if (!Array.isArray(changes) || (changes.length === 0 && groups === undefined)) {
       throw invalidInput('changes 必须是非空数组');
     }
     // P2#12b（0.5-1A）删组单事务：groups 变更（组清单全量替换，含删组）作为本
@@ -502,6 +548,7 @@ class FileStore {
     const payloadHash = computePayloadHash({
       scopeId: this.activeScopeId,
       expectedGeneration,
+      ...(approvalDigest !== undefined ? { approvalDigest } : {}),
       changes: groupsRequest !== null
         ? [...changes, { kind: 'groups', expectedRevision: groupsRequest.expectedRevision, groups: groupsRequest.data.groups }]
         : changes,
@@ -584,7 +631,10 @@ class FileStore {
           }
           key = validateKey(change.key);
           file = this.topicFile(this.activeScopeId, key);
-          buffer = this.#buildTopicBuffer(i, key, change);
+          if (change.indexPatch === undefined) buffer = this.#buildTopicBuffer(i, key, change);
+          else if (exp === null || 'text' in change || 'topic' in change) {
+            throw invalidInput('目录调整只能修改已有专题的元数据');
+          }
         }
         const targetId = `${change.kind}:${key ?? ''}`;
         if (seenTargets.has(targetId)) {
@@ -612,6 +662,11 @@ class FileStore {
           throw revisionConflict('revision CAS 失败：磁盘内容与期望哈希不一致（含手改检测）', {
             file, expectedRevision: exp, actualRevision: current,
           });
+        }
+        if (change.kind === 'topic' && change.indexPatch !== undefined) {
+          const raw = await readFileOrNull(file);
+          if (!raw || sha256Buffer(raw) !== exp) throw revisionConflict('专题已变化，请重新预览');
+          buffer = patchTopicIndex(raw, change.indexPatch, key, this.activeScopeId);
         }
         entries.push({
           change, index: i, kind: change.kind, key, file, buffer,
@@ -648,8 +703,6 @@ class FileStore {
           buffer,
           beforeGroups: beforeData.groups,
           afterGroups: groupsRequest.data.groups,
-          // 规范化后的完整清单数据（{version, groups}），供提交后组存在性校验使用。
-          afterData: groupsRequest.data,
           beforeRevision: current,
           afterRevision: sha256Buffer(buffer),
           stagingFile: joinUnder(this.rootReal, 'staging', operationId, `after-${entries.length}.bin`),
@@ -661,11 +714,20 @@ class FileStore {
       // ---- S3 分组：本批写入携带的 group 必须已建组（组清单校验在预算评估前）----
       // P2#12b：本事务自带组清单变更时，按「提交后」的清单校验——迁移改挂只引用
       // 存活组，引用被删组在提交前即拒。
-      await this.#assertCommitGroupsExist(entries, groupsEntry?.afterData ?? null);
+      const prior = groupsEntry
+        ? { groups: groupsEntry.beforeGroups, groupsRevision: groupsEntry.beforeRevision }
+        : await this.#groupsLocked();
+      const beforeGroups = prior.groups;
+      const afterGroups = groupsEntry?.afterGroups ?? beforeGroups;
+      // 在幂等命中之后、组引用校验之前复核审批快照。手工移除目标组也返回版本冲突。
+      const view = await this.#effectiveView();
+      if (checkIndex) checkIndex({ ...view, ...prior, generation });
+      this.#assertCommitGroupsExist(entries, { version: GROUPS_VERSION, groups: afterGroups });
 
       // ---- 预算：完整可见快照经注入渲染器生成 current/candidate 文本 ----
-      const view = await this.#effectiveView();
-      const currentRendered = this.renderL1({ coreText: view.core.text, topics: view.topics });
+      const currentRendered = buildIndexProjection({
+        activeScopeId: this.activeScopeId, coreText: view.core.text, topics: view.topics, groups: beforeGroups,
+      }, this.renderL1);
       if (!currentRendered || typeof currentRendered.text !== 'string') {
         throw invalidInput('renderL1 必须返回 {text,chars,bytes,indexText}');
       }
@@ -689,6 +751,8 @@ class FileStore {
           // 0.5 A 线：retention/archiveOrigin 同款透传。
           group: parsed.group,
           pinned: parsed.pinned,
+          ...(meta?.groupLocked === 'true' ? { groupLocked: true } : {}),
+          ...(meta?.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
           retention: parsed.retention,
           archiveOrigin: parsed.archiveOrigin,
           ...(meta?.archivedAt ? { archivedAt: meta.archivedAt } : {}),
@@ -708,7 +772,7 @@ class FileStore {
           .filter((k) => !afterKeys.has(k));
         if (removedKeys.length > 0) {
           const offenders = candidateTopics
-            .filter((t) => Array.isArray(t.group) && t.group.some((g) => removedKeys.includes(g)))
+            .filter((t) => t.scopeId === this.activeScopeId && t.group.some((g) => removedKeys.includes(g)))
             .map((t) => ({ key: t.key, group: t.group }));
           if (offenders.length > 0) {
             throw invalidState(
@@ -720,7 +784,18 @@ class FileStore {
           }
         }
       }
-      const candidateRendered = this.renderL1({ coreText: candidateCoreText, topics: candidateTopics });
+      // 只禁止新增的同名冲突。历史冲突由目录展开并提供诊断，仍可正常编辑。
+      const oldKeys = new Set(beforeGroups.map(g => g.key));
+      const newKeys = new Set(afterGroups.map(g => g.key));
+      const originalTopics = new Set(view.topics.map(t => t.key));
+      for (const t of candidateTopics) {
+        if (newKeys.has(t.key) && (!oldKeys.has(t.key) || !originalTopics.has(t.key))) {
+          throw invalidInput('专题和分组不能共用标识，请更换标识', { key: t.key });
+        }
+      }
+      const candidateRendered = buildIndexProjection({
+        activeScopeId: this.activeScopeId, coreText: candidateCoreText, topics: candidateTopics, groups: afterGroups,
+      }, this.renderL1);
       if (!candidateRendered || typeof candidateRendered.text !== 'string') {
         throw invalidInput('renderL1 必须返回 {text,chars,bytes,indexText}');
       }
@@ -766,6 +841,10 @@ class FileStore {
           beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
         })),
       });
+      if (approvedAt !== undefined) {
+        journal.approvalDigest = approvalDigest;
+        journal.approvedAt = approvedAt;
+      }
       journal.budget = budget;
       await saveJournal(this.rootReal, journal);
       if (this.faultAfter === 'prepare') crashNow();
@@ -848,7 +927,7 @@ class FileStore {
     // S3（0.4 防静默丢字段）：topic 对象出现未识别键一律 INVALID_INPUT 并列出
     // 键名。此前未识别键被静默忽略——group/pinned 接线前正是这样丢数据的。
     // 0.5 A 线：白名单扩 retention/archiveOrigin（写路径继承，防 rewrite 丢字段）。
-    const allowedTopicKeys = ['key', 'title', 'summary', 'updated', 'scopeId', 'archivedAt', 'body', 'extra', 'group', 'pinned', 'retention', 'archiveOrigin'];
+    const allowedTopicKeys = ['key', 'title', 'summary', 'updated', 'scopeId', 'archivedAt', 'body', 'extra', 'group', 'pinned', 'indexVisibility', 'groupLocked', 'retention', 'archiveOrigin'];
     const unknownKeys = Object.keys(t).filter((k) => !allowedTopicKeys.includes(k));
     if (unknownKeys.length > 0) {
       throw invalidInput(
@@ -889,6 +968,8 @@ class FileStore {
       }
       meta.group = t.group;
     }
+    if (t.groupLocked !== undefined) meta.groupLocked = t.groupLocked;
+    if (t.indexVisibility !== undefined) meta.indexVisibility = t.indexVisibility;
     if (t.pinned !== undefined) {
       if (typeof t.pinned !== 'boolean') {
         throw invalidInput(`changes[${index}].topic.pinned 必须是布尔值（缺省 false）`, { got: t.pinned });
@@ -934,12 +1015,12 @@ class FileStore {
    * S3 分组（0.4 §S3.1）：本批提交落盘后携带的 group（结构化 topic 与裸 text 的
    * front-matter 都覆盖——统一以最终 buffer 解析结果为准）必须已存在于 active
    * scope 的组清单；清单缺失时视为「无任何组」，非空 group 一律拒绝。
-   * P2#12b（0.5-1A）：本事务自带组清单变更（nextGroupsData 非 null）时，校验
+   * P2#12b（0.5-1A）：本事务自带组清单变更时，校验
    * 对照「提交后」的清单而非磁盘现状——迁移改挂只引用存活组。
    * 必须在锁内调用：readGroups 与 store 共用同一把跨进程锁，重入安全；
    * 读路径绝不写盘（组清单的初始化由宿主激活路径显式调 ensureGroupsFile）。
    */
-  async #assertCommitGroupsExist(entries, nextGroupsData = null) {
+  #assertCommitGroupsExist(entries, data) {
     const groupKeys = new Set();
     for (const e of entries) {
       if (e.kind !== 'topic') continue;
@@ -949,17 +1030,6 @@ class FileStore {
       }
     }
     if (groupKeys.size === 0) return;
-    let data;
-    if (nextGroupsData !== null) {
-      data = nextGroupsData;
-    } else {
-      try {
-        data = (await readGroups({ dataRoot: this.rootReal, scopeId: this.activeScopeId })).data;
-      } catch (error) {
-        if (error?.code !== 'NOT_FOUND') throw error;
-        data = { version: GROUPS_VERSION, groups: [] };
-      }
-    }
     assertGroupsExist(data, [...groupKeys], 'changes 的 group');
   }
 

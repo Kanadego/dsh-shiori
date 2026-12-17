@@ -86,7 +86,10 @@ test("Config 是原生 Schemastery schema 且可解析缺省输入", () => {
   assert.equal(typeof parsed.budgets.get, "function");
   assert.ok(Object.prototype.hasOwnProperty.call(parsed.budgets, VOLATILE_WRITE));
   assert.deepEqual(parsed.budgets.get(), PLUGIN_DEFAULT_BUDGETS);
-  assert.equal(parsed.l2.enabled, false);
+  assert.equal(typeof parsed.l2.get, "function");
+  assert.equal(configValue(parsed.l2).enabled, false);
+  const custom = Config({ l2:{enabled:true,clustersVersion:3} });
+  assert.deepEqual(normalizePluginConfig({l2:custom.l2}).l2, {enabled:true,clustersVersion:3});
   assert.equal(parsed.organize.enabled, false);
   // 0.5 批次 13 起 forgetting 整块打了 .volatile()：宿主把值换成 cosmokit 引用对象
   // （同 budgets，经 configValue 解包），判据不变。
