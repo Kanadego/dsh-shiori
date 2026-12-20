@@ -537,3 +537,18 @@ test("旧组问题可查，全部展开带快照预览，预算拒绝时禁止�
   assert.equal(panel.findAll("button").find(b => panel.textOfEl(b) === "确认保存").attributes.disabled, "true");
   assert.ok(!requests.some(r => r.method === "executePlan"));
 });
+
+test("本地语义匹配仅在整理页主动勾选后请求，可切回文字检查",async t=>{
+  const {panel,requests,next}=await mount(t,"candidates",async (method,args)=>({scope:"amber",directory:{...directory,
+    review:{items:[],chars:100,soft:1300,semanticGroups:!!args.semanticGroups,semanticNotice:args.semanticGroups?"模型已比较":""}}}));
+  const toggle=()=>panel.findAll("input").find(x=>x.attributes["aria-label"]==="本地语义匹配");
+  const last=()=>requests.filter(r=>r.method==="getMemoryView").at(-1).payload;
+  assert.equal(last().semanticGroups,undefined);
+  assert.match(panel.text(),/本地语义匹配/);
+  toggle().onchange({target:{checked:true}}); await next();await next();
+  assert.equal(last().semanticGroups,true);
+  assert.match(panel.text(),/模型已比较/);
+  toggle().onchange({target:{checked:false}});await next();await next();
+  assert.equal(last().semanticGroups,undefined);
+  assert.doesNotMatch(panel.text(),/模型已比较/);
+});

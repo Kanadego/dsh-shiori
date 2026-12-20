@@ -47,3 +47,19 @@ test("小库、向导关闭后与已有分组可持续分析，忽略按来源�
   assert.deepEqual(JSON.parse(await readFile(join(dir, file), "utf8")).ignored, [moved.id]);
   assert.equal((await readTopicActivity({ stateRoot })).events.some(e => e.kind === "read"), false);
 });
+
+test("语义匹配未启用时保留文字结果，普通检查不请求模型",async t=>{
+  const {controller,trusted}=await setupController(t);
+  const read=async semanticGroups=>(await controller.management.getMemoryView(trusted,{review:"normal",semanticGroups})).directory.review;
+  const before=await read(false), after=await read(true);
+  assert.equal(before.semanticNotice,undefined);
+  assert.match(after.semanticNotice,/向量召回/);
+  assert.deepEqual(after.items,before.items);
+});
+
+test("已选本地模型但缺文件时不触发下载，允许继续文字整理", async t => {
+  const { controller, trusted } = await setupController(t, { topics: 0, semantic: { provider: "local" } });
+  const view = await controller.management.getMemoryView(trusted, { review: "normal", semanticGroups: true });
+  assert.equal(view.directory.review.semanticGroups, false);
+  assert.match(view.directory.review.semanticNotice, /下载/);
+});

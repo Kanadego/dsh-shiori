@@ -554,7 +554,7 @@ export const MANAGEMENT_METHODS = Object.freeze({
   getMemoryView: {
     inputSchema: { type: "object", additionalProperties: false, properties: {
       cardRef: nonEmptyString, lookup: nonEmptyString, archivedSparks: { type: "boolean" },
-      review: { enum: ["normal", "all"] }, includeDirectory: { type: "boolean" }, topicKey: nonEmptyString, searchText: nonEmptyString } },
+      review: { enum: ["normal", "all"] }, semanticGroups: { type: "boolean" }, includeDirectory: { type: "boolean" }, topicKey: nonEmptyString, searchText: nonEmptyString } },
     outputSchema: {
       type: "object",
       additionalProperties: false,

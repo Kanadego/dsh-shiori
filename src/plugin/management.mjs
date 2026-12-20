@@ -37,7 +37,7 @@ import { createForgetExecutor } from "../forgetting/executor.mjs";
 import { buildIndexProjection } from "../core/index-projection.mjs";
 import { evaluateMutation } from "../core/budget.mjs";
 import { validateManagementPayload } from "./protocol.mjs";
-import { reviewDirectory } from "../organize/suggestions.mjs";
+import { reviewDirectory, semanticGroupIdeas } from "../organize/suggestions.mjs";
 import { adjustmentBinding, directoryForPanel, executeAdjustment, previewAdjustment } from "./group-adjustment.mjs";
 import { coreBudgetsOf } from "./config.mjs";
 import { createTimelineReader } from "../timeline/index.mjs";
@@ -822,9 +822,24 @@ export function createManagement(deps) {
       }
       const directory = includeDirectory ? directoryForPanel(view.directorySnapshot,
         await state.planStore.listAdjustments(scope.scopeId, binding), binding) : null;
-      if (payload?.review) directory.review = reviewDirectory(view.directorySnapshot, {
-        ...await suggestionInputs(view.directorySnapshot), recheck: payload.review === "all",
-      });
+      if (payload?.review) {
+        const snapshot = view.directorySnapshot;
+        const inputs = { ...await suggestionInputs(snapshot), recheck: payload.review === "all" };
+        const review = reviewDirectory(snapshot, inputs);
+        directory.review = { ...review, semanticGroups: false };
+        if (payload.semanticGroups === true) {
+          try {
+            const result = await deps.withGroupingModel?.(embed => semanticGroupIdeas(snapshot, review, inputs, embed));
+            if (!result) directory.review.semanticNotice = "请先在「设置 → 向量召回」启用本地模型，重启并完成下载。当前保留文字建议。";
+            else {
+              const combined = reviewDirectory(snapshot, { ...inputs, supplemental: result.ideas });
+              directory.review = { ...combined, semanticGroups: true, semanticNotice: result.notice };
+            }
+          } catch {
+            directory.review.semanticNotice = "本地模型忙碌或不可用，已保留文字建议。请稍后重试。";
+          }
+        }
+      }
       return {
         scope: scope.scopeId,
         ...extra,

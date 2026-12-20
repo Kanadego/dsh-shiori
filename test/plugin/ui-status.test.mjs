@@ -231,7 +231,7 @@ async function mountBudgetsTabForPreview(host) {
   });
   const sectionVNode = renderSlot({ entryKey: "dsh-shiori" });
   host.states.length = 0;
-  host.states.push("budgets", "session-A", "", null, undefined);
+  host.states.push("budgets", "session-A", "", null, { mode: "active" });
   host.cursor.v = 0;
   const sectionTree = sectionVNode.type(sectionVNode.props);
   const tab = flattenVNode(sectionTree).find((n) => typeof n.type === "function" && n.type.name === "BudgetsTab");

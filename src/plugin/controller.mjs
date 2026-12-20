@@ -2132,7 +2132,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     },
   });
 
+  let groupingBusy = false;
   const { management: managementFacade } = createManagement({
+    async withGroupingModel(run) {
+      if (!semanticProvider || !semanticDiagnostics(null).modelInstalled) return null;
+      if (groupingBusy) throw Error("busy");
+      groupingBusy = true;
+      try { return await run(text => semanticProvider.embed(text)); }
+      finally { groupingBusy = false; }
+    },
     settings,
     dataRoot: settings.dataRoot,
     state,

@@ -24,7 +24,7 @@ export function fakeCtx() {
 }
 
 /** 起 active controller（临时双根）+ 铺 N 个未分组 topic；返回 trusted 与根路径。 */
-export async function setupController(t, { topics = 6, mode = "active", toolMode, l2 } = {}) {
+export async function setupController(t, { topics = 6, mode = "active", toolMode, l2, semantic } = {}) {
   const base = await mkdtemp(path.join(tmpdir(), "shiori-onboard-"));
   let controller;
   t.after(async () => {
@@ -38,7 +38,7 @@ export async function setupController(t, { topics = 6, mode = "active", toolMode
   const bindings = fakeBindingsFactory();
   controller = await createShioriPluginController(fakeCtx(), {
     mode, allowActive: mode === "active",
-    ...(toolMode !== undefined && { toolMode }), ...(l2 && { l2 }),
+    ...(toolMode !== undefined && { toolMode }), ...(l2 && { l2 }), ...(semantic && { semantic }),
     dataRoot, stateRoot,
     ownerId: "local", defaultPersona: "amber",
     organize: { enabled: true },

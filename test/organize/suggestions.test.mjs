@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { proposeGroups } from "../../src/organize/onboarding.mjs";
-import { reviewDirectory } from "../../src/organize/suggestions.mjs";
+import { reviewDirectory, semanticGroupIdeas } from "../../src/organize/suggestions.mjs";
 import { normalizeTemperatureParams } from "../../src/forgetting/params.mjs";
 import { buildIndexProjection } from "../../src/core/index-projection.mjs";
 
@@ -161,4 +161,19 @@ test("A15 全部常用时可零建议，混合频率只建议收纳低频专题"
     assert.equal(idea.kind, groups.length ? "move" : "create");
     assert.deepEqual(idea.keys, rest);
   }
+});
+
+test("语义仅补充独立低频项，跳过弱证据、近似并列和文字已覆盖的专题",async()=>{
+  const groups=[group("a","财务"),group("b","菜谱")];
+  const topics=["ok","tie","weak","rule","hot","other","archive","lock","pin","direct","member"].map((key,i)=>
+    row(key,key,"",[{},{},{},{},{},{scopeId:"other"},{archivedAt:updated},{groupLocked:true},{pinned:true},{indexVisibility:"direct"},{group:["a"]}][i]));
+  const snapshot={groups,topics,activeScopeId:"amber"};
+  const review={items:[{kind:"move",keys:["rule"],ignored:true}]};
+  const events=Array(3).fill({scopeId:"amber",kind:"read",topicKey:"hot",at:now});
+  const vectors={"财务。操作规则":[1,0],"菜谱。操作规则":[0,1],ok:[1,0],tie:[1,1],weak:[-1,0]};
+  const result=await semanticGroupIdeas(snapshot,review,{events,now},async text=>{
+    assert.ok(Object.hasOwn(vectors,text),text);return Float32Array.from(vectors[text]);
+  });
+  assert.deepEqual(result.ideas.map(i=>[i.target,i.keys]),[["a",["ok"]]]);
+  assert.equal(topics[0].group.length,0);
 });

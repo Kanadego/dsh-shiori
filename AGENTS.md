@@ -90,7 +90,7 @@ src/plugin/scope.mjs: F:由宿主证据解析记忆范围 | R:code:src/plugin/co
 src/plugin/tool-surface.mjs: F:生成模型可见声明 | R:code:src/host/tools.mjs,code:src/sparks/tools.mjs,code:src/plugin/controller.mjs | A:projectTools,modelToolAllowed,declarationStats | S:按名称绑定原执行器。精简保留主动记录提示与触发词要求。不要同步裁剪面板管理能力。
 src/core/index-projection.mjs: F:生成常驻专题目录 | R:code:src/core/render.mjs,code:src/service/index.mjs | A:buildIndexProjection | S:主组决定折叠，缺组和命名冲突保留直读。派生目录不得写回核心正文。
 src/plugin/group-adjustment.mjs: F:提交有预览依据的目录修改 | R:code:src/plugin/management.mjs,code:src/plugin/protocol.mjs,code:src/service/index.mjs | A:previewAdjustment,executeAdjustment | S:确认时重验范围、签名和容量。纯组修改也要算预算。撤销不可覆盖后来加入的成员或正文编辑。
-src/organize/suggestions.mjs: F:生成可解释的专题建议 | R:code:src/core/index-projection.mjs,code:src/forgetting/topic-temperature.mjs | A:reviewDirectory | S:同卡近 30 天至少 3 次 read 排除收纳，但保留其组内匹配证据。搜索和查组不计阅读。允许零建议。
+src/organize/suggestions.mjs: F:生成可解释的专题建议 | R:code:src/core/index-projection.mjs,code:src/forgetting/topic-temperature.mjs | A:reviewDirectory,semanticGroupIdeas | S:语义补充仅面板显式请求，禁止写闪回索引或自动归组。同卡近 30 天至少 3 次 read 排除收纳，但保留其组内匹配证据。搜索和查组不计阅读。允许零建议。
 src/storage/store.mjs: F:提交跨文件记忆事务 | R:code:src/storage/journal.mjs,code:src/storage/lockfile.mjs,code:src/storage/paths.mjs | A:createFileStore | S:同一重试保留 operationId。发现外部改写必须停止覆盖式回滚。不要手改运行中 journal 或 staging。
 src/host/seat.mjs: F:选出活动写入宿主 | R:code:src/host/readonly-guard.mjs,code:src/plugin/controller.mjs | A:createSeatGuard,createSeatRegistry | S:存活者按 startedAt 再按 instanceId 排序。单次心跳失败不立即切只读。座位目录不可写时须暴露单写保障降级。
 src/sparks/match.mjs: F:选择闪回种子和一跳关联 | R:code:src/sparks/delivery.mjs,code:src/plugin/state.mjs,code:src/host/compress-probe.mjs | A:matchSparks | S:先过滤已见再截断。literalHitIds 含被截断命中。只有压缩成功的证据推进 epoch。

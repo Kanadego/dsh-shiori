@@ -143,6 +143,10 @@ test("bundle：内嵌 CSS 与 client/shiori.css 规则一致（去注释/压缩�
   assert.ok(literals.length > 10, `CSS built from string literals (${literals.length})`);
   const inline = normalize(literals.join("").replace(/\\"/g, '"'));
   assert.equal(inline, rules, "inline CSS rules identical to client/shiori.css");
+  const theme = cssFile.match(/\.si-root\{([^}]+)\}/)[1];
+  for (const token of ["--dshi-bg-card:var(--paper)", "--dsw-alias-bg-layer-3:var(--paper)", "--dshi-text:var(--text)"]) {
+    assert.ok(theme.includes(token), "诊断和命中卡应使用面板自己的主题 " + token);
+  }
 });
 
 test("bundle：无 innerHTML / 无外部 CDN / 无 eval", async () => {
@@ -221,7 +225,8 @@ test("bundle 面板：渲染根节点与会话缺省提示（stub react 真执�
   assert.equal(typeof vnode.type, "function", "slot renders the ShioriSection component");
   const root = vnode.type(vnode.props); // stub react：组件函数真执行（hooks 为 stub）
   assert.equal(root.type, "div");
-  assert.equal(root.props.className, "dshi_root");
+  assert.equal(root.props.className, "dshi_root si-root");
+  assert.equal(root.props.role, "status");
 });
 
 // ---------------------------------------------------------------------------
@@ -1563,7 +1568,7 @@ async function mountBudgetsTab() {
   const sectionVNode = renderSlot({ entryKey: "dsh-shiori" });
   // ShioriSection useState 顺序：tab / sessionId / manual / sessions / modeStatus
   host.states.length = 0;
-  host.states.push("budgets", "session-A", "", null, undefined);
+  host.states.push("budgets", "session-A", "", null, { mode: "active" });
   host.cursor.v = 0;
   const sectionTree = sectionVNode.type(sectionVNode.props);
   const tab = flattenVNode(sectionTree).find((n) => typeof n.type === "function" && n.type.name === "BudgetsTab");
@@ -2360,6 +2365,8 @@ test("R7 回归 a：列表第一次返回 null、第二次返回数组 → 自�
   assert.equal(mod.setSessionRetryClock(clock), true, "R3：假时钟注入生效");
   let tree = await bootPanel(host, sectionVNode);
   assert.equal(listCalls, 1, "首帧只拉一次，失败后进入 300ms 重试等待");
+  assert.ok(collectText(tree).includes("正在打开 Shiori"));
+  assert.ok(!collectText(tree).includes("专题整理"));
   assert.equal(host.states[3], undefined, "重试期间 sessions 保持 undefined（首帧未出结果）");
   assert.ok(!collectText(tree).includes("宿主 session 列表不可用"), "首帧未出结果不显示不可用提示");
 

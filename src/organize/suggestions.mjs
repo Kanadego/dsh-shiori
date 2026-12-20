@@ -1,4 +1,5 @@
 // 本地、只读。每个新组必须有共同短语，不通过传递闭包扩展成员。
+import { cosineSimilarity } from "../semantic/index.mjs";
 import { createHash } from "node:crypto";
 import { buildIndexProjection } from "../core/index-projection.mjs";
 import { evaluateTopics } from "../forgetting/topic-temperature.mjs";
@@ -174,7 +175,7 @@ function impact(snapshot, idea) {
   return { delta, memberChars, extraChars: Math.max(0, memberChars - size(topics)), folded: projection.folded.includes(key) };
 }
 
-export function reviewDirectory(snapshot, { events = [], samples = [], skipped = 0, now, params, soft, recheck = false, ignored = [] }) {
+export function reviewDirectory(snapshot, { events = [], samples = [], skipped = 0, now, params, soft, recheck = false, ignored = [], supplemental = [] }) {
   const { activeScopeId, groups, signature } = snapshot;
   const rows = snapshot.topics.filter(t => t.scopeId === activeScopeId && !t.archivedAt).sort(byKey);
   const index = new Map(rows.map(t => [t.key, terms(t)]));
@@ -193,7 +194,7 @@ export function reviewDirectory(snapshot, { events = [], samples = [], skipped =
     return map;
   };
   const reads = counts("read"), lists = counts("group_list");
-  const ideas = groupIdeas(rows, groups, index, recheck, reads);
+  const ideas = groupIdeas(rows, groups, index, recheck, reads).concat(supplemental);
   const thermal = evaluateTopics({ topics: rows, groups, events: local, now, params: toFormulaParams(params) });
   const cooled = new Map(thermal.topics.map(t => [t.key, t]));
   const seen = new Map();
@@ -248,4 +249,42 @@ export function reviewDirectory(snapshot, { events = [], samples = [], skipped =
   items.sort((a, b) => Number(a.ignored) - Number(b.ignored) ||
     (chars >= soft ? Number(!!a.caution) - Number(!!b.caution) || (a.stats?.delta ?? 0) - (b.stats?.delta ?? 0) : 0));
   return { items, signature, chars, soft, enough, skipped, recheck };
+}
+
+// 本次请求内计算，不写入闪回索引。优先已有文字建议，包括被忽略的建议。
+export async function semanticGroupIdeas(snapshot, review, { events = [], now, skipped }, embed) {
+  const occupied = new Set(review.items.filter(i => ["move","choose","create"].includes(i.kind)).flatMap(i => i.keys));
+  const reads = new Map(), end = Date.parse(now);
+  for (const e of events) {
+    const age = end - Date.parse(e.at);
+    if (e.scopeId === snapshot.activeScopeId && e.kind === "read" && age >= 0 && age <= 30 * 86400000)
+      reads.set(e.topicKey, (reads.get(e.topicKey) || 0) + 1);
+  }
+  const groups = snapshot.groups.filter(g => !["general","uncategorized"].includes(g.key)
+    && !["通用","未归类"].includes(g.title) && g.title.trim()).sort(byKey);
+  const topics = snapshot.topics.filter(t => t.scopeId === snapshot.activeScopeId && !t.archivedAt &&
+    !t.group.length && !protectedRow(t) && !occupied.has(t.key) && !(reads.get(t.key) >= frequentReads)).sort(byKey);
+  const empty = notice => ({ ideas: [], notice });
+  if (skipped) return empty("读取记录不完整，已暂停语义匹配。");
+  if (!groups.length) return empty("请先创建一个有明确名称的分组。");
+  if (!topics.length) return empty("没有需要补充匹配的独立专题。");
+  if (groups.length + topics.length > 128) return empty("待比较的专题与分组合计超过 128 项，本次只显示文字建议。");
+  const vector = row => embed([row.title, row.summary].filter(Boolean).join("。").slice(0, 512));
+  const profiles = [];
+  for (const group of groups) profiles.push({ group, vec: await vector(group) });
+  const buckets = new Map();
+  let matches = 0;
+  for (const topic of topics) {
+    const vec = await vector(topic);
+    const [first, second] = profiles.map(p => ({ group: p.group, score: cosineSimilarity(vec, p.vec) }))
+      .sort((a,b) => b.score - a.score);
+    if (!(first.score >= 0.60) || (second && first.score - second.score < 0.07)) continue;
+    const { key, title } = first.group;
+    if (!buckets.has(key)) buckets.set(key, { kind: "move", semantic: true, target: key, title, keys: [], reasons: [] });
+    const item = buckets.get(key);
+    item.keys.push(topic.key);
+    item.reasons.push(topic.title + " · 本地模型判断标题和简介与「" + title + "」意思相近，请核对后再移动。");
+    matches++;
+  }
+  return { ideas: [...buckets.values()], notice: "已在本机比较 " + topics.length + " 篇独立专题，补充 " + matches + " 篇建议。" };
 }

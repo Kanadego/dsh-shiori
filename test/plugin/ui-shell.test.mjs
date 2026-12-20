@@ -37,15 +37,22 @@ const reactStub = {
   useRef: () => ({ current: null }),
 };
 
-function loadClientModule() {
+function loadClientModule(react = reactStub) {
   assert.equal(registrations.length, 1, "bundle registers exactly once");
   const registration = registrations[0];
   assert.equal(registration.id, "dsh-shiori");
   return registration.factory((name) => {
     if (name === "zod") return zod;
-    if (name === "react") return reactStub;
+    if (name === "react") return react;
     throw new Error(`unexpected require: ${name}`);
   });
+}
+
+// 显式模拟已返回状态但不支持新版目录的后端。未完成探测时不应展示兼容页。
+function legacyClient() {
+  const host = makeStatefulReact();
+  host.states.push("overview", "", "", null, { mode: "active" });
+  return loadClientModule(host.react);
 }
 
 async function mountSection(mod, ctxExtra = {}) {
@@ -208,7 +215,7 @@ test("U8 壳层：选择器行与 tab 栏包进壳条、壳条不吸顶（S2-4 �
   const previousDocument = globalThis.document;
   globalThis.document = fake.doc;
   try {
-    const mod = loadClientModule();
+    const mod = legacyClient();
     const { cleanup, tree } = await mountSection(mod);
     const sticky = flattenVNode(tree).find((n) => n.type === "div" && n.props.className === "dshi_sticky");
     assert.ok(sticky, "渲染出 .dshi_sticky 容器");
@@ -262,7 +269,7 @@ test("U8 tab：八项 label 逐字一致、顺序固定，每项带图标（伪�
   const previousDocument = globalThis.document;
   globalThis.document = fake.doc;
   try {
-    const mod = loadClientModule();
+    const mod = legacyClient();
     const { cleanup, tree } = await mountSection(mod);
     const tabs = flattenVNode(tree).filter((n) => n.type === "button" && String(n.props.className).includes("dshi_tab"));
     assert.equal(tabs.length, 8);
@@ -526,7 +533,7 @@ async function mountBudgetsViaSection(scope) {
   const cleanup = await mod.apply(ctx);
   const sectionVNode = renderSlot({ entryKey: "dsh-shiori" });
   host.states.length = 0;
-  host.states.push("budgets", "session-A", "", null, undefined);
+  host.states.push("budgets", "session-A", "", null, { mode: "active" });
   host.cursor.v = 0;
   const sectionTree = sectionVNode.type(sectionVNode.props);
   const tab = flattenVNode(sectionTree).find((n) => typeof n.type === "function" && n.type.name === "BudgetsTab");
@@ -678,7 +685,7 @@ test("S2 槽位：apply 依次注册 assistant-actions / main / sidebar.panellis
     assert.equal(typeof mainVNode.type, "function", "main 槽位渲染面板组件（复用 PanelView）");
     const mainRoot = renderComponent(mainVNode, fake.doc);
     assert.equal(mainRoot.type, "div", "main 根为 div 容器");
-    assert.equal(mainRoot.props.className, "dshi_root dshi_rootMain", "main 槽位根挂全屏 scope class");
+    assert.equal(mainRoot.props.className, "dshi_root dshi_rootMain si-root", "main 槽位根挂全屏 scope class");
     assert.equal(mainRoot.props["data-main"], "true", "main 槽位根标 data-main=true");
     // sidebar.panellist：id=shiori、order=60、label=记忆。
     const sidebar = calls.find((c) => c.meta.name === "sidebar.panellist");
@@ -712,7 +719,7 @@ test("S2 槽位：apply 依次注册 assistant-actions / main / sidebar.panellis
     assert.equal(detail.meta.key, "dsh-shiori", "详情页 key=dsh-shiori 不回归");
     const detailVNode = detail.render({ entryKey: "dsh-shiori" });
     const detailRoot = renderComponent(detailVNode, fake.doc);
-    assert.equal(detailRoot.props.className, "dshi_root", "详情页根仍是 860px 窄卡片布局");
+    assert.equal(detailRoot.props.className, "dshi_root si-root", "详情页根仍是 860px 窄卡片布局");
     assert.ok(!("data-main" in detailRoot.props), "详情页根不输出 data-main 属性");
     // 卸载真的释放两个新槽位的 disposer（评审 attempt-1 顺带项）。
     await cleanup();
@@ -865,7 +872,7 @@ test("S2 样式：全屏容器 scope class 与侧边栏图标 CSS 声明存在�
   const previousDocument = globalThis.document;
   globalThis.document = fake.doc;
   try {
-    const mod = loadClientModule();
+    const mod = legacyClient();
     const { cleanup, tree } = await mountSection(mod);
     const css = styleTextOf(fake);
     // 全屏容器：放开 860px 限宽、吃满宿主高度、顶部/左侧让出宿主框架留白（照
