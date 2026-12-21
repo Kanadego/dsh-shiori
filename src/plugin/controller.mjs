@@ -110,6 +110,17 @@ import {
 import { TOOL_MODES, projectTools, declarationStats } from "./tool-surface.mjs";
 import { TOOL_OUTPUT_SCHEMAS, renderToolOutput } from "./tool-schemas.mjs";
 import { validateRoots } from "../runtime/index.mjs";
+import {
+  computeLibraryId,
+  resolveDshWorkspace,
+  inspectDshIdentity,
+  buildDshPolicyContext,
+  isTopicExplicitlyPublic,
+  classifyToolAccess,
+  authorizeDshAccess,
+  filterTopicsForSubject,
+} from "../host/dsh-access.mjs";
+import { createTurnSnapshotStore } from "../host/turn-snapshot.mjs";
 
 const SECTION_PERSONA = "shiori:persona";
 const SECTION_CORE = "shiori:core";
@@ -297,6 +308,7 @@ async function readVisibleSnapshotReadOnly(dataRoot, scopeId) {
         ...(meta.archiveRecord ? { archiveRecord: meta.archiveRecord } : {}),
         ...(meta.groupLocked === "true" ? { groupLocked: true } : {}),
         ...(meta.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
+        ...(meta.visibility === "public" ? { visibility: "public" } : {}),
         retention,
         archiveOrigin,
         ...(isCanonicalIso(meta.archivedAt) ? { archivedAt: meta.archivedAt } : {}),
@@ -394,6 +406,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 正常路径行为逐字不变。用于端到端验证 diagnostics.personasError 与
     // diagnostics.roots 在面板 getStatus 上并存，以及端到端冻结 management 时钟。
     testSeam,
+    // 0.7-02 (T05/T06/T08)：可替换的绑定与访问策略 + 可信存储源 ID（均可选；缺失时
+    // 保留既有主会话行为，但子代理与伪造身份硬边界仍强制生效）。
+    bindingPolicy = null,
+    storeId = null,
   } = dependencies;
 
   // inert 判定（0.4-S1 起，reviewer P2① 口径）：仅由 mode 与根校验共同决定——
@@ -650,6 +666,166 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   // M3：工具执行期间的真实会话证据（getSessionInfo 经此取 sessionId）。
   const toolSessionContext = new AsyncLocalStorage();
+  // 0.7-02：工具调用期的可信访问/授权上下文（用于 listTopics/readTopic 预过滤与写前 expectedEpoch 复核）。
+  const toolAccessContext = new AsyncLocalStorage();
+  // 0.7-02 (T08)：按可信用户轮冻结 L0/L1 视图、同轮 Spark 去重与会话隔离。
+  const turnSnapshot = createTurnSnapshotStore();
+  // 0.7-02：按 sessionId 隔离的 L0/L1 同步 section 快照（仅授权通过时写入，撤权/切换时立即清除）。
+  const sessionSections = new Map();
+  let cachedLibraryId;
+
+  async function resolveLibraryId() {
+    if (typeof cachedLibraryId === "string" && cachedLibraryId.length > 0) return cachedLibraryId;
+    const computed = await computeLibraryId(settings.dataRoot);
+    if (computed !== null) cachedLibraryId = computed;
+    return computed;
+  }
+
+  async function buildPolicyInput({
+    agent = null,
+    session = null,
+    trustedContext = null,
+    event = "turn",
+    payload = null,
+    context = null,
+    recordMissingTurn = false,
+    requireOwnerPrincipal = false,
+  } = {}) {
+    const identity = inspectDshIdentity({
+      agent,
+      session,
+      trustedContext,
+      storeId,
+      requireOwnerPrincipal,
+    });
+    const libraryId = await resolveLibraryId();
+    const workspace = resolveDshWorkspace({
+      agent,
+      session: session ?? trustedContext?.session ?? trustedContext?.agent?.session,
+      projectWorkspace: (s) => {
+        const service = readOptionalCordisService(ctx, "workingDirectory");
+        if (service === null || typeof service !== "object" || typeof service.get !== "function") {
+          throw new Error("workingDirectory service unavailable");
+        }
+        return service.get(s);
+      },
+    });
+    const turnEvidence = identity.sessionId && !identity.subagent && !identity.forged && identity.role !== "unknown"
+      ? turnSnapshot.resolveTurnEvidence({
+          sessionId: identity.sessionId,
+          storeId: identity.storeId,
+          payload,
+          context,
+          recordMissing: recordMissingTurn,
+        })
+      : Object.freeze({ turnId: null, source: "none", freezeEligible: false });
+    const policyCtx = buildDshPolicyContext({
+      libraryId,
+      storeId,
+      identity,
+      workspace,
+      event,
+      turnId: turnEvidence.turnId,
+    });
+    return { identity, workspace, turnEvidence, policyCtx };
+  }
+
+  function resolvePolicyScopedOrNull({
+    policyCtx = null,
+    sessionId,
+    bindingScopeId = null,
+    identity = null,
+    agent = null,
+    session = null,
+    source,
+  }) {
+    if (bindingPolicy === null) {
+      return pinScope({
+        settings,
+        sessionId,
+        workspace: projectWorkspaceForSession(session ?? agent?.session ?? null),
+        generation: ctrl.generation,
+        source,
+      });
+    }
+    if (!identity?.subagent && typeof bindingScopeId === "string" && bindingScopeId.length > 0) {
+      return Object.freeze({
+        sessionId,
+        workspace: policyCtx?.workspace?.kind === "single" ? policyCtx.workspace.path : null,
+        persona: null,
+        scopeId: bindingScopeId,
+        ownerId: settings.ownerId ?? "local",
+        generation: ctrl.generation,
+        source: `${source}:policy`,
+      });
+    }
+    const ws = policyCtx?.workspace ?? null;
+    if (ws?.kind === "single") {
+      return pinScope({
+        settings,
+        sessionId,
+        workspace: ws.path,
+        generation: ctrl.generation,
+        source,
+      });
+    }
+    if (ws?.kind === "none") {
+      return pinScope({
+        settings,
+        sessionId,
+        workspace: null,
+        generation: ctrl.generation,
+        source,
+      });
+    }
+    // R1/T9：bindingPolicy 模式下，workingDirectory 异常/缺失/非法多根（unknown）
+    // 或未获绑定时的合法多根（multi）必须 fail-closed，严禁回退 defaultPersona。
+    return null;
+  }
+
+  function resolveAuthorizedScope({ auth = null, identity, policyCtx = null, agent = null, source = "tool-exec" }) {
+    if (bindingPolicy === null) {
+      const workspaceDir = workspaceForAgent(agent);
+      if (auth?.binding && typeof auth.binding.scopeId === "string" && auth.binding.scopeId.length > 0) {
+        return Object.freeze({
+          sessionId: identity.sessionId,
+          workspace: workspaceDir,
+          persona: auth.binding.personaId ?? null,
+          scopeId: auth.binding.scopeId,
+          ownerId: settings.ownerId ?? "local",
+          generation: ctrl.generation,
+          source: `${source}:policy`,
+          epoch: Number.isInteger(auth.binding.epoch) ? auth.binding.epoch : null,
+        });
+      }
+      return pinScope({
+        settings,
+        sessionId: identity.sessionId,
+        workspace: workspaceDir,
+        generation: ctrl.generation,
+        source,
+      });
+    }
+    if (!identity?.subagent && auth?.binding && typeof auth.binding.scopeId === "string" && auth.binding.scopeId.length > 0) {
+      return Object.freeze({
+        sessionId: identity.sessionId,
+        workspace: policyCtx?.workspace?.kind === "single" ? policyCtx.workspace.path : null,
+        persona: auth.binding.personaId ?? null,
+        scopeId: auth.binding.scopeId,
+        ownerId: settings.ownerId ?? "local",
+        generation: ctrl.generation,
+        source: `${source}:policy`,
+        epoch: Number.isInteger(auth.binding.epoch) ? auth.binding.epoch : null,
+      });
+    }
+    return resolvePolicyScopedOrNull({
+      policyCtx,
+      sessionId: identity.sessionId,
+      identity,
+      agent,
+      source,
+    });
+  }
 
   // B1：宿主 workingDirectory 服务只读解析（get 纯投影读；绝不 ensure()）。
   // B1-c：所有 scope 归属（工具/装配/管理/压缩事件）共用这一个 projection 读。
@@ -870,11 +1046,66 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     }
     // 冷搜门面（显式 includeArchived 专用；只读、不复活、不自动匹配）。
     const coldSearch = createColdSearch({ store: sparkStoreForScope, scopeId });
-    // service 包装：补 searchArchived（基线 service 冻结对象，中性 target Proxy）。
+    // service 包装：补 searchArchived + 0.7-02 读前过滤与写前 expectedEpoch 复核（中性 target Proxy）。
+    const requireToolAuth = async (access, request) => {
+      const decision = await authorizeDshAccess({
+        bindingPolicy: access.bindingPolicy ?? bindingPolicy,
+        policyCtx: access.policyCtx,
+        identity: access.identity,
+        request,
+      });
+      if (!decision.allowed) {
+        fail("UNAUTHORIZED", `tool access denied: ${decision.reason}`, {
+          reason: decision.reason,
+          action: request?.action,
+          resource: request?.resource,
+        });
+      }
+      return decision;
+    };
+    const sparkStoreGuarded = new Proxy(sparkStoreForScope, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        const readMethods = new Set(["get", "listActive", "listAll", "search", "history", "graph", "listLinks"]);
+        const writeMethods = new Set(["save", "update", "forget", "feedback", "link", "unlink"]);
+        if (!readMethods.has(prop) && !writeMethods.has(prop)) return value.bind(target);
+        return async (...methodArgs) => {
+          const access = toolAccessContext.getStore();
+          if (access) {
+            const isWrite = writeMethods.has(prop);
+            const action = prop === "forget" ? "resolve" : isWrite ? "write" : "read";
+            await requireToolAuth(access, {
+              action,
+              resource: { kind: "spark", ...(typeof methodArgs[0] === "string" ? { key: methodArgs[0] } : {}) },
+              ...(isWrite && access.expectedEpoch !== null && access.expectedEpoch !== undefined
+                ? { expectedEpoch: access.expectedEpoch }
+                : {}),
+            });
+          }
+          return value.apply(target, methodArgs);
+        };
+      },
+    });
     const serviceForTools = new Proxy(Object.create(null), {
       get(_target, prop) {
         if (prop === "searchArchived") {
           return async (query) => {
+            const access = toolAccessContext.getStore();
+            if (access) {
+              if (access.identity?.subagent || access.identity?.forged || access.identity?.role === "unknown") {
+                return [];
+              }
+              if ((access.bindingPolicy ?? bindingPolicy) !== null) {
+                const decision = await authorizeDshAccess({
+                  bindingPolicy: access.bindingPolicy ?? bindingPolicy,
+                  policyCtx: access.policyCtx,
+                  identity: access.identity,
+                  request: { action: "search", resource: { kind: "spark" } },
+                });
+                if (!decision.allowed) return [];
+              }
+            }
             const result = await coldSearch.search({ query, limit: 20 });
             return result.items.map((item) => ({
               key: item.id,
@@ -891,6 +1122,121 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
               scoreKind: "spark-cold",
               state: "archived",
             }));
+          };
+        }
+        if (prop === "search") {
+          return async (query) => {
+            const rawMatches = await service.search(query);
+            const access = toolAccessContext.getStore();
+            if (!access) return rawMatches;
+            const list = await service.listTopics();
+            const topicsArr = Array.isArray(list) ? list : [];
+            const byScopeKey = new Map(topicsArr.map((t) => [`${t.scopeId ?? ""}\u0000${t.key}`, t]));
+            const byKey = new Map(topicsArr.map((t) => [t.key, t]));
+            const paired = (Array.isArray(rawMatches) ? rawMatches : []).map((m) => {
+              const topic = (typeof m?.scopeId === "string" ? byScopeKey.get(`${m.scopeId}\u0000${m.key}`) : null)
+                ?? byKey.get(m?.key)
+                ?? null;
+              return { match: m, topic };
+            }).filter((item) => item.topic !== null);
+            const allowedTopics = await filterTopicsForSubject(
+              paired.map((item) => item.topic),
+              {
+                identity: access.identity,
+                bindingPolicy: access.bindingPolicy ?? bindingPolicy,
+                policyCtx: access.policyCtx,
+                action: "search",
+              },
+            );
+            const allowedKeys = new Set(allowedTopics.map((t) => `${t.scopeId ?? ""}\u0000${t.key}`));
+            return paired
+              .filter((item) => allowedKeys.has(`${item.topic.scopeId ?? ""}\u0000${item.topic.key}`))
+              .map((item) => item.match);
+          };
+        }
+        if (prop === "listTopics") {
+          return async () => {
+            const rows = await service.listTopics();
+            const access = toolAccessContext.getStore();
+            if (!access) return rows;
+            return filterTopicsForSubject(rows, {
+              identity: access.identity,
+              bindingPolicy: access.bindingPolicy ?? bindingPolicy,
+              policyCtx: access.policyCtx,
+              action: access.action === "search" ? "search" : "read",
+            });
+          };
+        }
+        if (prop === "readTopic") {
+          return async (key) => {
+            const access = toolAccessContext.getStore();
+            let topic;
+            try {
+              topic = await service.readTopic(key);
+            } catch (error) {
+              // 阻塞子代理或无权访问者借 NOT_FOUND 回退读取私有 groups.json
+              if (error?.code === "NOT_FOUND" && access?.identity?.subagent) {
+                fail("UNAUTHORIZED", "subagent cannot read private topic or group directory", { key });
+              }
+              throw error;
+            }
+            if (access) {
+              const visibility = isTopicExplicitlyPublic(topic) ? "public" : "private";
+              await requireToolAuth(access, {
+                action: "read",
+                resource: { kind: "topic", key: topic.key, visibility },
+              });
+            }
+            return topic;
+          };
+        }
+        if (prop === "readCoreView") {
+          return async () => {
+            const access = toolAccessContext.getStore();
+            if (access) {
+              await requireToolAuth(access, { action: "read", resource: { kind: "core", key: null, visibility: null } });
+            }
+            return service.readCoreView();
+          };
+        }
+        if (prop === "readPersona") {
+          return async () => {
+            const access = toolAccessContext.getStore();
+            if (access) {
+              await requireToolAuth(access, { action: "read", resource: { kind: "persona", key: null, visibility: null } });
+            }
+            return service.readPersona();
+          };
+        }
+        if (prop === "mutate") {
+          return async (req, beforeCommit) => {
+            const access = toolAccessContext.getStore();
+            if (!access) return service.mutate(req, beforeCommit);
+            const firstKind = Array.isArray(req?.changes) && req.changes[0]?.kind ? req.changes[0].kind : null;
+            const resKind = firstKind === "persona" ? "persona"
+              : firstKind === "core" ? "core"
+              : firstKind === "groups" ? "group"
+              : (access.resource?.kind ?? "topic");
+            const checkRequest = {
+              action: access.action ?? "write",
+              resource: {
+                kind: resKind,
+                key: typeof access.resource?.key === "string" ? access.resource.key : null,
+                visibility: null,
+              },
+              ...(access.expectedEpoch !== null && access.expectedEpoch !== undefined
+                ? { expectedEpoch: access.expectedEpoch }
+                : {}),
+            };
+            await requireToolAuth(access, checkRequest);
+            return service.mutate(req, async (candidate) => {
+              // 锁内（store.withLock 提交前）按 expectedEpoch 二次复核，阻断撤权/旧请求并发落盘
+              await requireToolAuth(access, checkRequest);
+              if (typeof beforeCommit === "function") {
+                return beforeCommit(candidate);
+              }
+              return undefined;
+            });
           };
         }
         const value = Reflect.get(service, prop, service);
@@ -950,7 +1296,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     ];
     const sparkTools = createSparkTools({
       scopeId,
-      store: sparkStoreForScope,
+      store: sparkStoreGuarded,
       readonlyGuard: ctrl.readonlyGuard ?? undefined,
       autoLinker,
     }).tools;
@@ -1481,7 +1827,78 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     return { started: true, ...downloadSnapshot() };
   }
 
-  async function dispatchTool(scope, name, args, exec) {
+  async function readPublicOnlyTopic({
+    topicKey,
+    identity,
+    policyCtx,
+    bindingScopeId = null,
+    agent = null,
+    session = null,
+  }) {
+    if (typeof topicKey !== "string" || topicKey.length === 0) {
+      fail("UNAUTHORIZED", "memory_read denied: public-only path cannot read core", {});
+    }
+    const effective = resolvePolicyScopedOrNull({
+      policyCtx,
+      sessionId: identity.sessionId,
+      bindingScopeId,
+      identity,
+      agent,
+      session,
+      source: "public-read",
+    });
+    if (effective === null) {
+      const reason = `workspace-${policyCtx?.workspace?.kind ?? "unknown"}`;
+      fail("UNAUTHORIZED", `tool "memory_read" denied: ${reason}`, {
+        name: "memory_read",
+        reason,
+      });
+    }
+    const mergedTopics = await listTopicsWithoutWrites(settings.dataRoot, effective.scopeId);
+    const matched = mergedTopics.find((t) => t.key === topicKey) ?? null;
+    if (!matched || !isTopicExplicitlyPublic(matched)) {
+      // 未取到真实显式 public Topic（包括私有 Topic、私有覆盖同名公开、私有 group key、不存在 key）
+      // 一律拒绝且不回落 groups.json、不计 activity、不泄漏私有元数据
+      fail("UNAUTHORIZED", `tool "memory_read" denied for non-public or unknown topic "${topicKey}"`, {
+        name: "memory_read",
+        topic: topicKey,
+      });
+    }
+    const pubAuth = await authorizeDshAccess({
+      bindingPolicy,
+      policyCtx,
+      identity,
+      request: {
+        action: "read",
+        resource: {
+          kind: "topic",
+          key: matched.key,
+          visibility: "public",
+        },
+      },
+    });
+    if (!pubAuth.allowed) {
+      fail("UNAUTHORIZED", `tool "memory_read" denied: ${pubAuth.reason}`, {
+        name: "memory_read",
+        reason: pubAuth.reason,
+      });
+    }
+    ctrl.diag.toolCalls += 1;
+    const bodyText = typeof matched.body === "string" ? matched.body : "";
+    return {
+      exists: true,
+      bytes: Buffer.byteLength(bodyText, "utf8"),
+      truncated: false,
+      source: matched.scopeId,
+      topic: matched.key,
+      content: bodyText,
+      revision: matched.revision ?? null,
+      group: Array.isArray(matched.group) ? matched.group : [],
+      pinned: matched.pinned === true,
+    };
+  }
+
+  async function dispatchTool(scope, name, args, exec, authContext = null) {
     // R2（0.5 批次 3 变异审计 M2）：这里不再放降级闸——它此前就是死代码。
     // 宿主工具走 registeredToolDefs().execute 里更早的同款闸；面板路径走
     // management.executeTool，那里已在 requireStarted 之前用注入的
@@ -1491,19 +1908,104 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     if (ctrl.banned || !ctrl.started) {
       fail("INVALID_STATE", "controller is stopped or not started; tool dispatch refused", {});
     }
-    // F1b：semantic_rebuild 保留名拦截（必须位于 ALL_TOOL_NAMES 检查之前——
-    // 它不是宿主工具，见 SEMANTIC_REBUILD_TOOL 处注释）。
-    if (name === SEMANTIC_REBUILD_TOOL) {
-      return semanticRebuild(scope, args);
-    }
-    // S5：semantic_download 保留名拦截（同上；args.cancel=true 为协作取消）。
-    if (name === SEMANTIC_DOWNLOAD_TOOL) {
-      return semanticDownload(scope, args);
+    // F1b/S5：semantic_rebuild / semantic_download 属宿主特权管理操作，策略模式下须显式 manage 授权（不得降级）。
+    if (name === SEMANTIC_REBUILD_TOOL || name === SEMANTIC_DOWNLOAD_TOOL) {
+      if (bindingPolicy !== null) {
+        const syntheticAgent = exec?.agent ?? { session: { id: scope?.sessionId ?? null, header: { origin: "main" } } };
+        const { identity, policyCtx } = await buildPolicyInput({
+          agent: syntheticAgent,
+          event: "tool",
+          payload: exec,
+          context: exec,
+          recordMissingTurn: false,
+        });
+        const decision = await authorizeDshAccess({
+          bindingPolicy,
+          policyCtx,
+          identity,
+          request: {
+            action: "manage",
+            resource: { kind: "spark", key: null, visibility: null },
+          },
+        });
+        if (!decision.allowed) {
+          fail("UNAUTHORIZED", `privileged operation "${name}" denied: ${decision.reason}`, {
+            name,
+            reason: decision.reason,
+          });
+        }
+      }
+      return name === SEMANTIC_REBUILD_TOOL
+        ? semanticRebuild(scope, args)
+        : semanticDownload(scope, args);
     }
     if (!ALL_TOOL_NAMES.includes(name)) {
       fail("INVALID_INPUT", `unknown shiori tool "${String(name)}"`, {});
     }
     rejectIdentityFields(args ?? {}, `tool:${name}`);
+    let effectiveAuth = authContext;
+    if (effectiveAuth === null) {
+      const toolReq = classifyToolAccess(name, args);
+      const syntheticAgent = exec?.agent ?? { session: { id: scope?.sessionId ?? null, header: { origin: "main" } } };
+      const { identity, policyCtx } = await buildPolicyInput({
+        agent: syntheticAgent,
+        event: "tool",
+        payload: exec,
+        context: exec,
+        recordMissingTurn: false,
+      });
+      const isTopicDirSearch = toolReq.resourceKind === "topic" && (name === "memory_list_topics" || name === "memory_search");
+      if (toolReq.resourceKind === "topic" && name === "memory_read" && identity.subagent) {
+        return readPublicOnlyTopic({
+          topicKey: toolReq.key,
+          identity,
+          policyCtx,
+          agent: exec?.agent ?? null,
+          session: exec?.agent?.session ?? null,
+        });
+      }
+      const entryVisibility = identity.subagent && isTopicDirSearch ? "public" : null;
+      const decision = await authorizeDshAccess({
+        bindingPolicy,
+        policyCtx,
+        identity,
+        request: {
+          action: toolReq.action,
+          resource: {
+            kind: toolReq.resourceKind,
+            key: toolReq.key ?? null,
+            visibility: entryVisibility,
+          },
+        },
+      });
+      if (!decision.allowed) {
+        if (toolReq.resourceKind === "topic" && name === "memory_read"
+          && !identity.subagent && !identity.forged && identity.role !== "unknown") {
+          return readPublicOnlyTopic({
+            topicKey: toolReq.key,
+            identity,
+            policyCtx,
+            bindingScopeId: decision.binding?.scopeId ?? null,
+            agent: exec?.agent ?? null,
+            session: exec?.agent?.session ?? null,
+          });
+        }
+        fail("UNAUTHORIZED", `tool "${name}" denied: ${decision.reason}`, { name, reason: decision.reason });
+      }
+      const expectedEpoch = decision.binding?.epoch ?? null;
+      effectiveAuth = {
+        identity,
+        policyCtx,
+        bindingPolicy,
+        expectedEpoch,
+        action: toolReq.action,
+        resource: {
+          kind: toolReq.resourceKind,
+          key: toolReq.key ?? null,
+          visibility: null,
+        },
+      };
+    }
     const run = async () => {
       const resources = await resourcesFor(scope.scopeId);
       const tool = resources.toolByName.get(name);
@@ -1534,10 +2036,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         }
       }
       ctrl.diag.toolCalls += 1;
-      // M3：真实会话证据注入 AsyncLocalStorage（getSessionInfo 消费）。
+      // M3 + 0.7-02：真实会话与访问上下文注入 AsyncLocalStorage。
       const result = await toolSessionContext.run(
         { sessionId: scope.sessionId },
-        () => tool.execute(payload, exec),
+        () => toolAccessContext.run(effectiveAuth, () => tool.execute(payload, exec)),
       );
       if (WRITE_TOOL_NAMES.has(name)) {
         await state.toolOpStore.record(scope.scopeId, name, operationId, fingerprintPayload(), result);
@@ -1575,17 +2077,77 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           if (toolGate.decision.gate === "not-active") {
             fail("INVALID_STATE", "controller is stopped or not started; tool dispatch refused", {});
           }
+          if (toolGate.decision.gate === "forged-identity" || toolGate.decision.gate === "subagent-forbidden") {
+            fail("UNAUTHORIZED", `tool "${name}" denied (${toolGate.decision.gate})`, { name, gate: toolGate.decision.gate });
+          }
           // gate === "missing-evidence"：落到下方 sessionEvidenceFromExec 抛 0.6 同款 INVALID_INPUT。
         }
         const evidence = sessionEvidenceFromExec(exec);
-        const scope = pinScope({
-          settings,
-          sessionId: evidence.sessionId,
-          workspace: workspaceForAgent(evidence.agent),
-          generation: ctrl.generation,
-          source: "tool-exec",
+        rejectIdentityFields(args ?? {}, `tool:${name}`);
+        const toolReq = classifyToolAccess(name, args);
+        const { identity, policyCtx } = await buildPolicyInput({
+          agent: evidence.agent,
+          event: "tool",
+          payload: exec,
+          context: exec,
+          recordMissingTurn: false,
         });
-        return trackInFlight(dispatchTool(scope, name, args, exec));
+        const isTopicDirSearch = toolReq.resourceKind === "topic" && (name === "memory_list_topics" || name === "memory_search");
+        if (toolReq.resourceKind === "topic" && name === "memory_read" && identity.subagent) {
+          return trackInFlight(readPublicOnlyTopic({
+            topicKey: toolReq.key,
+            identity,
+            policyCtx,
+            agent: evidence.agent,
+            session: evidence.agent?.session ?? null,
+          }));
+        }
+        const entryVisibility = identity.subagent && isTopicDirSearch ? "public" : null;
+        const auth = await authorizeDshAccess({
+          bindingPolicy,
+          policyCtx,
+          identity,
+          request: {
+            action: toolReq.action,
+            resource: {
+              kind: toolReq.resourceKind,
+              key: toolReq.key ?? null,
+              visibility: entryVisibility,
+            },
+          },
+        });
+        if (!auth.allowed) {
+          if (toolReq.resourceKind === "topic" && name === "memory_read"
+            && !identity.subagent && !identity.forged && identity.role !== "unknown") {
+            return trackInFlight(readPublicOnlyTopic({
+              topicKey: toolReq.key,
+              identity,
+              policyCtx,
+              bindingScopeId: auth.binding?.scopeId ?? null,
+              agent: evidence.agent,
+              session: evidence.agent?.session ?? null,
+            }));
+          }
+          fail("UNAUTHORIZED", `tool "${name}" denied: ${auth.reason}`, { name, reason: auth.reason });
+        }
+        const scope = resolveAuthorizedScope({ auth, identity, policyCtx, agent: evidence.agent, source: "tool-exec" });
+        if (scope === null) {
+          const reason = `workspace-${policyCtx?.workspace?.kind ?? "unknown"}`;
+          fail("UNAUTHORIZED", `tool "${name}" denied: ${reason}`, { name, reason });
+        }
+        const authContext = {
+          identity,
+          policyCtx,
+          bindingPolicy,
+          expectedEpoch: auth.binding?.epoch ?? null,
+          action: toolReq.action,
+          resource: {
+            kind: toolReq.resourceKind,
+            key: toolReq.key ?? null,
+            visibility: null,
+          },
+        };
+        return trackInFlight(dispatchTool(scope, name, args, exec, authContext));
       },
       presentCall: (args) => ({ card: "generic", title: name, kind: "other", rawInput: args }),
     }));
@@ -1670,7 +2232,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 因此此处延迟计数、先让缺证据通过到探测段（见下方）。
     const gate = applyReadGate(READ_SITES.ASSEMBLE, context?.agent, undefined, { deferCounter: true });
     if (gate.decision.decision !== "allow" && gate.decision.gate !== "missing-evidence") {
-      recordReadGateCounter(gate.decision); // 子代理跳过立即记 subagentGateSkips（0.6 同点）
+      recordReadGateCounter(gate.decision); // 子代理跳过立即记 subagentGateSkips（0.6 同点）；伪造身份直接拒绝注入
       return result;
     }
     // B2 运行期语义（关键）：complete section 的遮蔽只对**它所属的那一次
@@ -1719,86 +2281,149 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     }
     const evidence = { sessionId: gate.subject.sessionId, agent: context?.agent };
     try {
-      ctrl.diag.assemblies += 1;
-      const scope = pinScope({
-        settings,
-        sessionId: evidence.sessionId,
-        workspace: workspaceForAgent(evidence.agent),
-        generation: ctrl.generation,
-        source: "assemble",
+      const { identity, turnEvidence, policyCtx } = await buildPolicyInput({
+        agent: evidence.agent,
+        event: "turn",
+        context,
+        recordMissingTurn: true,
       });
-      const resources = await resourcesFor(scope.scopeId);
-
-      // B7：逐段错误隔离——一张坏卡只降级自己，不打挂整轮提示词装配。
-      // 只替换成功读取的 section；读取失败的保留宿主原样并计诊断。
-      let indexStatus = "current";
-      const readable = new Map();
-      try {
-        const persona = await resources.service.readPersona();
-        // L0：persona adapter 已保 lastvalid；stale 由 read() 标注并诊断。
-        readable.set(SECTION_PERSONA, persona?.text ?? "");
-      } catch (error) {
-        // 非法卡且无 lastvalid：跳过 persona section（保留宿主原样），计诊断。
-        ctrl.diag.assemblySkips.push(`persona(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
-        if (ctrl.diag.assemblySkips.length > 50) ctrl.diag.assemblySkips.shift();
+      const clearResultSections = () => {
+        for (const secName of [SECTION_PERSONA, SECTION_CORE]) {
+          const entry = sectionEntryOf(result, secName);
+          if (entry !== undefined) entry.text = "";
+        }
+      };
+      if (identity.forged || identity.role === "unknown" || identity.subagent) {
+        if (identity.sessionId) sessionSections.delete(identity.sessionId);
+        clearResultSections();
+        return result;
       }
+      const authInject = await authorizeDshAccess({
+        bindingPolicy,
+        policyCtx,
+        identity,
+        request: { action: "inject", resource: { kind: "persona", key: null, visibility: null } },
+      });
+      if (!authInject.allowed) {
+        turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+        sessionSections.delete(identity.sessionId);
+        clearResultSections();
+        noteIndex(evidence.sessionId, null, "unavailable");
+        return result;
+      }
+      ctrl.diag.assemblies += 1;
+      const scope = resolveAuthorizedScope({ auth: authInject, identity, policyCtx, agent: evidence.agent, source: "assemble" });
+      if (scope === null) {
+        turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+        sessionSections.delete(identity.sessionId);
+        clearResultSections();
+        noteIndex(evidence.sessionId, null, "unavailable");
+        return result;
+      }
+      const authEpoch = Number.isInteger(authInject.binding?.epoch) ? authInject.binding.epoch : null;
 
-      // L1：完整渲染（含派生目录全预算）；超限保留 lastvalid 并告警，不截断铁律。
-      try {
-        const view = await resources.service.readCoreView();
-        let coreText = view?.text ?? "";
-        const hardCap = settings.budgets.core.hardCapChars;
-        if (coreText.length > hardCap) {
-          const lastvalid = await state.projectionStore.loadL1(scope.scopeId);
-          ctrl.diag.l1OverBudget += 1;
-          if (lastvalid !== null && lastvalid.text.length <= hardCap) {
-            indexStatus = "fallback";
-            coreText = lastvalid.text;
-          } else {
-            indexStatus = "placeholder";
-            coreText = "[shiori] L1 core view exceeds the configured hard cap and no last-valid "
-              + "projection exists; delivering diagnostic placeholder instead of truncated rules. "
-              + "Repair the core file (net reduction) before the next request.";
-          }
-        } else if (coreText.length > 0) {
-          // F5 前置：水位采样随投影落盘低频记一条（节流在 state.mjs 内部）。
-          // softChars/hardChars 按显式字段读，尚未升级（ budgets 只有 ratio ）时
-          // 按 hardCapChars × ratio 回退换算；配置 schema 的升级由 config 线负责，
-          // 这里不改 config.mjs。
-          const coreBudget = settings.budgets.core;
-          const waterline = {
-            softChars: Number.isInteger(coreBudget.softChars) && coreBudget.softChars >= 0
-              ? coreBudget.softChars
-              : Math.round(hardCap * coreBudget.softRatio),
-            hardChars: Number.isInteger(coreBudget.hardChars) && coreBudget.hardChars >= 0
-              ? coreBudget.hardChars
-              : Math.round(hardCap * coreBudget.hardRatio),
-            hardCapChars: hardCap,
-          };
-          // 遥测与注入解耦：采样/落盘失败只记诊断，绝不让本轮 SECTION_CORE 整段缺失。
+      const frozenResult = await turnSnapshot.getOrFreezePromptView({
+        sessionId: identity.sessionId,
+        storeId: identity.storeId,
+        turnEvidence,
+        scopeId: scope.scopeId,
+        authEpoch,
+        compute: async () => {
+          const resources = await resourcesFor(scope.scopeId);
+
+          // B7：逐段错误隔离——一张坏卡只降级自己，不打挂整轮提示词装配。
+          // 只替换成功读取的 section；读取失败的保留宿主原样并计诊断。
+          let localIndexStatus = "current";
+          const localReadable = new Map();
           try {
-            await state.projectionStore.saveL1(scope.scopeId, {
-              text: coreText,
-              revision: view?.revision ?? null,
-              waterline,
-            });
+            const persona = await resources.service.readPersona();
+            // L0：persona adapter 已保 lastvalid；stale 由 read() 标注并诊断。
+            localReadable.set(SECTION_PERSONA, persona?.text ?? "");
           } catch (error) {
-            ctrl.diag.assemblySkips.push(`core-waterline(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
+            // 非法卡且无 lastvalid：跳过 persona section（保留宿主原样），计诊断。
+            ctrl.diag.assemblySkips.push(`persona(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
             if (ctrl.diag.assemblySkips.length > 50) ctrl.diag.assemblySkips.shift();
           }
-        }
-        readable.set(SECTION_CORE, coreText);
-      } catch (error) {
-        ctrl.diag.assemblySkips.push(`core(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
-        if (ctrl.diag.assemblySkips.length > 50) ctrl.diag.assemblySkips.shift();
+
+          // L1：完整渲染（含派生目录全预算）；超限保留 lastvalid 并告警，不截断铁律。
+          try {
+            const view = await resources.service.readCoreView();
+            let coreText = view?.text ?? "";
+            const hardCap = settings.budgets.core.hardCapChars;
+            if (coreText.length > hardCap) {
+              const lastvalid = await state.projectionStore.loadL1(scope.scopeId);
+              ctrl.diag.l1OverBudget += 1;
+              if (lastvalid !== null && lastvalid.text.length <= hardCap) {
+                localIndexStatus = "fallback";
+                coreText = lastvalid.text;
+              } else {
+                localIndexStatus = "placeholder";
+                coreText = "[shiori] L1 core view exceeds the configured hard cap and no last-valid "
+                  + "projection exists; delivering diagnostic placeholder instead of truncated rules. "
+                  + "Repair the core file (net reduction) before the next request.";
+              }
+            } else if (coreText.length > 0) {
+              const coreBudget = settings.budgets.core;
+              const waterline = {
+                softChars: Number.isInteger(coreBudget.softChars) && coreBudget.softChars >= 0
+                  ? coreBudget.softChars
+                  : Math.round(hardCap * coreBudget.softRatio),
+                hardChars: Number.isInteger(coreBudget.hardChars) && coreBudget.hardChars >= 0
+                  ? coreBudget.hardChars
+                  : Math.round(hardCap * coreBudget.hardRatio),
+                hardCapChars: hardCap,
+              };
+              // 遥测与注入解耦：采样/落盘失败只记诊断，绝不让本轮 SECTION_CORE 整段缺失。
+              try {
+                await state.projectionStore.saveL1(scope.scopeId, {
+                  text: coreText,
+                  revision: view?.revision ?? null,
+                  waterline,
+                });
+              } catch (error) {
+                ctrl.diag.assemblySkips.push(`core-waterline(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
+                if (ctrl.diag.assemblySkips.length > 50) ctrl.diag.assemblySkips.shift();
+              }
+            }
+            localReadable.set(SECTION_CORE, coreText);
+          } catch (error) {
+            ctrl.diag.assemblySkips.push(`core(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
+            if (ctrl.diag.assemblySkips.length > 50) ctrl.diag.assemblySkips.shift();
+          }
+
+          return {
+            readableEntries: [...localReadable.entries()],
+            indexStatus: localIndexStatus,
+          };
+        },
+      });
+
+      if (frozenResult.invalidated === true) {
+        sessionSections.delete(identity.sessionId);
+        clearResultSections();
+        noteIndex(evidence.sessionId, null, "unavailable");
+        return result;
       }
 
+      const readable = new Map(frozenResult.view.readableEntries);
+      const indexStatus = frozenResult.view.indexStatus;
+
       if (readable.has(SECTION_PERSONA) || readable.has(SECTION_CORE)) {
-        // 同步 section provider 的本 scope 缓存（waterfall 前的占位来源）。
-        ctrl.sectionCache.set(scope.scopeId, {
-          persona: readable.get(SECTION_PERSONA) ?? "",
-          core: readable.get(SECTION_CORE) ?? "",
+        const personaVal = readable.get(SECTION_PERSONA) ?? "";
+        const coreVal = readable.get(SECTION_CORE) ?? "";
+        sessionSections.set(identity.sessionId, {
+          scopeId: scope.scopeId,
+          persona: personaVal,
+          core: coreVal,
+          epoch: authEpoch,
         });
+        if (bindingPolicy === null) {
+          // 同步 section provider 的本 scope 缓存（waterfall 前的占位来源）。
+          ctrl.sectionCache.set(scope.scopeId, {
+            persona: personaVal,
+            core: coreVal,
+          });
+        }
       }
       let replaced = 0;
       for (const name of [SECTION_PERSONA, SECTION_CORE]) {
@@ -1834,6 +2459,28 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
   function sessionEventListener() {
     return (session, event) => {
       const promise = (async () => {
+        // 0) 0.7-02 (T08)：由宿主会话事件更新用户轮边界（turn/start、turn/end、真实人类 user/message）。
+        if (event && typeof event === "object") {
+          const isSparkEcho = event.type === "user/message" && event.data?.source?.kind === "shiori-sparks";
+          if (!isSparkEcho) {
+            const evtSessionId = session?.id ?? event.sessionId ?? event.session?.id ?? null;
+            const evtStoreId = storeId ?? session?.storeId ?? event.storeId ?? null;
+            const turnEvt = event.type === "user/message"
+              ? {
+                  type: "user/message",
+                  sessionId: evtSessionId,
+                  storeId: evtStoreId,
+                  messageId: event.data?.id ?? event.messageId ?? event.payload?.id ?? null,
+                  payload: event.data ?? event.payload ?? null,
+                }
+              : {
+                  ...event,
+                  sessionId: evtSessionId,
+                  storeId: evtStoreId,
+                };
+            turnSnapshot.onSessionEvent(turnEvt, { storeId: evtStoreId });
+          }
+        }
         // 1) 压缩探针（direct/PTC 归一化 + 同 callId 去重；同 callId 仅推进一次，
         //    重放/未知/错误/零块/证据冲突均不推进——探针已实现，P1 验收语义）。
         if (ctrl.probe !== null) {
@@ -2046,13 +2693,32 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     const gate = applyReadGate(READ_SITES.PRE_STEP, payload?.agent);
     if (gate.decision.decision !== "allow") return next();
     const evidence = { sessionId: gate.subject.sessionId, agent: payload?.agent };
-    const scope = pinScope({
-      settings,
-      sessionId: evidence.sessionId,
-      workspace: workspaceForAgent(evidence.agent),
-      generation: ctrl.generation,
-      source: "pre-step",
+    const { identity, turnEvidence, policyCtx } = await buildPolicyInput({
+      agent: evidence.agent,
+      event: "turn",
+      payload,
+      recordMissingTurn: true,
     });
+    if (identity.forged || identity.role === "unknown" || identity.subagent) {
+      return next();
+    }
+    const authSpark = await authorizeDshAccess({
+      bindingPolicy,
+      policyCtx,
+      identity,
+      request: { action: "inject", resource: { kind: "spark" } },
+    });
+    if (!authSpark.allowed) {
+      turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+      sessionSections.delete(identity.sessionId);
+      return next();
+    }
+    const scope = resolveAuthorizedScope({ auth: authSpark, identity, policyCtx, agent: evidence.agent, source: "pre-step" });
+    if (scope === null) {
+      turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+      sessionSections.delete(identity.sessionId);
+      return next();
+    }
     // 仅扫描可信新的人类用户输入：source.kind=user 且 role=user；不扫历史 /
     // 插件附件 / tool / subagent 报告 / 心跳注入。稳定原始 eventId = Message.id。
     const human = (Array.isArray(payload?.messages) ? payload.messages : [])
@@ -2070,7 +2736,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 每 session 独立 epoch（A 成功压缩不清 B 冷却）。
     const epoch = await state.l2Store.sessionEpoch(scope.scopeId, scope.sessionId);
     const seenKeys = await state.l2Store.seenKeys(scope.scopeId, scope.sessionId, epoch);
-    const records = await resources.sparkStore.listActive();
+    const allActiveRecords = await resources.sparkStore.listActive();
+    // 0.7-02 (T08)：同一可信用户轮内工具往返不重复投递同一 Spark
+    const records = turnSnapshot.filterUndeliveredSparks({
+      sessionId: identity.sessionId,
+      storeId: identity.storeId,
+      turnEvidence,
+      sparks: allActiveRecords,
+      keyOf: (s) => s.id,
+    });
     // F1b：字面优先 + 向量补位合并召回。semanticProvider 为 null 时
     // mergeSemanticRecall 内部就是一次原样 matchSparks 调用——行为与 0.1
     // 逐字节等价，且不触碰向量索引（不产生任何向量文件）。provider 不可用
@@ -2274,6 +2948,13 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       delivery,
     });
     await markAllScanned();
+    turnSnapshot.markSparksDelivered({
+      sessionId: identity.sessionId,
+      storeId: identity.storeId,
+      turnEvidence,
+      sparks: delivery.delivered,
+      keyOf: (d) => d.id,
+    });
     ctrl.diag.preStepDeliveries += 1;
     const decision = await next();
     if (decision?.kind !== "enter") {
@@ -2406,7 +3087,63 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     generation: () => ctrl.generation,
     registerGrant,
     workspaceForAgent,
-    executeToolForScope: (scope, name, args) => trackInFlight(dispatchTool(scope, name, args, null)),
+    executeToolForScope: (scope, name, args) => trackInFlight(dispatchTool(scope, name, args, null, scope?.authContext ?? null)),
+    bindingPolicyPresent: bindingPolicy !== null,
+    async authorizeManagementAccess({
+      trustedContext,
+      action = "manage",
+      resource = { kind: "topic" },
+      expectedEpoch,
+      requireOwnerPrincipal = false,
+    } = {}) {
+      const { identity, policyCtx } = await buildPolicyInput({
+        agent: trustedContext?.agent ?? null,
+        session: trustedContext?.session ?? null,
+        trustedContext,
+        event: "tool",
+        recordMissingTurn: false,
+        requireOwnerPrincipal: requireOwnerPrincipal || bindingPolicy !== null,
+      });
+      const auth = await authorizeDshAccess({
+        bindingPolicy,
+        policyCtx,
+        identity,
+        request: {
+          action,
+          resource,
+          ...(expectedEpoch !== undefined && expectedEpoch !== null ? { expectedEpoch } : {}),
+        },
+      });
+      if (!auth.allowed) {
+        turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+        sessionSections.delete(identity.sessionId);
+      }
+      const scope = auth.allowed
+        ? resolveAuthorizedScope({ auth, identity, policyCtx, agent: trustedContext?.agent ?? null, source: "panel-rpc" })
+        : null;
+      const effectivelyAllowed = auth.allowed && scope !== null;
+      const effectiveReason = effectivelyAllowed
+        ? auth.reason
+        : (auth.allowed ? `workspace-${policyCtx?.workspace?.kind ?? "unknown"}` : auth.reason);
+      const authContext = effectivelyAllowed
+        ? {
+            identity,
+            policyCtx,
+            bindingPolicy,
+            expectedEpoch: Number.isInteger(auth.binding?.epoch) ? auth.binding.epoch : (expectedEpoch ?? null),
+            action,
+            resource,
+          }
+        : null;
+      return {
+        allowed: effectivelyAllowed,
+        reason: effectiveReason,
+        binding: effectivelyAllowed ? auth.binding : null,
+        identity,
+        policyCtx,
+        scope: scope !== null ? Object.freeze({ ...scope, authContext }) : null,
+      };
+    },
     // R1（0.5 批次 3）：降级诊断注入。降级挂载时 started 恒 false，面板
     // management.executeTool 若先走 requireStarted 只会报 INVALID_STATE
     // 「尚未启动」——把 mount 的逐根诊断交给门面，让它先判降级、返回带
@@ -2873,6 +3610,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           // 不得固定 scope、不得读到其他会话缓存在同一 scope 下的占位文本。
           const gate = applyReadGate(READ_SITES.SECTION_PERSONA, context?.agent);
           if (gate.decision.decision !== "allow") return "";
+          if (bindingPolicy !== null) {
+            return sessionSections.get(gate.subject.sessionId)?.persona ?? "";
+          }
           const scope = pinScope({
             settings,
             sessionId: gate.subject.sessionId,
@@ -2891,6 +3631,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           // 不读 sectionCache）。
           const gate = applyReadGate(READ_SITES.SECTION_CORE, context?.agent);
           if (gate.decision.decision !== "allow") return "";
+          if (bindingPolicy !== null) {
+            return sessionSections.get(gate.subject.sessionId)?.core ?? "";
+          }
           const scope = pinScope({
             settings,
             sessionId: gate.subject.sessionId,
@@ -3160,6 +3903,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       assemblyCompleteShadowed: ctrl.diag.assemblyCompleteShadowed,
       // P-C：Gateway 严格 codec 描述符状态（strict=已注册生效；src=回退现状，reason 给原因）。
       typertRpc: { codec: ctrl.typertRpc.codec, reason: ctrl.typertRpc.reason },
+      turnSnapshot: turnSnapshot.diagnostics(),
+      capabilities: {
+        turnFreeze: turnSnapshot.diagnostics().capabilities.turnFreeze,
+      },
       // 诚实度：以下任一情况都不报 true——
       // - 启动期 global 探测命中（本包 section 未注册）→ false；
       // - 探测不可判定（layers 不可读）→ "unknown"；
@@ -3210,6 +3957,19 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       runtime: readRuntime(),
       settings: { toolMode: settings.toolMode, budgets: settings.budgets },
     };
+    const agentInput = subject?.agent ?? (
+      typeof subject?.sessionId === "string" && subject.sessionId.length > 0
+        ? {
+            session: {
+              id: subject.sessionId,
+              header: subject.subagent === true ? { origin: "subagent" } : { origin: "main" },
+            },
+          }
+        : null
+    );
+    const policyEnv = bindingPolicy !== null
+      ? await buildPolicyInput({ agent: agentInput, event: "tool", recordMissingTurn: false })
+      : null;
     // REWORK R2：只读入口只复用已由生产路径预热的 scope 资源缓存；绝不为未预热
     // 作用域（如 liveRefs 热切卡后的新 persona）调用 resourcesFor——那会建目录、
     // 写 groups.json、起增量队列/后台任务。未就绪由 isScopeReady=false 显式上报。
@@ -3225,21 +3985,81 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     const io = {
       listToolNames: async () => [...ALL_TOOL_NAMES],
       isScopeReady: async (scopeId) => typeof scopeId === "string" && ctrl.scopes.has(scopeId),
-      resolveScope: async ({ sessionId }) => pinScope({
-        settings,
-        sessionId,
-        // workingDirectory 只读投影只来自可信 agent（dshReadSubject 提供）；宿主无关 subject 无此字段时为 null。
-        // R5：走不记 workingDirectoryLookups 的纯投影，原生产路径仍用 workspaceForAgent。
-        workspace: subject?.agent ? projectWorkspaceForAgent(subject.agent) : null,
-        generation: ctrl.generation,
-        source: "read-context",
-      }),
+      authorize: bindingPolicy !== null && policyEnv !== null
+        ? (partReq) => authorizeDshAccess({
+            bindingPolicy,
+            policyCtx: policyEnv.policyCtx,
+            identity: policyEnv.identity,
+            request: partReq,
+          })
+        : undefined,
+      resolveScope: async ({ sessionId, subagent }) => {
+        if (bindingPolicy !== null) {
+          if (policyEnv === null || policyEnv.identity.forged || policyEnv.identity.role === "unknown") {
+            return null;
+          }
+          if (subagent) {
+            // 与子代理工具路径同源使用 buildPolicyInput 的安全工作区解析有效合并作用域（绝不外泄进 snapshot.scope）
+            const effective = resolvePolicyScopedOrNull({
+              policyCtx: policyEnv.policyCtx,
+              sessionId,
+              identity: policyEnv.identity,
+              agent: subject?.agent ?? null,
+              source: "read-context:subagent",
+            });
+            if (effective === null) {
+              return null;
+            }
+            return {
+              sessionId,
+              workspace: null,
+              persona: null,
+              scopeId: effective.scopeId,
+              ownerId: null,
+              generation: ctrl.generation,
+              source: "read-context:subagent",
+            };
+          }
+          const auth = await authorizeDshAccess({
+            bindingPolicy,
+            policyCtx: policyEnv.policyCtx,
+            identity: policyEnv.identity,
+            request: { action: "read", resource: { kind: "persona", key: null, visibility: null } },
+          });
+          if (!auth.allowed || !auth.binding?.scopeId) {
+            return null;
+          }
+          return {
+            sessionId,
+            workspace: policyEnv.workspace.kind === "single" ? policyEnv.workspace.path : null,
+            persona: auth.binding.personaId ?? null,
+            scopeId: auth.binding.scopeId,
+            ownerId: settings.ownerId,
+            generation: ctrl.generation,
+            source: "read-context:policy",
+          };
+        }
+        return pinScope({
+          settings,
+          sessionId,
+          // workingDirectory 只读投影只来自可信 agent（dshReadSubject 提供）；宿主无关 subject 无此字段时为 null。
+          // R5：走不记 workingDirectoryLookups 的纯投影，原生产路径仍用 workspaceForAgent。
+          workspace: subject?.agent ? projectWorkspaceForAgent(subject.agent) : null,
+          generation: ctrl.generation,
+          source: "read-context",
+        });
+      },
       readPersona: async (scopeId) => cachedResources(scopeId).service.readPersona(),
       // T1：core/directory 不能走 service.readCoreView/listTopics——其 store.snapshot() 会在
       // 新鲜数据根（缺 state/current.json）或待补账时写指针。无写入快照读取器只读磁盘，
       // 并复用同一 projection/groups/journal 口径；资源是否已预热仍由 isScopeReady 把关。
       readCore: async (scopeId) => readCoreViewWithoutWrites(settings.dataRoot, scopeId, nowIso()),
       listTopics: async (scopeId) => listTopicsWithoutWrites(settings.dataRoot, scopeId),
+      listPublicTopics: async (scopeId) => {
+        if (typeof scopeId !== "string" || scopeId.length === 0) return [];
+        const rows = await listTopicsWithoutWrites(settings.dataRoot, scopeId);
+        return rows.filter((row) => isTopicExplicitlyPublic(row));
+      },
       listSparks: async (scopeId) => cachedResources(scopeId).sparkStore.listActive(),
       readSparkLedger: async (scopeId, sessionId) => {
         const contextEpoch = await state.l2Store.sessionEpoch(scopeId, sessionId);
@@ -3250,11 +4070,91 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     return readOnlyContext({ trusted, request: request ?? {}, io });
   }
 
+  async function previewBinding({ agent = null, session = null, event = "session-start" } = {}) {
+    const { identity, policyCtx } = await buildPolicyInput({ agent, session, event, recordMissingTurn: false });
+    if (identity.forged || identity.role === "unknown") {
+      fail("UNAUTHORIZED", `previewBinding refuses forged or unknown identity (${identity.forgedReasons.join(",") || "unknown"})`, {});
+    }
+    if (bindingPolicy === null) {
+      if (identity.subagent) {
+        return { allowed: true, reason: "subagent-public-only", binding: null, policyCtx };
+      }
+      const scope = pinScope({
+        settings,
+        sessionId: identity.sessionId,
+        workspace: workspaceForSession(session ?? agent?.session ?? null),
+        generation: ctrl.generation,
+        source: "preview",
+      });
+      return {
+        allowed: true,
+        reason: "legacy-main",
+        binding: { scopeId: scope.scopeId, personaId: scope.persona, epoch: 0 },
+        policyCtx,
+      };
+    }
+    if (typeof bindingPolicy.preview !== "function") {
+      fail("UNSUPPORTED", "bindingPolicy.preview is not available", {});
+    }
+    return bindingPolicy.preview(policyCtx);
+  }
+
+  async function bindSession({ agent = null, session = null, event = "session-start" } = {}) {
+    const { identity, policyCtx } = await buildPolicyInput({ agent, session, event, recordMissingTurn: false });
+    if (identity.forged || identity.role === "unknown" || identity.subagent) {
+      fail("UNAUTHORIZED", "bindSession requires an authenticated main session", { role: identity.role });
+    }
+    if (bindingPolicy === null) {
+      fail("UNSUPPORTED", "bindSession requires dependencies.bindingPolicy", {});
+    }
+    if (typeof bindingPolicy.bind !== "function") {
+      fail("UNSUPPORTED", "bindingPolicy.bind is not available", {});
+    }
+    turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+    sessionSections.delete(identity.sessionId);
+    return bindingPolicy.bind(policyCtx);
+  }
+
+  async function switchPersona({ agent = null, session = null, trustedContext = null, personaId } = {}) {
+    if (personaId !== null && (typeof personaId !== "string" || personaId.length === 0)) {
+      fail("INVALID_INPUT", "switchPersona personaId must be a non-empty string or null", {});
+    }
+    const { identity, policyCtx } = await buildPolicyInput({
+      agent,
+      session,
+      trustedContext,
+      event: "turn",
+      recordMissingTurn: false,
+      requireOwnerPrincipal: trustedContext !== null,
+    });
+    if (identity.forged || identity.role !== "main") {
+      fail("UNAUTHORIZED", `switchPersona denied (${identity.forged ? identity.forgedReasons.join(",") : identity.role})`, {
+        role: identity.role,
+      });
+    }
+    turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+    sessionSections.delete(identity.sessionId);
+    if (bindingPolicy === null) {
+      fail("UNSUPPORTED", "switchPersona requires dependencies.bindingPolicy", {});
+    }
+    if (typeof bindingPolicy.switchPersona !== "function") {
+      fail("UNSUPPORTED", "bindingPolicy.switchPersona is not available", {});
+    }
+    const result = await bindingPolicy.switchPersona(policyCtx, personaId);
+    if (result?.allowed === false) {
+      fail("UNAUTHORIZED", result.reason ?? "switchPersona denied", { personaId });
+    }
+    return result;
+  }
+
   return {
     start,
     stop,
     diagnostics,
     management,
     readContext,
+    previewBinding,
+    bindSession,
+    switchPersona,
   };
 }

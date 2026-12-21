@@ -1,0 +1,248 @@
+// Shiori 0.7-02 · Antigravity 标准输入输出只读 MCP Server。
+//
+// 契约：
+// - stdio JSON-RPC 2.0 传输：stdout 严格只写 JSON-RPC 响应行，非协议信息一律走 stderr；
+// - 只暴露受 toolMode 约束的纯只读工具；写工具、切卡与授权管理在声明和后端均拒绝；
+// - 模型参数禁止传入身份/作用域字段；身份仅取 params._meta 与可信宿主配置；
+// - 缺策略或宿主凭据时默认拒绝私有访问，不回退模拟身份。
+
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+
+function resolveHostModule(relPath) {
+  const localCandidate = path.resolve(HERE, "..", relPath);
+  if (existsSync(localCandidate)) {
+    return pathToFileURL(localCandidate).href;
+  }
+  const repoRoot = process.env.SHIORI_REPO_ROOT;
+  if (typeof repoRoot === "string" && repoRoot.length > 0) {
+    const envCandidate = path.resolve(repoRoot, relPath);
+    if (existsSync(envCandidate)) {
+      return pathToFileURL(envCandidate).href;
+    }
+  }
+  return pathToFileURL(localCandidate).href;
+}
+
+class RpcError extends Error {
+  constructor(code, message, data) {
+    super(message);
+    this.rpcCode = code;
+    this.data = data;
+  }
+}
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function mcpToolError(code, message) {
+  const payload = { ok: false, error: { code, message } };
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    isError: true,
+  };
+}
+
+/**
+ * 构造无传输层耦合的 MCP 请求处理器（供 stdio 与单测共同使用）。
+ */
+export function createMcpHandler({ adapter, serverInfo = { name: "shiori", version: "0.7.0" } } = {}) {
+  if (!adapter || typeof adapter.listTools !== "function" || typeof adapter.executeTool !== "function") {
+    throw new TypeError("createMcpHandler requires an antigravity adapter instance");
+  }
+
+  async function handleMethod(method, params) {
+    const p = params === undefined || params === null ? {} : params;
+    if (!isPlainRecord(p)) {
+      throw new RpcError(-32602, "params must be a JSON object");
+    }
+
+    if (method === "initialize") {
+      const protocolVersion = typeof p.protocolVersion === "string" && p.protocolVersion.length > 0
+        ? p.protocolVersion
+        : DEFAULT_PROTOCOL_VERSION;
+      return {
+        protocolVersion,
+        capabilities: {
+          tools: { listChanged: false },
+          resources: { subscribe: false, listChanged: false },
+        },
+        serverInfo,
+      };
+    }
+
+    if (method === "ping") {
+      return {};
+    }
+
+    if (method === "tools/list") {
+      return { tools: adapter.listTools() };
+    }
+
+    if (method === "resources/list") {
+      return { resources: [] };
+    }
+
+    if (method === "resources/templates/list") {
+      return { resourceTemplates: [] };
+    }
+
+    if (method === "tools/call") {
+      if (typeof p.name !== "string" || p.name.length === 0) {
+        throw new RpcError(-32602, "tools/call requires non-empty string `name`");
+      }
+      const args = p.arguments === undefined ? {} : p.arguments;
+      if (!isPlainRecord(args)) {
+        throw new RpcError(-32602, "tools/call `arguments` must be an object");
+      }
+      const meta = isPlainRecord(p._meta) ? p._meta : {};
+
+      try {
+        const result = await adapter.executeTool(p.name, args, meta);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result) }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        const code = typeof error?.code === "string" ? error.code : "INTERNAL_ERROR";
+        const message = error instanceof Error ? error.message : String(error);
+        if (code === "INVALID_INPUT" || code === "FORBIDDEN" || code === "NOT_FOUND") {
+          if (code === "NOT_FOUND" && error?.details?.key !== undefined && error?.details?.tool === undefined) {
+            // 专题/Spark 资源不存在属于业务只读结果，返回工具错误而非 JSON-RPC 参数错误
+            return mcpToolError(code, message);
+          }
+          throw new RpcError(-32602, message, { code });
+        }
+        return mcpToolError(code, message);
+      }
+    }
+
+    throw new RpcError(-32601, `Method not found: ${String(method)}`);
+  }
+
+  async function processMessage(request) {
+    if (!isPlainRecord(request) || request.jsonrpc !== "2.0" || typeof request.method !== "string") {
+      return {
+        jsonrpc: "2.0",
+        id: isPlainRecord(request) && Object.hasOwn(request, "id") ? request.id : null,
+        error: { code: -32600, message: "Invalid Request" },
+      };
+    }
+
+    const hasId = Object.hasOwn(request, "id") && request.id !== undefined;
+    if (!hasId) {
+      // JSON-RPC 2.0 通知（如 notifications/initialized）不产生响应。
+      return null;
+    }
+
+    try {
+      const result = await handleMethod(request.method, request.params);
+      return { jsonrpc: "2.0", id: request.id, result };
+    } catch (error) {
+      if (error instanceof RpcError) {
+        return {
+          jsonrpc: "2.0",
+          id: request.id,
+          error: {
+            code: error.rpcCode,
+            message: error.message,
+            ...(error.data !== undefined ? { data: error.data } : {}),
+          },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id: request.id,
+        error: {
+          code: -32603,
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  }
+
+  return { processMessage, handleMethod };
+}
+
+export async function createServerAdapterFromEnv(env = process.env) {
+  const [{ createAntigravityAdapter }, { createAntigravityReader }, { loadPolicyFromEnv }] = await Promise.all([
+    import(resolveHostModule("src/host/antigravity-adapter.mjs")),
+    import(resolveHostModule("src/host/antigravity-reader.mjs")),
+    import(pathToFileURL(path.join(HERE, "hook.mjs")).href),
+  ]);
+
+  const dataRoot = typeof env.SHIORI_DATA_ROOT === "string" && env.SHIORI_DATA_ROOT.trim().length > 0
+    ? env.SHIORI_DATA_ROOT.trim()
+    : null;
+  const reader = dataRoot ? createAntigravityReader({ dataRoot }) : null;
+  let libraryId = typeof env.SHIORI_LIBRARY_ID === "string" && env.SHIORI_LIBRARY_ID.trim().length > 0
+    ? env.SHIORI_LIBRARY_ID.trim()
+    : null;
+  if (libraryId === null && reader !== null) {
+    try {
+      const meta = await reader.inspectMeta();
+      libraryId = meta.libraryId;
+    } catch {
+      libraryId = null;
+    }
+  }
+  const storeId = typeof env.SHIORI_STORE_ID === "string" && env.SHIORI_STORE_ID.trim().length > 0
+    ? env.SHIORI_STORE_ID.trim()
+    : null;
+  const stateDir = typeof env.SHIORI_AG_STATE_DIR === "string" && env.SHIORI_AG_STATE_DIR.trim().length > 0
+    ? env.SHIORI_AG_STATE_DIR.trim()
+    : (typeof env.PLUGIN_DATA === "string" && env.PLUGIN_DATA.trim().length > 0 ? env.PLUGIN_DATA.trim() : null);
+  const toolMode = typeof env.SHIORI_TOOL_MODE === "string" && env.SHIORI_TOOL_MODE.trim().length > 0
+    ? env.SHIORI_TOOL_MODE.trim()
+    : "standard";
+
+  const bindingPolicy = await loadPolicyFromEnv(env);
+  return createAntigravityAdapter({
+    bindingPolicy,
+    reader,
+    toolMode,
+    libraryId,
+    storeId,
+    stateDir,
+  });
+}
+
+export async function startMcpServer({ stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env, adapter } = {}) {
+  const hostAdapter = adapter ?? (await createServerAdapterFromEnv(env));
+  const handler = createMcpHandler({ adapter: hostAdapter });
+
+  const rl = createInterface({ input: stdin, crlfDelay: Infinity });
+  for await (const rawLine of rl) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`);
+      continue;
+    }
+    try {
+      const response = await handler.processMessage(parsed);
+      if (response !== null) {
+        stdout.write(`${JSON.stringify(response)}\n`);
+      }
+    } catch (error) {
+      stderr.write(`[shiori-mcp] unexpected error: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  }
+}
+
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isEntrypoint) {
+  await startMcpServer();
+}

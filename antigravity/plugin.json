@@ -1,0 +1,5 @@
+{
+  "name": "shiori",
+  "version": "0.7.0",
+  "description": "Shiori read-only memory adapter, session hooks, and stdio MCP server for Antigravity"
+}

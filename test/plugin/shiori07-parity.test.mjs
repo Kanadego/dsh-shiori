@@ -822,7 +822,9 @@ test("新旧对照 A：装配两块 section、作用域、门控与金样一致�
       assert.equal(snap.gates.preStep.site, "pre-step");
       assert.equal(snap.gates.read.site, "read");
       if (key === "subOrigin" || key === "subDepth") {
-        // 0.6 子代理：两块 section 与 waterfall 都跳过、pre-step 不投递；但直接只读工具/查询仍允许。
+        // 0.7 T05 新边界（0.6 旧值对比）：
+        // 0.6 基线曾允许子代理在只读查询返回 amber 人设、core 与 3 个私有 topic（snap.persona.name="amber",
+        // snap.directory.topics.length=3）；0.7 T05 收紧为子代理零注入、零私有元信息、仅查显式 visibility="public" Topic。
         assert.equal(snap.gates.personaSection.decision, "skip");
         assert.equal(snap.gates.personaSection.gate, "subagent");
         assert.equal(snap.gates.coreSection.decision, "skip");
@@ -836,8 +838,11 @@ test("新旧对照 A：装配两块 section、作用域、门控与金样一致�
         assert.equal(snap.gates.read.decision, "allow");
         assert.equal(snap.sparkPlan.skipped, "subagent");
         assert.equal(snap.sparkPlan.text, "");
-        assert.equal(snap.persona.name, "amber"); // 只读查询不因子代理身份被藏（0.6 口径）
-        assert.equal(snap.directory.topics.length, 3);
+        assert.equal(snap.scope, null);
+        assert.equal(snap.persona, null);
+        assert.equal(snap.core, null);
+        assert.equal(snap.directory.topics.length, 0);
+        assert.equal(snap.directory.total, 0);
       } else if (key === "missingNoId" || key === "nullAgent") {
         // 0.6 诊断装配：两块 section 空、waterfall 不计 assemblies 只计 diagnosticOnly；新入口拒绝读业务。
         assert.equal(snap.gates.personaSection.gate, "missing-evidence");
@@ -1014,10 +1019,15 @@ test("新旧对照 C：full/standard/lite 三档注册、声明尺寸、新入�
       assert.equal(names.includes("core_write"), mode === "full");
       assert.equal(names.includes("soul_update"), mode !== "lite");
       assert.equal(names.includes("spark_forget"), mode !== "lite");
-      // 新入口：工具枚举是纯能力，不依赖身份证据；对主会话/子代理/缺证据给同一份名单。
+      // 0.7 T05 工具能力投影（0.6 旧值对比）：
+      // 0.6 对 subOrigin 亦返回全部 names；0.7 T05 子代理只允许查显式 public Topic 的三只读工具，
+      // 其余写入/裁决/人设/Core/Spark 工具对子代理一律裁剪与拦截。
       for (const [label, agent] of [["main", AGENTS.main], ["subOrigin", AGENTS.subOrigin], ["missingNoId", { session: {} }], ["null", null]]) {
         const snap = await readDshContext(f.controller, { agent, kind: "tools" });
-        assert.deepEqual(snap.tools, { mode, names }, `${mode}/${label}`);
+        const expectedNames = label === "subOrigin"
+          ? names.filter((n) => ["memory_read", "memory_search", "memory_list_topics"].includes(n))
+          : names;
+        assert.deepEqual(snap.tools, { mode, names: expectedNames }, `${mode}/${label}`);
         if (label === "main" || label === "subOrigin") assert.equal(snap.gates.read.decision, "allow");
         else assert.equal(snap.gates.read.gate, "missing-evidence");
       }
@@ -1062,8 +1072,20 @@ test("新旧对照 D：人设/Core/目录/管理读、边界拒绝与金样一�
     await api.getMemoryView(trusted("s-main"), {});
     assert.deepEqual(delta(oldMgmtBefore, counters(f.controller)), GOLDEN.managementReadDelta);
 
-    // 子代理旧路径直接工具读取仍成功（先做，避免其 toolCalls 计数混入新入口零副作用窗口）。
-    const listSub = await tool("memory_list_topics").execute({}, { agent: AGENTS.subOrigin });
+    // 0.7 T05（0.6 旧值对比）：
+    // 0.6 子代理调用 memory_list_topics 曾返回 3 个私有主题；0.7 T05 先按 visibility==="public" 过滤，
+    // 私有主题库中返回空列表且 total=0，私有读取/人设/写入统一 UNAUTHORIZED。
+    const listSubPrivate = await tool("memory_list_topics").execute({}, { agent: AGENTS.subOrigin });
+    assert.deepEqual(listSubPrivate.topics, []);
+    assert.equal(listSubPrivate.topics.length, 0);
+    await assert.rejects(
+      () => tool("memory_read").execute({ topic: "ta" }, { agent: AGENTS.subOrigin }),
+      (e) => e.code === "UNAUTHORIZED",
+    );
+    await assert.rejects(
+      () => tool("soul_read").execute({}, { agent: AGENTS.subOrigin }),
+      (e) => e.code === "UNAUTHORIZED",
+    );
 
     // 新入口只读快照：与旧路径读到的 L0/L1/目录/工具/计划逐项比对。
     const treeBefore = await treeDigest(f.base);
@@ -1097,19 +1119,52 @@ test("新旧对照 D：人设/Core/目录/管理读、边界拒绝与金样一�
     assert.deepEqual(snapCobalt.directory.topics.map((t) => t.key), ["td"]);
     assert.equal(snapCobalt.sparkPlan.text, "");
     assert.deepEqual(snapCobalt.sparkPlan.delivered, []);
-    // 子代理：新入口按 read 门放行但装配/投递门跳过；目录与旧路径直接工具读取一致。
+    // 子代理（0.7 T05 口径，0.6 旧值：snapSub.persona=amber L0、snapSub.core=amber L1、topics=3）：
+    // read 门放行但零 scope/零 persona/零 core，未标 public 的私有目录被预过滤为空。
     assert.equal(snapSub.gates.personaSection.decision, "skip");
     assert.equal(snapSub.gates.assemble.gate, "subagent");
     assert.equal(snapSub.gates.preStep.gate, "subagent");
     assert.equal(snapSub.gates.read.decision, "allow");
-    assert.deepEqual(snapSub.directory.topics.map((t) => t.key), listSub.topics.map((t) => t.key));
-    assert.equal(snapSub.persona.text, GOLDEN.readOld.amber.l0.text);
-    assert.equal(snapSub.core.text, GOLDEN.readOld.amber.l1.text);
+    assert.equal(snapSub.scope, null);
+    assert.deepEqual(snapSub.directory.topics, []);
+    assert.equal(snapSub.directory.total, 0);
+    assert.equal(snapSub.persona, null);
+    assert.equal(snapSub.core, null);
     assert.equal(snapSub.sparkPlan.skipped, "subagent");
     // 全程零计数、零消息、零写盘。
     assert.equal(f.registered.createUserMessageCalls - callsBefore, 0);
     assert.deepEqual(delta(cBefore, counters(f.controller)), zerosOf(cBefore));
     assert.deepEqual(await treeDigest(f.base), treeBefore);
+
+    // T05 真实磁盘公开 Topic 正向对照（与上方私有拒绝形成对照，不污染前述 treeDigest 窗口）：
+    const pubFile = path.join(f.dataRoot, "scopes", "amber", "topics", "pub-parity.md");
+    await writeFile(
+      pubFile,
+      [
+        "---",
+        "key: pub-parity",
+        "title: 公开对齐主题",
+        "summary: 供子代理读取的显式公开卡",
+        "scopeId: amber",
+        "updated: 2026-12-21T00:00:00.000Z",
+        "visibility: public",
+        "---",
+        "",
+        "这是显式 visibility=public 的公开正文。",
+      ].join("\n"),
+      "utf8",
+    );
+    const listSubPublic = await tool("memory_list_topics").execute({}, { agent: AGENTS.subOrigin });
+    assert.equal(listSubPublic.topics.length, 1);
+    assert.deepEqual(listSubPublic.topics.map((t) => t.key), ["pub-parity"]);
+    const readSubPublic = await tool("memory_read").execute({ topic: "pub-parity" }, { agent: AGENTS.subOrigin });
+    assert.match(readSubPublic.content, /显式 visibility=public/);
+    const snapSubPublic = await readDshContext(f.controller, { agent: AGENTS.subOrigin, kind: "context", message: MSG });
+    assert.equal(snapSubPublic.persona, null);
+    assert.equal(snapSubPublic.core, null);
+    assert.equal(snapSubPublic.directory.total, 1);
+    assert.deepEqual(snapSubPublic.directory.topics.map((t) => t.key), ["pub-parity"]);
+    await unlink(pubFile);
 
     // 新入口给出的计划 == 旧 pre-step 随后真实投出的消息（同一夹具、同一随机 spark id）。
     const decision = await f.registered.preStep({ agent: AGENTS.main, messages: [humanMessage("m-plan-1", MSG)] }, async () => ({ kind: "enter", messages: [] }));

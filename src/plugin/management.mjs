@@ -64,6 +64,7 @@ import {
   validateTemperatureParams,
 } from "../forgetting/params.mjs";
 import { liveSettingsForScope, pinScope, sessionEvidenceFromRpc, rejectIdentityFields } from "./scope.mjs";
+import { classifyToolAccess } from "../host/dsh-access.mjs";
 
 const MAIN_SESSION_ACTOR = "main-session";
 // analyzeCandidates 的候选上限（analyze.mjs 校验 1..1000）：organize 分析内部
@@ -353,9 +354,24 @@ export function createManagement(deps) {
 
   /** 可信 scope 解析（P 自己重新固定；不信任何预计算 scopeId）。
    *  workspace 来自宿主 workingDirectory 服务（只读 get），供 workspacePersonas 选卡。 */
-  async function scopeFromTrustedContext(trustedContext) {
+  async function scopeFromTrustedContext(trustedContext, { action = "manage", resource = { kind: "topic" } } = {}) {
     requireStarted();
     const evidence = sessionEvidenceFromRpc(trustedContext);
+    if (typeof deps.authorizeManagementAccess === "function" && deps.bindingPolicyPresent) {
+      const auth = await deps.authorizeManagementAccess({
+        trustedContext,
+        action,
+        resource,
+        requireOwnerPrincipal: true,
+      });
+      if (!auth?.allowed || !auth.scope) {
+        fail("UNAUTHORIZED", `management access denied: ${auth?.reason ?? "policy-denied"}`, {
+          reason: auth?.reason ?? "policy-denied",
+          action,
+        });
+      }
+      return auth.scope;
+    }
     return pinScope({
       settings,
       sessionId: evidence.sessionId,
@@ -732,13 +748,29 @@ export function createManagement(deps) {
       if (isInert || !isStarted()) return status;
       const evidence = sessionEvidenceFromRpc(trustedContext);
       // shadow 下仅纯内存解析（pinScope 不触盘）；occupancy 只在 active 读数据。
-      const scope = pinScope({
-        settings,
-        sessionId: evidence.sessionId,
-        workspace: deps.workspaceForAgent?.(evidence.agent) ?? null,
-        generation: generation(),
-        source: "panel-rpc",
-      });
+      let scope;
+      if (typeof deps.authorizeManagementAccess === "function" && deps.bindingPolicyPresent) {
+        const auth = await deps.authorizeManagementAccess({
+          trustedContext,
+          action: "read",
+          resource: { kind: "persona", key: null, visibility: null },
+          requireOwnerPrincipal: true,
+        });
+        if (!auth?.allowed || !auth.scope) {
+          fail("UNAUTHORIZED", `getStatus denied: ${auth?.reason ?? "policy-denied"}`, {
+            reason: auth?.reason ?? "policy-denied",
+          });
+        }
+        scope = auth.scope;
+      } else {
+        scope = pinScope({
+          settings,
+          sessionId: evidence.sessionId,
+          workspace: deps.workspaceForAgent?.(evidence.agent) ?? null,
+          generation: generation(),
+          source: "panel-rpc",
+        });
+      }
       status.scope = scope.scopeId;
       if (settings.mode !== "active") return status;
       if (trustedContext?.principal?.kind === "owner" && !trustedContext.signal?.aborted) {
@@ -768,7 +800,10 @@ export function createManagement(deps) {
     async getMemoryView(trustedContext, payload) {
       validateManagementPayload("getMemoryView", payload ?? {});
       requireActiveDataAccess("getMemoryView");
-      const live = await scopeFromTrustedContext(trustedContext);
+      const live = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       const scope = await resolveCard(live, trustedContext, payload?.cardRef);
       if (payload?.cardRef && Object.keys(payload).some(k => k !== "cardRef"))
         fail("INVALID_INPUT", "跨卡预览只提供人设与核心正文");
@@ -874,7 +909,14 @@ export function createManagement(deps) {
       if (payload?.level !== undefined && payload?.relationsFor !== undefined) {
         fail("INVALID_INPUT", "查询卡片关联时不能同时指定分簇层级");
       }
-      const scope = await resolveCard(await scopeFromTrustedContext(trustedContext), trustedContext, payload?.cardRef);
+      const scope = await resolveCard(
+        await scopeFromTrustedContext(trustedContext, {
+          action: "read",
+          resource: { kind: "spark", key: null, visibility: null },
+        }),
+        trustedContext,
+        payload?.cardRef,
+      );
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
       const records = await resources.sparkStore.listActive();
       const { projectGraph, clusterProjection, normalizeGraphRecords } = await import("../sparks/graph.mjs");
@@ -1075,7 +1117,16 @@ export function createManagement(deps) {
       if (settings.toolMode && !modelToolAllowed(settings.toolMode, payload.name)
           && (trustedContext?.source !== "panel-rpc" || trustedContext?.principal?.kind !== "owner"))
         fail("UNAUTHORIZED", "This operation requires the owner panel");
-      const live = await scopeFromTrustedContext(trustedContext);
+      const execToolAccess = payload.name === "semantic_rebuild" || payload.name === "semantic_download"
+        ? { action: "manage", resource: { kind: "spark", key: null, visibility: null } }
+        : (() => {
+            const c = classifyToolAccess(payload.name, payload.args ?? {});
+            return {
+              action: c.action,
+              resource: { kind: c.resourceKind, key: c.key ?? null, visibility: null },
+            };
+          })();
+      const live = await scopeFromTrustedContext(trustedContext, execToolAccess);
       if (payload.createCard !== undefined && (payload.cardRef !== undefined || payload.name !== "soul_update"
           || payload.args?.expectedRevision !== null))
         fail("INVALID_INPUT", "新建人设卡需要独立提交并校验不存在");
@@ -1105,7 +1156,10 @@ export function createManagement(deps) {
       const p = payload ?? {};
       validateManagementPayload("listCandidates", p);
       requireActiveDataAccess("listCandidates");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "candidate", key: null, visibility: null },
+      });
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
       const records = await resources.sparkStore.listActive();
       const queue = await loadQueue(scope.scopeId);
@@ -1135,7 +1189,10 @@ export function createManagement(deps) {
       assertHostWritable("analyze");
       requireModule(payload.kind);
       const evidence = sessionEvidenceFromRpc(trustedContext);
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "write",
+        resource: { kind: "candidate", key: null, visibility: null },
+      });
       const resources = await resourcesFor(scope.scopeId, evidence.agent);
 
       // P-A：重放短路（先于任何派生/收敛；与 enqueue 的「幂等先于 CAS」同序）。
@@ -1288,7 +1345,10 @@ export function createManagement(deps) {
       requireActive("reviewCandidate");
       assertHostWritable("reviewCandidate");
       requireModule("organize");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "resolve",
+        resource: { kind: "candidate", key: payload.candidateId ?? null, visibility: null },
+      });
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
       const records = await resources.sparkStore.listActive();
       const queue = await loadQueue(scope.scopeId);
@@ -1307,7 +1367,14 @@ export function createManagement(deps) {
       requireActiveDataAccess("previewPlan");
       requireActive("previewPlan");
       assertHostWritable("previewPlan");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: {
+          kind: payload.kind === "group-adjustment" ? "group" : (payload.kind === "forgetting" ? "spark" : "topic"),
+          key: null,
+          visibility: null,
+        },
+      });
 
       if (payload.kind === "group-adjustment") {
         const binding = adjustmentBinding(scope, trustedContext);
@@ -1470,7 +1537,10 @@ export function createManagement(deps) {
       requireStarted();
       requireActive("executePlan");
       assertHostWritable("executePlan");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "write",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       const entry = await state.planStore.get(scope.scopeId, payload.planId);
       if (entry === null) {
         fail("NOT_FOUND", `plan "${payload.planId}" not found in scope "${scope.scopeId}"`, {
@@ -1501,6 +1571,7 @@ export function createManagement(deps) {
         });
       }
 
+      const expectedEpoch = Number.isInteger(scope.epoch) ? scope.epoch : null;
       // 仅本次调用的授权（scope/session/generation/digest/opId）；signal 断开即撤销。
       const grant = registerGrant({
         scopeId: scope.scopeId,
@@ -1517,6 +1588,20 @@ export function createManagement(deps) {
         if (grant.generation !== generation() || !isStarted()) return false;
         if (authParams?.planDigest !== undefined && authParams.planDigest !== grant.planDigest) return false;
         if (authParams?.operationId !== undefined && authParams.operationId !== grant.operationId) return false;
+        if (typeof deps.authorizeManagementAccess === "function" && deps.bindingPolicyPresent) {
+          const policyCheck = await deps.authorizeManagementAccess({
+            trustedContext,
+            action: entry.kind === "group-adjustment" ? "write" : "resolve",
+            resource: {
+              kind: entry.kind === "group-adjustment" ? "group" : (entry.kind === "forgetting" ? "spark" : "topic"),
+              key: null,
+              visibility: null,
+            },
+            expectedEpoch,
+            requireOwnerPrincipal: true,
+          });
+          if (!policyCheck?.allowed) return false;
+        }
         return true;
       };
 
@@ -1531,7 +1616,10 @@ export function createManagement(deps) {
           const binding = adjustmentBinding(scope, trustedContext);
           const { service } = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
           const check = async () => {
-            const current = await scopeFromTrustedContext(trustedContext);
+            const current = await scopeFromTrustedContext(trustedContext, {
+              action: "write",
+              resource: { kind: "group", key: null, visibility: null },
+            });
             assertHostWritable("executePlan");
             if (adjustmentBinding(current, trustedContext) !== binding || !await authorize(payload)) {
               fail("AUTHORIZATION_REQUIRED", "会话或写入权限已变化，请重新预览");
@@ -1682,7 +1770,10 @@ export function createManagement(deps) {
       const p = payload ?? {};
       validateManagementPayload("getTimeline", p);
       requireActiveDataAccess("getTimeline");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       const page = await timelineReaderFor().read({
         scope: scope.scopeId,
         offset: p.offset ?? 0,
@@ -1715,12 +1806,24 @@ export function createManagement(deps) {
       requireActiveDataAccess("destroyData"); // shadow → UNSUPPORTED；未 start → INVALID_STATE
       assertHostWritable("destroyData");      // F7 只读宿主 → HOST_LOCKED（与写工具同口径）
       // 权限：面板 RPC 授权只认 owner（与 Q 层同口径的二次核验，fail-closed；
-      // 直调/嵌入方绕过 Q 时在这里拦下）。
+      // 直调/嵌入方绕过 Q 时在这里拦下），且拒绝子代理/伪造身份。
+      sessionEvidenceFromRpc(trustedContext);
       const principal = trustedContext?.principal;
       if (!principal || principal.kind !== "owner") {
         fail("UNAUTHORIZED", "destroyData requires an owner principal", {
           principalKind: principal ? String(principal.kind) : null,
         });
+      }
+      if (typeof deps.authorizeManagementAccess === "function" && deps.bindingPolicyPresent) {
+        const auth = await deps.authorizeManagementAccess({
+          trustedContext,
+          action: "manage",
+          resource: { kind: "persona", key: null, visibility: null },
+          requireOwnerPrincipal: true,
+        });
+        if (!auth?.allowed) {
+          fail("UNAUTHORIZED", `destroyData denied: ${auth?.reason ?? "policy-denied"}`, {});
+        }
       }
       const expectedRoot = settings.dataRoot;
       if (typeof payload.confirm !== "string" || payload.confirm !== expectedRoot) {
@@ -1775,7 +1878,10 @@ export function createManagement(deps) {
       const p = payload ?? {};
       validateManagementPayload("onboardingPreview", p);
       requireActiveDataAccess("onboardingPreview");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "group", key: null, visibility: null },
+      });
       const { snapshot, groupsRead, unarchived } = await onboardingTopicsFor(
         await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent),
       );
@@ -1851,7 +1957,10 @@ export function createManagement(deps) {
       requireStarted();
       requireActive("onboardingApply");
       assertHostWritable("onboardingApply");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "write",
+        resource: { kind: "group", key: null, visibility: null },
+      });
       if (trustedContext.signal?.aborted === true) {
         fail("AUTHORIZATION_REQUIRED", "onboardingApply cancelled before execution", { scopeId: scope.scopeId });
       }
@@ -1981,7 +2090,10 @@ export function createManagement(deps) {
       assertHostWritable("onboardingMark");
       if (payload.decision) {
         requireActiveDataAccess("onboardingMark");
-        const scope = await scopeFromTrustedContext(trustedContext);
+        const scope = await scopeFromTrustedContext(trustedContext, {
+          action: "write",
+          resource: { kind: "group", key: null, visibility: null },
+        });
         if (adjustmentBinding(scope, trustedContext) !== payload.expectedBinding) fail("REVISION_CONFLICT", "会话已切换");
         const { service } = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
         const snapshot = await service.readIndexSnapshot();
@@ -2080,7 +2192,10 @@ export function createManagement(deps) {
     async simulateTemperature(trustedContext, payload) {
       validateManagementPayload("simulateTemperature", payload);
       requireActiveDataAccess("simulateTemperature");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       const params = normalizeTemperatureParams(payload.params);
       validateTemperatureParams(params);
       const baseParams = currentLiveTemperature();
@@ -2146,7 +2261,10 @@ export function createManagement(deps) {
       validateManagementPayload("recordTemperatureChange", payload);
       requireActiveDataAccess("recordTemperatureChange");
       assertHostWritable("recordTemperatureChange");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "write",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       const params = normalizeTemperatureParams(payload.params);
       validateTemperatureParams(params);
       const live = currentLiveTemperature();
@@ -2231,7 +2349,10 @@ export function createManagement(deps) {
       requireActiveDataAccess("getAutoStatus");
       requireModule("forgetting");
       const engine = requireAutoEngine("getAutoStatus");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       const status = await engine.status({ scopeId: scope.scopeId });
       return { ...status, enabled: currentLiveForgetting().enabled === true };
     },
@@ -2242,7 +2363,10 @@ export function createManagement(deps) {
       requireActiveDataAccess("runAutoEvaluation");
       requireModule("forgetting");
       const engine = requireAutoEngine("runAutoEvaluation");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "read",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       return engine.evaluate({ scopeId: scope.scopeId, trigger: "manual" });
     },
 
@@ -2261,7 +2385,10 @@ export function createManagement(deps) {
       assertHostWritable("applyAutoChanges");
       requireModule("forgetting");
       const engine = requireAutoEngine("applyAutoChanges");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "resolve",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       return engine.apply({
         scopeId: scope.scopeId,
         trigger: "manual",
@@ -2280,7 +2407,10 @@ export function createManagement(deps) {
       assertHostWritable("undoAutoRun");
       requireModule("forgetting");
       const engine = requireAutoEngine("undoAutoRun");
-      const scope = await scopeFromTrustedContext(trustedContext);
+      const scope = await scopeFromTrustedContext(trustedContext, {
+        action: "resolve",
+        resource: { kind: "topic", key: null, visibility: null },
+      });
       return engine.undo({ scopeId: scope.scopeId, runId: payload.runId });
     },
   };

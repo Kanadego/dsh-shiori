@@ -306,6 +306,47 @@ test("readOnlyContext：拒绝/跳过时不触碰业务 io；请求里的身份�
   assert.equal(garbage.gates.read.gate, "missing-evidence");
 });
 
+test("0.7 T05 边界：子代理 tool-exec 禁写禁私读，readOnlyContext 仅放行显式 public Topic", async () => {
+  // tool-exec：子代理禁止 soul_read / write / spark / manage，只放行公开 Topic 读/搜/列。
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: SUB, runtime: ACTIVE, tool: { mode: "full", name: "soul_read" } }).gate, "subagent-forbidden");
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: SUB, runtime: ACTIVE, tool: { mode: "full", name: "memory_append" } }).gate, "subagent-forbidden");
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: SUB, runtime: ACTIVE, tool: { mode: "full", name: "spark_save" } }).gate, "subagent-forbidden");
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: SUB, runtime: ACTIVE, tool: { mode: "full", name: "memory_read" } }).decision, "allow");
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: SUB, runtime: ACTIVE, tool: { mode: "full", name: "memory_search" } }).decision, "allow");
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: SUB, runtime: ACTIVE, tool: { mode: "full", name: "memory_list_topics" } }).decision, "allow");
+
+  // 伪造身份在 read / tool-exec 均拒绝。
+  const forged = { sessionId: "s-forged", subagent: false, forged: true };
+  assert.equal(resolveReadGate(READ_SITES.READ, { subject: forged, runtime: ACTIVE }).gate, "forged-identity");
+  assert.equal(resolveReadGate(READ_SITES.TOOL_EXEC, { subject: forged, runtime: ACTIVE, tool: { mode: "full", name: "memory_read" } }).gate, "forged-identity");
+
+  // readOnlyContext（subagent）：零 persona/core/scope/spark，仅保留显式 visibility === "public" 的 Topic 与公开计数。
+  const traceSubCtx = [];
+  const trustedSub = { subject: SUB, runtime: ACTIVE, settings: { toolMode: "full", budgets: { spark: { seedCount: 3, linkCount: 2, maxChars: 2400 } } } };
+  const subCtx = await readOnlyContext({
+    trusted: trustedSub,
+    request: { kind: "context", message: "出差票据" },
+    io: stubIo(traceSubCtx, {
+      listTopics: async (scopeId) => {
+        traceSubCtx.push(["listTopics", scopeId]);
+        return [
+          { key: "priv-a", title: "私有主题", summary: "不能泄露", scopeId: "amber", archived: false },
+          { key: "glob-b", title: "全局未公开", summary: "global!=public", scopeId: "global", archived: false, indexVisibility: "all" },
+          { key: "pub-c", title: "显式公开", summary: "公开摘要", scopeId: "amber", archived: false, visibility: "public" },
+        ];
+      },
+    }),
+  });
+  assert.equal(subCtx.scope, null);
+  assert.equal(subCtx.persona, null);
+  assert.equal(subCtx.core, null);
+  assert.deepEqual(subCtx.tools, { mode: "full", names: ["memory_read", "memory_search", "memory_list_topics"] });
+  assert.equal(subCtx.directory.total, 1);
+  assert.deepEqual(subCtx.directory.topics.map((t) => t.key), ["pub-c"]);
+  assert.equal(subCtx.sparkPlan.skipped, "subagent");
+  assert.equal(traceSubCtx.some((e) => Array.isArray(e) && (e[0] === "readPersona" || e[0] === "readCore" || e[0] === "listSparks")), false);
+});
+
 test("返工 R1/R2/R3 编排：未配置/非 active/降级不触业务 io；未就绪作用域返回 scope-not-ready", async () => {
   const trustedMain = { subject: MAIN, runtime: ACTIVE, settings: { toolMode: "full", budgets: { spark: { seedCount: 3, linkCount: 2, maxChars: 2400 } } } };
   for (const [label, runtime, expectedGate] of [

@@ -332,6 +332,7 @@ class FileStore {
           ...(meta.archiveRecord ? { archiveRecord: meta.archiveRecord } : {}),
           ...(meta.groupLocked === 'true' ? { groupLocked: true } : {}),
           ...(meta.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
+          ...(meta.visibility === 'public' ? { visibility: 'public' } : {}),
           // 0.5 A 线：保留策略两字段随解析结果透传（缺省即 standing / manual）
           retention, archiveOrigin,
           ...(isCanonicalIso(meta.archivedAt) ? { archivedAt: meta.archivedAt } : {}),
@@ -400,6 +401,7 @@ class FileStore {
           group: parsed.group, pinned: parsed.pinned,
           ...(parsed.meta.groupLocked === 'true' ? { groupLocked: true } : {}),
           ...(parsed.meta.indexVisibility ? { indexVisibility: parsed.meta.indexVisibility } : {}),
+          ...(parsed.meta.visibility === 'public' ? { visibility: 'public' } : {}),
           retention: parsed.retention, archiveOrigin: parsed.archiveOrigin,
           ...(isCanonicalIso(meta.archivedAt) ? { archivedAt: meta.archivedAt } : {}),
         };
@@ -753,6 +755,7 @@ class FileStore {
           pinned: parsed.pinned,
           ...(meta?.groupLocked === 'true' ? { groupLocked: true } : {}),
           ...(meta?.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
+          ...(meta?.visibility === 'public' ? { visibility: 'public' } : {}),
           retention: parsed.retention,
           archiveOrigin: parsed.archiveOrigin,
           ...(meta?.archivedAt ? { archivedAt: meta.archivedAt } : {}),

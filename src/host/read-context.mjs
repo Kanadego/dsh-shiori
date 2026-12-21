@@ -15,6 +15,7 @@
 import { modelToolAllowed, TOOL_MODES } from "../plugin/tool-surface.mjs";
 import { matchSparks } from "../sparks/match.mjs";
 import { buildSparkAttachment } from "../sparks/delivery.mjs";
+import { DSH_PUBLIC_READ_TOOLS, isTopicExplicitlyPublic } from "./dsh-access.mjs";
 
 function fail(code, message, details) {
   const error = new Error(message);
@@ -41,10 +42,37 @@ export const READ_COUNTERS = Object.freeze({
   ASSEMBLIES_DIAGNOSTIC_ONLY: "assembliesDiagnosticOnly",
 });
 
+/**
+ * 提取仅用于内部访问控制的非枚举角色/伪造判定（保持 normalizeReadSubject 枚举形状为 {sessionId, subagent}）。
+ */
+function inspectSubjectDetails(rawSubject) {
+  const sessionId = typeof rawSubject?.sessionId === "string" && rawSubject.sessionId.length > 0 ? rawSubject.sessionId : null;
+  const forged = rawSubject?.forged === true;
+  const subagentFlag = rawSubject?.subagent === true;
+  const rawRole = rawSubject?.role;
+  let role = "unknown";
+  if (!forged && sessionId !== null) {
+    if (rawRole === "subagent" || rawRole === "main" || rawRole === "unknown") {
+      role = rawRole;
+    } else {
+      role = subagentFlag ? "subagent" : "main";
+    }
+  }
+  return {
+    sessionId,
+    subagent: !forged && (role === "subagent" || subagentFlag),
+    role,
+    forged,
+  };
+}
+
 /** 可信 subject 归一化：只认明确字符串 sessionId 与布尔 subagent，其它字段一律忽略。 */
 export function normalizeReadSubject(subject) {
-  const sessionId = typeof subject?.sessionId === "string" && subject.sessionId.length > 0 ? subject.sessionId : null;
-  return Object.freeze({ sessionId, subagent: subject?.subagent === true });
+  const details = inspectSubjectDetails(subject);
+  const normalized = { sessionId: details.sessionId, subagent: details.subagent };
+  Object.defineProperty(normalized, "role", { value: details.role, enumerable: false });
+  Object.defineProperty(normalized, "forged", { value: details.forged, enumerable: false });
+  return Object.freeze(normalized);
 }
 
 function normalizeRuntime(runtime) {
@@ -88,19 +116,22 @@ export function resolveReadGate(site, trusted = {}) {
     case READ_SITES.SECTION_PERSONA:
     case READ_SITES.SECTION_CORE:
       if (subject.subagent) return out("skip", "subagent");
-      if (missing) return out("skip", "missing-evidence");
+      if (subject.forged) return out("skip", "forged-identity");
+      if (missing || subject.role === "unknown") return out("skip", "missing-evidence");
       return out("allow", "ok");
     case READ_SITES.ASSEMBLE:
       if (subject.subagent) return out("skip", "subagent", READ_COUNTERS.SUBAGENT_GATE_SKIPS);
       if (notActive) return out("skip", "not-active");
       if (runtime.completeShadowed) return out("skip", "complete-shadowed");
-      if (missing) return out("skip", "missing-evidence", READ_COUNTERS.ASSEMBLIES_DIAGNOSTIC_ONLY);
+      if (subject.forged) return out("skip", "forged-identity", READ_COUNTERS.ASSEMBLIES_DIAGNOSTIC_ONLY);
+      if (missing || subject.role === "unknown") return out("skip", "missing-evidence", READ_COUNTERS.ASSEMBLIES_DIAGNOSTIC_ONLY);
       return out("allow", "ok");
     case READ_SITES.PRE_STEP:
       if (subject.subagent) return out("skip", "subagent", READ_COUNTERS.SUBAGENT_GATE_SKIPS);
       if (!runtime.l2Enabled) return out("skip", "l2-disabled");
       if (notActive) return out("skip", "not-active");
-      if (missing) return out("skip", "missing-evidence");
+      if (subject.forged) return out("skip", "forged-identity");
+      if (missing || subject.role === "unknown") return out("skip", "missing-evidence");
       return out("allow", "ok");
     case READ_SITES.TOOL_EXEC: {
       const mode = trusted?.tool?.mode;
@@ -108,7 +139,11 @@ export function resolveReadGate(site, trusted = {}) {
       if (typeof name !== "string" || !TOOL_MODES.includes(mode) || !modelToolAllowed(mode, name)) {
         return out("deny", "mode-hidden");
       }
-      if (missing) return out("deny", "missing-evidence");
+      if (subject.forged) return out("deny", "forged-identity");
+      if (missing || subject.role === "unknown") return out("deny", "missing-evidence");
+      if (subject.subagent && !DSH_PUBLIC_READ_TOOLS.includes(name)) {
+        return out("deny", "subagent-forbidden");
+      }
       if (runtime.degraded) return out("deny", "degraded");
       if (notActive) return out("deny", "not-active");
       return out("allow", "ok");
@@ -118,7 +153,8 @@ export function resolveReadGate(site, trusted = {}) {
       if (!runtime.active) return out("deny", "not-active");
       if (runtime.degraded) return out("deny", "degraded");
       if (notActive) return out("deny", "not-active");
-      if (missing) return out("deny", "missing-evidence");
+      if (subject.forged) return out("deny", "forged-identity");
+      if (missing || subject.role === "unknown") return out("deny", "missing-evidence");
       return out("allow", "ok");
     default:
       return fail("INVALID_INPUT", `unknown read gate site "${String(site)}"`, {});
@@ -219,84 +255,172 @@ export async function readOnlyContext({ trusted, request = {}, io } = {}) {
     sparkPlan: null,
   };
   const catalog = typeof io?.listToolNames === "function" ? await io.listToolNames() : [];
-  // 工具可见名单是纯能力枚举（不需要作用域/证据）：kind=tools 只返回它；kind=context 即使读被拒也照实列出。
+  // 工具可见名单：subagent 仅保留允许查公开 Topic 的只读工具名。
   if (kind === "tools" || kind === "context") {
-    snapshot.tools = Object.freeze({ mode: toolMode, names: visibleToolNames(toolMode, catalog) });
+    let names = visibleToolNames(toolMode, catalog);
+    if (subject.subagent) {
+      names = names.filter((n) => DSH_PUBLIC_READ_TOOLS.includes(n));
+    }
+    snapshot.tools = Object.freeze({ mode: toolMode, names });
   }
   if (kind === "tools") return snapshot;
   if (gates.read.decision !== "allow") return snapshot;
-  const scope = await io.resolveScope({ sessionId: subject.sessionId, subagent: subject.subagent });
-  if (scope === null || typeof scope !== "object") fail("INVALID_STATE", "read context scope resolution returned no scope", {});
-  snapshot.scope = {
-    sessionId: scope.sessionId,
-    workspace: scope.workspace ?? null,
-    persona: scope.persona ?? null,
-    scopeId: scope.scopeId,
-    ownerId: scope.ownerId ?? null,
-    generation: scope.generation,
-    source: scope.source,
+  const authorizePart = async (partRequest) => {
+    if (typeof io?.authorize !== "function") return { allowed: true, binding: null };
+    const decision = await io.authorize(partRequest);
+    return { allowed: decision?.allowed === true, binding: decision?.binding ?? null, reason: decision?.reason ?? null };
   };
+  const scope = await io.resolveScope({ sessionId: subject.sessionId, subagent: subject.subagent });
+  if (scope === null || typeof scope !== "object") {
+    if (typeof io?.authorize !== "function") {
+      fail("INVALID_STATE", "read context scope resolution returned no scope", {});
+    }
+    // 策略模式下 fail-closed：未获绑定或已撤权时绝不回退默认人设/历史缓存，也不残留目录元数据与计数
+    snapshot.scope = null;
+    snapshot.persona = null;
+    snapshot.core = null;
+    snapshot.directory = null;
+    snapshot.unavailable = "policy-denied";
+    const want = (part) => kind === "context" || kind === part;
+    if (want("spark-plan")) {
+      snapshot.sparkPlan = {
+        text: "",
+        chars: 0,
+        delivered: [],
+        dropped: [],
+        skipped: subject.subagent ? "subagent" : "policy-denied",
+      };
+    }
+    return snapshot;
+  }
+  // 子代理不持有私有绑定信息（零私有作用域元信息泄露）
+  if (!subject.subagent) {
+    snapshot.scope = {
+      sessionId: scope.sessionId,
+      workspace: scope.workspace ?? null,
+      persona: scope.persona ?? null,
+      scopeId: scope.scopeId,
+      ownerId: scope.ownerId ?? null,
+      generation: scope.generation,
+      source: scope.source,
+    };
+  }
   // REWORK R2：只读入口绝不为未预热作用域调用 resourcesFor（那会建目录/写
   // groups.json/起后台队列）。作用域资源未就绪时明确返回不可读快照，不读任何卡。
-  if (typeof io?.isScopeReady === "function" && !(await io.isScopeReady(scope.scopeId))) {
+  if (!subject.subagent && typeof io?.isScopeReady === "function" && !(await io.isScopeReady(scope.scopeId))) {
     snapshot.unavailable = "scope-not-ready";
     return snapshot;
   }
   const want = (part) => kind === "context" || kind === part;
   if (want("persona")) {
-    const persona = await io.readPersona(scope.scopeId);
-    snapshot.persona = { name: persona?.name ?? null, text: persona?.text ?? null };
+    if (subject.subagent) {
+      snapshot.persona = null;
+      if (kind === "persona") snapshot.unavailable = "subagent-forbidden";
+    } else {
+      const auth = await authorizePart({
+        action: "read",
+        resource: { kind: "persona", key: scope.persona ?? null, visibility: null },
+      });
+      if (auth.allowed) {
+        const persona = await io.readPersona(scope.scopeId);
+        snapshot.persona = { name: persona?.name ?? null, text: persona?.text ?? null };
+      } else {
+        snapshot.persona = null;
+        if (kind === "persona") snapshot.unavailable = auth.reason ?? "policy-denied";
+      }
+    }
   }
   if (want("core")) {
-    const view = await io.readCore(scope.scopeId);
-    const text = typeof view?.text === "string" ? view.text : "";
-    snapshot.core = {
-      text,
-      body: typeof view?.body === "string" ? view.body : text,
-      revision: view?.revision ?? null,
-    };
+    if (subject.subagent) {
+      snapshot.core = null;
+      if (kind === "core") snapshot.unavailable = "subagent-forbidden";
+    } else {
+      const auth = await authorizePart({
+        action: "read",
+        resource: { kind: "core", key: null, visibility: null },
+      });
+      if (auth.allowed) {
+        const view = await io.readCore(scope.scopeId);
+        const text = typeof view?.text === "string" ? view.text : "";
+        snapshot.core = {
+          text,
+          body: typeof view?.body === "string" ? view.body : text,
+          revision: view?.revision ?? null,
+        };
+      } else {
+        snapshot.core = null;
+        if (kind === "core") snapshot.unavailable = auth.reason ?? "policy-denied";
+      }
+    }
   }
   if (want("directory")) {
-    const rows = await io.listTopics(scope.scopeId);
-    snapshot.directory = {
-      topics: (Array.isArray(rows) ? rows : []).map((topic) => ({
+    const rawRows = subject.subagent && typeof io?.listPublicTopics === "function"
+      ? await io.listPublicTopics(scope.scopeId)
+      : await io.listTopics(scope.scopeId);
+    const filteredTopics = [];
+    for (const topic of Array.isArray(rawRows) ? rawRows : []) {
+      const isPublic = isTopicExplicitlyPublic(topic);
+      if (subject.subagent && !isPublic) continue;
+      const auth = await authorizePart({
+        action: "read",
+        resource: {
+          kind: "topic",
+          key: topic.key,
+          visibility: isPublic ? "public" : "private",
+        },
+      });
+      if (!auth.allowed) continue;
+      filteredTopics.push({
         key: topic.key,
         title: topic.title ?? "",
         summary: topic.summary ?? "",
         scopeId: topic.scopeId ?? scope.scopeId,
         archived: topic.archived === true,
-      })),
+        ...(isPublic ? { visibility: "public" } : {}),
+      });
+    }
+    snapshot.directory = {
+      total: filteredTopics.length,
+      topics: filteredTopics,
     };
   }
   if (want("spark-plan")) {
     const message = typeof request?.message === "string" ? request.message.trim() : "";
-    if (message.length === 0) {
-      snapshot.sparkPlan = { text: "", chars: 0, delivered: [], dropped: [], skipped: "no-user-text" };
-    } else if (subject.subagent) {
+    if (subject.subagent) {
       snapshot.sparkPlan = { text: "", chars: 0, delivered: [], dropped: [], skipped: "subagent" };
+    } else if (message.length === 0) {
+      snapshot.sparkPlan = { text: "", chars: 0, delivered: [], dropped: [], skipped: "no-user-text" };
     } else if (!runtime.l2Enabled) {
       snapshot.sparkPlan = { text: "", chars: 0, delivered: [], dropped: [], skipped: "l2-disabled" };
     } else {
-      const sparks = await io.listSparks(scope.scopeId);
-      const ledger = await io.readSparkLedger(scope.scopeId, scope.sessionId);
-      const plan = planSparkDelivery({
-        scopeId: scope.scopeId,
-        sessionId: scope.sessionId,
-        contextEpoch: ledger?.contextEpoch,
-        sparks,
-        seenKeys: ledger?.seenKeys,
-        userText: message,
-        maxSeeds: settings.budgets?.spark?.seedCount,
-        maxRelated: settings.budgets?.spark?.linkCount,
-        maxChars: settings.budgets?.spark?.maxChars,
+      const auth = await authorizePart({
+        action: "read",
+        resource: { kind: "spark", key: null, visibility: null },
       });
-      snapshot.sparkPlan = {
-        text: plan.delivery.text,
-        chars: plan.delivery.chars,
-        delivered: plan.delivery.delivered.map((entry) => ({ ...entry })),
-        dropped: Array.isArray(plan.delivery.dropped) ? plan.delivery.dropped.map((entry) => ({ ...entry })) : [],
-        skipped: null,
-      };
+      if (!auth.allowed) {
+        snapshot.sparkPlan = { text: "", chars: 0, delivered: [], dropped: [], skipped: auth.reason ?? "policy-denied" };
+      } else {
+        const sparks = await io.listSparks(scope.scopeId);
+        const ledger = await io.readSparkLedger(scope.scopeId, scope.sessionId);
+        const plan = planSparkDelivery({
+          scopeId: scope.scopeId,
+          sessionId: scope.sessionId,
+          contextEpoch: ledger?.contextEpoch,
+          sparks,
+          seenKeys: ledger?.seenKeys,
+          userText: message,
+          maxSeeds: settings.budgets?.spark?.seedCount,
+          maxRelated: settings.budgets?.spark?.linkCount,
+          maxChars: settings.budgets?.spark?.maxChars,
+        });
+        snapshot.sparkPlan = {
+          text: plan.delivery.text,
+          chars: plan.delivery.chars,
+          delivered: plan.delivery.delivered.map((entry) => ({ ...entry })),
+          dropped: Array.isArray(plan.delivery.dropped) ? plan.delivery.dropped.map((entry) => ({ ...entry })) : [],
+          skipped: null,
+        };
+      }
     }
   }
   return snapshot;

@@ -24,6 +24,7 @@ import { normalizeForgetPolicy } from "../forgetting/decay.mjs";
 // （normalizeTemperatureParams(undefined) 的产物）。
 import { assertKnownTemperatureKeys, normalizeTemperatureParams, validateTemperatureParams } from "../forgetting/params.mjs";
 import { GLOBAL_SCOPE_ID } from "../core/topics.mjs";
+import { DSH_DANGEROUS_IDENTITY_FIELDS, inspectDshIdentity } from "../host/dsh-access.mjs";
 
 /** persona 为 null（无卡）时的 scopeId：global memory。 */
 export { GLOBAL_SCOPE_ID as NULL_PERSONA_SCOPE };
@@ -531,8 +532,7 @@ export function rejectIdentityFields(payload, where) {
   if (!isPlainRecord(payload)) {
     fail("INVALID_INPUT", `${where}: payload must be a plain object`, { where });
   }
-  const dangerous = ["ownerId", "scopeId", "scope", "persona", "authorize", "root", "trustedContext"];
-  for (const key of dangerous) {
+  for (const key of DSH_DANGEROUS_IDENTITY_FIELDS) {
     if (Object.hasOwn(payload, key)) {
       fail("INVALID_INPUT", `${where}: dangerous identity field "${key}" cannot be passed in payloads; `
         + "identity is resolved from trusted host evidence only", { where, key });
@@ -637,5 +637,20 @@ export function sessionEvidenceFromRpc(trustedContext) {
   if (trustedContext.source !== "panel-rpc") {
     fail("INVALID_INPUT", `trustedContext.source must be "panel-rpc", got ${JSON.stringify(trustedContext.source)}`, {});
   }
-  return { sessionId, agent: trustedContext.agent ?? null, principal: trustedContext.principal ?? null };
+  const identity = inspectDshIdentity({ trustedContext });
+  if (identity.subagent || identity.hasSubagentSignal) {
+    fail("UNAUTHORIZED", "panel-rpc refuses subagent session identity", { sessionId });
+  }
+  if (identity.forged || identity.role === "unknown") {
+    fail("UNAUTHORIZED", `panel-rpc refuses forged or uncertain identity (${identity.forgedReasons.join(",") || "unknown"})`, {
+      sessionId,
+      reasons: identity.forgedReasons,
+    });
+  }
+  return {
+    sessionId,
+    agent: trustedContext.agent ?? null,
+    principal: trustedContext.principal ?? null,
+    identity,
+  };
 }

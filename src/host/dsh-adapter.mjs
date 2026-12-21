@@ -56,6 +56,7 @@
 import { blocksFromReceiptText } from "./compress-probe.mjs";
 // 0.7-01 (T03)：只读上下文入口的 DSH 侧可信输入适配（不改变本文件既有的宿主动作/完成桥行为）。
 import { isSubagentAgent, sessionEvidenceFromAgent } from "../plugin/scope.mjs";
+import { inspectDshIdentity } from "./dsh-access.mjs";
 import { resolveReadGate } from "./read-context.mjs";
 
 /** 直接模式写工具名集合（isConcurrencySafe=false）。 */
@@ -390,12 +391,19 @@ export async function assembleDshShioriHost(pluginCtx, { service, config, mode =
  */
 export function dshReadSubject(agent) {
   const evidence = sessionEvidenceFromAgent(agent);
-  return Object.freeze({
-    sessionId: evidence === null ? null : evidence.sessionId,
-    subagent: isSubagentAgent(agent) === true,
+  const identity = inspectDshIdentity({ agent });
+  const subagent = isSubagentAgent(agent) === true || identity.subagent === true;
+  const subject = {
+    sessionId: identity.sessionId ?? (evidence === null ? null : evidence.sessionId),
+    subagent,
     // 仅用于 controller 内部的 workingDirectory 只读投影；不外泄到快照。
     agent: evidence === null ? null : evidence.agent,
-  });
+  };
+  Object.defineProperty(subject, "role", { value: identity.role, enumerable: false });
+  Object.defineProperty(subject, "forged", { value: identity.forged, enumerable: false });
+  Object.defineProperty(subject, "rootSessionId", { value: identity.rootSessionId, enumerable: false });
+  Object.defineProperty(subject, "storeId", { value: identity.storeId, enumerable: false });
+  return Object.freeze(subject);
 }
 
 /** 单站点门控的 DSH 便捷入口（可信 runtime/tool 由调用方按 controller 现态传入）。 */
@@ -417,4 +425,37 @@ export async function readDshContext(controller, { agent, kind = "context", mess
   const subject = dshReadSubject(agent);
   const request = message === undefined ? { kind } : { kind, message };
   return controller.readContext({ subject, request });
+}
+
+/**
+ * DSH 宿主预览/绑定与主会话切换人设薄适配（仅透传可信宿主证据给 controller）。
+ */
+export async function previewDshSession(controller, { agent, event } = {}) {
+  if (controller === null || typeof controller !== "object" || typeof controller.previewBinding !== "function") {
+    const error = new Error("controller does not expose previewBinding");
+    error.code = "INVALID_INPUT";
+    error.details = {};
+    throw error;
+  }
+  return controller.previewBinding({ agent, event });
+}
+
+export async function bindDshSession(controller, { agent, event } = {}) {
+  if (controller === null || typeof controller !== "object" || typeof controller.bindSession !== "function") {
+    const error = new Error("controller does not expose bindSession");
+    error.code = "INVALID_INPUT";
+    error.details = {};
+    throw error;
+  }
+  return controller.bindSession({ agent, event });
+}
+
+export async function switchDshPersona(controller, { agent, trustedContext, personaId } = {}) {
+  if (controller === null || typeof controller !== "object" || typeof controller.switchPersona !== "function") {
+    const error = new Error("controller does not expose switchPersona");
+    error.code = "INVALID_INPUT";
+    error.details = {};
+    throw error;
+  }
+  return controller.switchPersona({ agent, trustedContext, personaId });
 }
