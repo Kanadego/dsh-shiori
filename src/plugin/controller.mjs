@@ -34,7 +34,8 @@
 // payload 中危险身份字段显式拒绝。workspace 一律取自宿主 workingDirectory
 // 服务（只读 get；绝不调用 ensure()——那会追加 working-directory/change 事件）。
 
-import { randomUUID } from "node:crypto";
+import { promises as fsp } from "node:fs";
+import { randomUUID, createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { createShioriService } from "../service/index.mjs";
@@ -42,6 +43,15 @@ import { openSparkStore } from "../sparks/store.mjs";
 import { createCompatTools, createTopicCreateTool, createGroupManageTool } from "../host/tools.mjs";
 // S3：scope 首次进 active 时初始化组清单（幂等；shadow/inert 不建资源不写盘）。
 import { ensureGroupsFile } from "../storage/groups.mjs";
+// T03 返工 T1：公共只读入口的无写入快照读取（不触发 store 的指针自愈/恢复补账）。
+import { parseTopicFile } from "../storage/frontmatter.mjs";
+import { decodeUtf8Strict, isCanonicalIso, readFileOrNull, sha256Buffer } from "../storage/fsutil.mjs";
+import { invalidState, wrapIoError } from "../storage/errors.mjs";
+import { listJournals } from "../storage/journal.mjs";
+import { assertNoEscapeViaSymlink, groupsFilePath, joinUnder, validateKey } from "../storage/paths.mjs";
+import { parseGroupsFile } from "../core/groups.mjs";
+import { DEFAULT_ARCHIVE_ORIGIN, DEFAULT_RETENTION } from "../core/topics.mjs";
+import { buildIndexProjection } from "../core/index-projection.mjs";
 // 0.5-2B：topic-activity 事件账本（非阻塞入账；事件按 targetScopeId 归属，
 // 落 <stateRoot>/topic-activity.jsonl，供 0.5 阶段 B 温度引擎回放）。
 import { createTopicActivityLedger } from "../storage/topic-activity.mjs";
@@ -51,7 +61,9 @@ import { createSeatGuard } from "../host/seat.mjs";
 import { createSparkTools } from "../sparks/tools.mjs";
 import { createAutoLinker } from "../sparks/auto-link.mjs";
 import { createCompressProbe } from "../host/compress-probe.mjs";
-import { mapRawSessionEvent } from "../host/dsh-adapter.mjs";
+import { mapRawSessionEvent, dshReadSubject } from "../host/dsh-adapter.mjs";
+// 0.7-01 (T03)：宿主无关只读上下文/能力判定公共入口（门控判定 + 只读快照，不写库不投递）。
+import { resolveReadGate, readOnlyContext, READ_SITES } from "../host/read-context.mjs";
 import { openCompletionState } from "../completion/index.mjs";
 import { evaluateMutation } from "../core/index.mjs";
 import { buildSparkAttachment, commitDelivery } from "../sparks/delivery.mjs";
@@ -93,9 +105,9 @@ import { registerShioriTypert, readOptionalCordisService } from "./typert-descri
 import {
   validateControllerSettings, pinScope, sessionEvidenceFromExec,
   sessionEvidenceFromAgent, rejectIdentityFields, NULL_PERSONA_SCOPE, scopeIdForPersona,
-  liveSettingsForScope, readLiveRefs, normalizeForgettingConfig, isSubagentAgent,
+  liveSettingsForScope, readLiveRefs, normalizeForgettingConfig,
 } from "./scope.mjs";
-import { TOOL_MODES, projectTools, declarationStats, modelToolAllowed } from "./tool-surface.mjs";
+import { TOOL_MODES, projectTools, declarationStats } from "./tool-surface.mjs";
 import { TOOL_OUTPUT_SCHEMAS, renderToolOutput } from "./tool-schemas.mjs";
 import { validateRoots } from "../runtime/index.mjs";
 
@@ -146,6 +158,194 @@ function fail(code, message, details) {
   error.code = code;
   if (details !== undefined) error.details = details;
   throw error;
+}
+
+// ── T03 返工 T1：公共只读入口的无写入快照读取 ──────────────────────────────
+// FileStore.snapshot() 会先 reconcile 并在 state/current.json 缺失时从 journal 推导
+// 后回写指针。公共只读入口不能触发这种自愈写盘，因此在 controller 侧按同样的磁盘
+// 口径只读 core/topics/groups/generation；既有生产/写路径仍走 service/store 原实现。
+function readOnlyCreationFields(meta) {
+  return Object.fromEntries(["createdIn", "createdOn", "createdByHost"]
+    .filter((key) => meta[key] !== undefined)
+    .map((key) => [key, meta[key]]));
+}
+
+function readOnlyStableStringify(value) {
+  return JSON.stringify(value, function (_key, v) {
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v;
+  });
+}
+
+function readOnlyHash(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+async function readGroupsForReadOnlySnapshot(rootReal, scopeId) {
+  const file = groupsFilePath(rootReal, scopeId);
+  await assertNoEscapeViaSymlink(rootReal, file);
+  const raw = await readFileOrNull(file);
+  if (raw === null) return { groups: [], groupsRevision: null };
+  const data = parseGroupsFile(raw, `groups.json(${scopeId})`);
+  return { groups: data.groups, groupsRevision: sha256Buffer(raw) };
+}
+
+async function readGenerationForReadOnlySnapshot(rootReal) {
+  const raw = await readFileOrNull(joinUnder(rootReal, "state", "current.json"));
+  if (raw !== null) {
+    try {
+      const parsed = JSON.parse(raw.toString("utf8"));
+      if (Number.isInteger(parsed.generation) && parsed.generation >= 0) return parsed.generation;
+    } catch { /* 指针损坏：同 store 推导口径，但不回写 */ }
+  }
+  const journals = await listJournals(rootReal);
+  let max = 0;
+  for (const journal of journals) {
+    if (!journal.corrupted && journal.phase === "committed" && Number.isInteger(journal.generationAfter)) {
+      max = Math.max(max, journal.generationAfter);
+    }
+  }
+  return max;
+}
+
+async function readVisibleSnapshotReadOnly(dataRoot, scopeId) {
+  const rootReal = await fsp.realpath(dataRoot);
+  const activeCoreFile = joinUnder(rootReal, "scopes", scopeId, "core.md");
+  await assertNoEscapeViaSymlink(rootReal, activeCoreFile);
+  const activeBytes = await readFileOrNull(activeCoreFile);
+  let core;
+  if (activeBytes !== null) {
+    core = {
+      text: decodeUtf8Strict(activeBytes, `core.md(${scopeId})`),
+      revision: sha256Buffer(activeBytes),
+      scopeId,
+    };
+  } else if (scopeId !== "global") {
+    const globalCoreFile = joinUnder(rootReal, "scopes", "global", "core.md");
+    await assertNoEscapeViaSymlink(rootReal, globalCoreFile);
+    const globalBytes = await readFileOrNull(globalCoreFile);
+    if (globalBytes !== null) {
+      core = {
+        text: decodeUtf8Strict(globalBytes, "core.md(global)"),
+        revision: sha256Buffer(globalBytes),
+        scopeId: "global",
+      };
+    } else {
+      core = { text: "", revision: null, scopeId };
+    }
+  } else {
+    core = { text: "", revision: null, scopeId: "global" };
+  }
+
+  const scopesToList = scopeId === "global" ? ["global"] : ["global", scopeId];
+  const byKey = new Map();
+  for (const topicScopeId of scopesToList) {
+    const dir = joinUnder(rootReal, "scopes", topicScopeId, "topics");
+    await assertNoEscapeViaSymlink(rootReal, dir);
+    let names;
+    try {
+      names = await fsp.readdir(dir);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw wrapIoError(`readdir ${dir}`, error);
+    }
+    for (const name of names) {
+      if (!name.endsWith(".md")) continue;
+      const stem = name.slice(0, -3);
+      const file = join(dir, name);
+      let key;
+      try {
+        key = validateKey(stem);
+      } catch {
+        continue;
+      }
+      try {
+        await assertNoEscapeViaSymlink(rootReal, file);
+      } catch {
+        continue;
+      }
+      const raw = await readFileOrNull(file);
+      if (raw === null) continue;
+      let parsed;
+      try {
+        parsed = parseTopicFile(raw);
+      } catch {
+        continue;
+      }
+      if (!parsed.hasFrontMatter) {
+        throw invalidState(
+          `topic 文件 "${name}"（${file}）缺少 front-matter，属非法数据；`
+          + "请补全 YAML front-matter 或移除该文件后重试",
+        );
+      }
+      const { meta, body, group, pinned, retention, archiveOrigin } = parsed;
+      if (meta.key !== key) continue;
+      if (meta.scopeId !== topicScopeId) continue;
+      if (meta.summary.length > 60) continue;
+      if (meta.summary.includes("\n") || meta.summary.includes("\r")) continue;
+      byKey.set(key, {
+        key,
+        title: meta.title,
+        summary: meta.summary,
+        scopeId: topicScopeId,
+        revision: sha256Buffer(raw),
+        updated: meta.updated,
+        body,
+        group,
+        pinned,
+        ...readOnlyCreationFields(meta),
+        ...(meta.archiveRecord ? { archiveRecord: meta.archiveRecord } : {}),
+        ...(meta.groupLocked === "true" ? { groupLocked: true } : {}),
+        ...(meta.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
+        retention,
+        archiveOrigin,
+        ...(isCanonicalIso(meta.archivedAt) ? { archivedAt: meta.archivedAt } : {}),
+      });
+    }
+  }
+  const topics = [...byKey.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { rootReal, core, topics };
+}
+
+async function readCoreViewWithoutWrites(dataRoot, scopeId, issuedAt) {
+  const { rootReal, core, topics } = await readVisibleSnapshotReadOnly(dataRoot, scopeId);
+  const { groups } = await readGroupsForReadOnlySnapshot(rootReal, scopeId);
+  const projection = buildIndexProjection({ activeScopeId: scopeId, coreText: core.text, topics, groups });
+  const { text: rendered, diagnostics } = projection;
+  const generation = await readGenerationForReadOnlySnapshot(rootReal);
+  const sourceScope = core.scopeId ?? scopeId;
+  const sourceRevision = core.revision ?? null;
+  const body = Buffer.from(readOnlyStableStringify({
+    v: 1,
+    rootId: readOnlyHash(rootReal),
+    activeScopeId: scopeId,
+    kind: "core",
+    key: null,
+    sourceScope,
+    sourceRevision,
+    targetRevision: sourceScope === scopeId ? sourceRevision : null,
+    generation,
+    issuedAt,
+    projectionHash: readOnlyHash(rendered),
+    meta: null,
+  })).toString("base64url");
+  return {
+    text: rendered,
+    ...(diagnostics.length ? { indexDiagnostics: diagnostics } : {}),
+    body: core.text,
+    revision: `shiori-r1.${body}.${readOnlyHash(body)}`,
+    scopeId: core.scopeId,
+  };
+}
+
+async function listTopicsWithoutWrites(dataRoot, scopeId) {
+  const { topics } = await readVisibleSnapshotReadOnly(dataRoot, scopeId);
+  return topics.map((item) => ({
+    ...item,
+    archived: typeof item.archivedAt === "string" && item.archivedAt.length > 0,
+    retention: item.retention ?? DEFAULT_RETENTION,
+    archiveOrigin: item.archiveOrigin ?? DEFAULT_ARCHIVE_ORIGIN,
+  }));
 }
 
 export async function createShioriPluginController(ctx, rawSettings, dependencies = {}) {
@@ -453,7 +653,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   // B1：宿主 workingDirectory 服务只读解析（get 纯投影读；绝不 ensure()）。
   // B1-c：所有 scope 归属（工具/装配/管理/压缩事件）共用这一个 projection 读。
-  function workspaceForSession(session) {
+  function projectWorkspaceForSession(session) {
     try {
       if (session === undefined || session === null) return null;
       // B-P2 同类面：workingDirectory 不在入口 inject 里，属性访问在真机
@@ -462,15 +662,69 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       if (service === null || typeof service !== "object" || typeof service.get !== "function") return null;
       const dir = service.get(session);
       if (typeof dir !== "string" || dir.length === 0) return null;
-      ctrl.diag.workingDirectoryLookups += 1;
       return dir;
     } catch {
       return null;
     }
   }
 
+  // B1 原路径：投影成功即记一次 workingDirectoryLookups（0.6 计数口径不变）。
+  function workspaceForSession(session) {
+    const dir = projectWorkspaceForSession(session);
+    if (dir !== null) ctrl.diag.workingDirectoryLookups += 1;
+    return dir;
+  }
+
   function workspaceForAgent(agent) {
     return workspaceForSession(agent?.session);
+  }
+
+  // 0.7-01 REWORK R5：只读入口只投影工作区、不改任何诊断计数（与生产计数包装分离）。
+  function projectWorkspaceForAgent(agent) {
+    return projectWorkspaceForSession(agent?.session);
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 0.7-01 (T03) 只读上下文门控：宿主可信输入 → 宿主无关判定
+  // ─────────────────────────────────────────────────────────
+
+  /** controller 现态 → 只读门控的 runtime 输入（只取布尔事实，不携带业务正文）。 */
+  function readRuntime() {
+    return {
+      started: ctrl.started === true,
+      banned: ctrl.banned === true,
+      l2Enabled: settings.l2.enabled === true,
+      completeShadowed: ctrl.completeShadowed.length > 0,
+      degraded: ctrl.rootDiagnostics.length > 0,
+      // REWORK R1/R3：start() 对 inert/shadow 也会置 started=true，故只读门控必须
+      // 另看「配置可用」与「active 运行态」；仅改 READ 站点，其余站点 0.6 口径不动。
+      configured: !isInert && settings.dataRoot !== null && settings.stateRoot !== null,
+      active: settings.mode === "active" && !isInert,
+    };
+  }
+
+  /** 按门控结果记既有诊断计数（只认 read-context 声明的计数名）。 */
+  function recordReadGateCounter(decision) {
+    if (decision?.counter === "subagentGateSkips") {
+      ctrl.diag.subagentGateSkips += 1;
+      return true;
+    }
+    if (decision?.counter === "assembliesDiagnosticOnly") {
+      ctrl.diag.assembliesDiagnosticOnly += 1;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 在指定站点求解只读门控。deferCounter 供 assemble 把「缺证据」计数延迟到
+   * 运行期 complete-section 探测之后（0.6：complete 遮蔽先返回，不记 diagnosticOnly）。
+   */
+  function applyReadGate(site, agent, tool, { deferCounter = false } = {}) {
+    const subject = dshReadSubject(agent);
+    const decision = resolveReadGate(site, { subject, runtime: readRuntime(), tool });
+    if (!deferCounter) recordReadGateCounter(decision);
+    return { subject, decision };
   }
 
   function trackInFlight(promise) {
@@ -1305,22 +1559,25 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       outputRender: renderToolOutput,
       isConcurrencySafe: () => !WRITE_TOOL_NAMES.has(name),
       async execute(args, exec) {
-        if (!modelToolAllowed(settings.toolMode, name)) fail("UNSUPPORTED","tool unavailable in current mode",{});
+        // 0.7-01 (T03)：工具执行边界门控统一走宿主无关只读入口（host/read-context.mjs），
+        // 次序与 0.6 逐项一致：模式隐藏 → 可信会话证据 → 根目录降级 → 代际/禁用。
+        // P1#8：降级挂载不宣称 started，必须先于代际/禁用检查（否则错报 INVALID_STATE），
+        // 统一 UNSUPPORTED（details.roots 带逐根诊断）。错误码/文案保持 0.6 原样。
+        const toolGate = applyReadGate(READ_SITES.TOOL_EXEC, exec?.agent, { name, mode: settings.toolMode });
+        if (toolGate.decision.decision !== "allow") {
+          if (toolGate.decision.gate === "mode-hidden") fail("UNSUPPORTED","tool unavailable in current mode",{});
+          if (toolGate.decision.gate === "degraded") {
+            fail("UNSUPPORTED", `shiori root directories are not writable; tool "${name}" is unavailable (degraded read-only mount). 修复目录权限或显式改配 dataRoot/stateRoot 后重启插件即可恢复`, {
+              roots: [...ctrl.rootDiagnostics],
+            });
+          }
+          // B4：代际与禁用检查在 pin 之前（stop 后不再受理新工具请求）。
+          if (toolGate.decision.gate === "not-active") {
+            fail("INVALID_STATE", "controller is stopped or not started; tool dispatch refused", {});
+          }
+          // gate === "missing-evidence"：落到下方 sessionEvidenceFromExec 抛 0.6 同款 INVALID_INPUT。
+        }
         const evidence = sessionEvidenceFromExec(exec);
-        // P1#8 降级闸（R2 起是宿主工具路径上唯一的一道，dispatchTool 里的重复
-        // 死代码已删）：降级挂载不宣称 started，这里的 started 检查会先把调用
-        // 错报成 INVALID_STATE——降级必须先于它判定，工具执行统一 UNSUPPORTED
-        // （details.roots 带逐根诊断）。面板路径由 management.executeTool 的
-        // getRootDegradation 前置检查承担同一口径。
-        if (ctrl.rootDiagnostics.length > 0) {
-          fail("UNSUPPORTED", `shiori root directories are not writable; tool "${name}" is unavailable (degraded read-only mount). 修复目录权限或显式改配 dataRoot/stateRoot 后重启插件即可恢复`, {
-            roots: [...ctrl.rootDiagnostics],
-          });
-        }
-        // B4：代际与禁用检查在 pin 之前（stop 后不再受理新工具请求）。
-        if (ctrl.banned || !ctrl.started) {
-          fail("INVALID_STATE", "controller is stopped or not started; tool dispatch refused", {});
-        }
         const scope = pinScope({
           settings,
           sessionId: evidence.sessionId,
@@ -1402,21 +1659,18 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   async function assembleWaterfall(assembly, context, next) {
     const result = await next();
-    // 子代理注入门控（唯一口径 isSubagentAgent，scope.mjs）：子代理会话不注入
-    // L0/L1——不 pinScope、不读 service、不写 sectionCache、不计 assemblies。
-    // 放在最前：子代理连 complete-shadow 探测都不参与（宿主每轮必经路径，
-    // 早退是纯内存判定，绝不打断 waterfall 链）；跳过只进 subagentGateSkips。
-    if (isSubagentAgent(context?.agent)) {
-      ctrl.diag.subagentGateSkips += 1;
-      return result;
-    }
-    // B4：代际/禁用检查——stop 后或旧代的装配不再读业务（宿主每轮必经路径，
-    // 本函数注册后可能与 stop 并发）。
-    if (ctrl.banned || !ctrl.started) {
-      return result;
-    }
-    // B2：启动期 global 探测已命中时本包不注册 waterfall——此为竞态兜底。
-    if (ctrl.completeShadowed.length > 0) {
+    // 0.7-01 (T03)：装配门控统一走宿主无关只读入口（host/read-context.mjs）。
+    // 前几道门的次序与 0.6 逐项一致，且都有早退语义：
+    // 1) 子代理门控（唯一口径 isSubagentAgent，scope.mjs）：不注入 L0/L1——不 pinScope、
+    //    不读 service、不写 sectionCache、不计 assemblies；连 complete-shadow 探测都不参与
+    //    （宿主每轮必经路径，早退是纯内存判定）；跳过只进 subagentGateSkips。
+    // 2) B4 代际/禁用：stop 后或旧代的装配不再读业务（可能与 stop 并发）。
+    // 3) B2 启动期 global complete 遮蔽：本包不注册 waterfall——此为竞态兜底。
+    // 缺证据门控（assembliesDiagnosticOnly）在次序上位于运行期 complete-section 探测之后，
+    // 因此此处延迟计数、先让缺证据通过到探测段（见下方）。
+    const gate = applyReadGate(READ_SITES.ASSEMBLE, context?.agent, undefined, { deferCounter: true });
+    if (gate.decision.decision !== "allow" && gate.decision.gate !== "missing-evidence") {
+      recordReadGateCounter(gate.decision); // 子代理跳过立即记 subagentGateSkips（0.6 同点）
       return result;
     }
     // B2 运行期语义（关键）：complete section 的遮蔽只对**它所属的那一次
@@ -1439,8 +1693,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       ? entryComplete.map((s) => ({ name: String(s?.name), scope: "entry" }))
       : scopedProbe.state === "ok" ? scopedProbe.sections : [];
     if (shadowSections.length > 0) {
-      const session = sessionEvidenceFromAgent(context?.agent);
-      if (session) noteIndex(session.sessionId, null, "overridden");
+      // 缺证据装配（sessionId=null）也可能走到这里：与 0.6 基线 if (session) 一致，
+      // 只有可信会话 ID 非空才记 overridden；绝不把 null 键写进 indexAssembly（会挤掉
+      // 最早的真实会话记录，且让查询落到 unknown）。
+      if (gate.subject.sessionId !== null) noteIndex(gate.subject.sessionId, null, "overridden");
       ctrl.diag.assemblyCompleteShadowed += 1;
       ctrl.diag.assemblySkips.push(
         `complete(${shadowSections.map((s) => `${s.name}@${s.scope}`).join(",")}): `
@@ -1455,12 +1711,13 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       ctrl.assemblyProbeUnverified = true;
     }
     // 同步 provider 已先求值；waterfall 后固定可信 scope，await 刷新并仅替换本包 section。
-    const evidence = sessionEvidenceFromAgent(context?.agent);
-    if (evidence === null) {
-      // 诊断装配：不读业务、不用上一次 agent。
-      ctrl.diag.assembliesDiagnosticOnly += 1;
+    if (gate.decision.decision !== "allow") {
+      // 缺证据（诊断装配）：不读业务、不用上一次 agent。在运行期 complete 探测之后计数，
+      // 与 0.6 次序一致：命中 complete 遮蔽时已先行返回，不记 assembliesDiagnosticOnly。
+      recordReadGateCounter(gate.decision);
       return result;
     }
+    const evidence = { sessionId: gate.subject.sessionId, agent: context?.agent };
     try {
       ctrl.diag.assemblies += 1;
       const scope = pinScope({
@@ -1781,18 +2038,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 0.5 批次 5 · A 线：auto 调度先行（fire-and-forget，绝不阻塞主回答；
     // L2 关闭时也照常调度）。详见 scheduleAutoEvaluationSafely 头注释。
     scheduleAutoEvaluationSafely(payload);
-    // 子代理注入门控（唯一口径 isSubagentAgent，scope.mjs）：子代理会话不做
-    // L2 扫描/召回，也不 createUserMessage 投递——auto 调度在上方已照常执行
-    // （既有调度行为不变），从这里原样放行 next()。preSteps 计数保持既有口径
-    // （在门控之前 +1），跳过只进 subagentGateSkips。
-    if (isSubagentAgent(payload?.agent)) {
-      ctrl.diag.subagentGateSkips += 1;
-      return next();
-    }
-    if (!settings.l2.enabled) return next();
-    if (ctrl.banned || !ctrl.started) return next();
-    const evidence = sessionEvidenceFromAgent(payload?.agent);
-    if (evidence === null) return next();
+    // 0.7-01 (T03)：pre-step 门控统一走宿主无关只读入口（host/read-context.mjs），
+    // 次序与 0.6 逐项一致：子代理 → L2 关闭 → 代际/禁用 → 缺证据 → 允许。
+    // 子代理会话不做 L2 扫描/召回，也不 createUserMessage 投递——auto 调度在上方已照常
+    // 执行（既有调度行为不变），从这里原样放行 next()。preSteps 计数保持既有口径
+    // （在门控之前 +1），跳过只进 subagentGateSkips（由门控结果驱动记账）。
+    const gate = applyReadGate(READ_SITES.PRE_STEP, payload?.agent);
+    if (gate.decision.decision !== "allow") return next();
+    const evidence = { sessionId: gate.subject.sessionId, agent: payload?.agent };
     const scope = pinScope({
       settings,
       sessionId: evidence.sessionId,
@@ -2615,16 +2868,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         name: SECTION_PERSONA,
         order: SECTION_ORDER.persona,
         text: (context) => {
-          // 子代理门控（唯一口径 isSubagentAgent）：L0 人设段对子代理恒空串。
-          // 先于 sessionEvidenceFromAgent/pinScope/sectionCache——不得固定 scope、
-          // 不得读到其他会话缓存在同一 scope 下的占位文本。
-          if (isSubagentAgent(context?.agent)) return "";
-          const evidence = sessionEvidenceFromAgent(context?.agent);
-          if (evidence === null) return "";
+          // 0.7-01 (T03)：section 门控走宿主无关只读入口（section:persona）。子代理与缺证据
+          // 恒空串（此处不记 subagentGateSkips，0.6 同口径），先于 pinScope/sectionCache——
+          // 不得固定 scope、不得读到其他会话缓存在同一 scope 下的占位文本。
+          const gate = applyReadGate(READ_SITES.SECTION_PERSONA, context?.agent);
+          if (gate.decision.decision !== "allow") return "";
           const scope = pinScope({
             settings,
-            sessionId: evidence.sessionId,
-            workspace: workspaceForAgent(evidence.agent),
+            sessionId: gate.subject.sessionId,
+            workspace: workspaceForAgent(context?.agent),
             generation: ctrl.generation,
             source: "section",
           });
@@ -2635,15 +2887,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         name: SECTION_CORE,
         order: SECTION_ORDER.core,
         text: (context) => {
-          // 子代理门控：L1 记忆核心段，同 SECTION_PERSONA 口径（恒空串、不 pinScope、
+          // L1 记忆核心段，同 SECTION_PERSONA 口径（section:core 门控恒空串、不 pinScope、
           // 不读 sectionCache）。
-          if (isSubagentAgent(context?.agent)) return "";
-          const evidence = sessionEvidenceFromAgent(context?.agent);
-          if (evidence === null) return "";
+          const gate = applyReadGate(READ_SITES.SECTION_CORE, context?.agent);
+          if (gate.decision.decision !== "allow") return "";
           const scope = pinScope({
             settings,
-            sessionId: evidence.sessionId,
-            workspace: workspaceForAgent(evidence.agent),
+            sessionId: gate.subject.sessionId,
+            workspace: workspaceForAgent(context?.agent),
             generation: ctrl.generation,
             source: "section",
           });
@@ -2945,10 +3196,65 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     l2Recovered: ctrl.scopes.get(scopeId).l2Recovered,
   }));
 
+  /**
+   * 0.7-01 (T03) · 只读上下文/能力快照公共入口（宿主无关编排在 ../host/read-context.mjs）。
+   * 可信 subject 只能由宿主适配层（DSH: src/host/dsh-adapter.mjs → readDshContext）构造；
+   * 本方法不写库、不投递、不改 sectionCache、不记 toolCalls/preSteps/assemblies。Persona/Spark/
+   * 账本沿用 0.6 只读原语；core/topics 改走 readCoreViewWithoutWrites/listTopicsWithoutWrites
+   * （同磁盘口径的只读快照，不经 store.snapshot 的 reconcile/指针自愈写盘）。Spark 计划只用
+   * 纯函数，不 commitDelivery。
+   */
+  async function readContext({ subject, request } = {}) {
+    const trusted = {
+      subject,
+      runtime: readRuntime(),
+      settings: { toolMode: settings.toolMode, budgets: settings.budgets },
+    };
+    // REWORK R2：只读入口只复用已由生产路径预热的 scope 资源缓存；绝不为未预热
+    // 作用域（如 liveRefs 热切卡后的新 persona）调用 resourcesFor——那会建目录、
+    // 写 groups.json、起增量队列/后台任务。未就绪由 isScopeReady=false 显式上报。
+    const cachedResources = (scopeId) => {
+      const resources = ctrl.scopes.get(scopeId);
+      if (resources === undefined) {
+        const error = new Error(`scope "${String(scopeId)}" is not ready for read-only context`);
+        error.code = "INVALID_STATE";
+        throw error;
+      }
+      return resources;
+    };
+    const io = {
+      listToolNames: async () => [...ALL_TOOL_NAMES],
+      isScopeReady: async (scopeId) => typeof scopeId === "string" && ctrl.scopes.has(scopeId),
+      resolveScope: async ({ sessionId }) => pinScope({
+        settings,
+        sessionId,
+        // workingDirectory 只读投影只来自可信 agent（dshReadSubject 提供）；宿主无关 subject 无此字段时为 null。
+        // R5：走不记 workingDirectoryLookups 的纯投影，原生产路径仍用 workspaceForAgent。
+        workspace: subject?.agent ? projectWorkspaceForAgent(subject.agent) : null,
+        generation: ctrl.generation,
+        source: "read-context",
+      }),
+      readPersona: async (scopeId) => cachedResources(scopeId).service.readPersona(),
+      // T1：core/directory 不能走 service.readCoreView/listTopics——其 store.snapshot() 会在
+      // 新鲜数据根（缺 state/current.json）或待补账时写指针。无写入快照读取器只读磁盘，
+      // 并复用同一 projection/groups/journal 口径；资源是否已预热仍由 isScopeReady 把关。
+      readCore: async (scopeId) => readCoreViewWithoutWrites(settings.dataRoot, scopeId, nowIso()),
+      listTopics: async (scopeId) => listTopicsWithoutWrites(settings.dataRoot, scopeId),
+      listSparks: async (scopeId) => cachedResources(scopeId).sparkStore.listActive(),
+      readSparkLedger: async (scopeId, sessionId) => {
+        const contextEpoch = await state.l2Store.sessionEpoch(scopeId, sessionId);
+        const seenKeys = await state.l2Store.seenKeys(scopeId, sessionId, contextEpoch);
+        return { contextEpoch, seenKeys };
+      },
+    };
+    return readOnlyContext({ trusted, request: request ?? {}, io });
+  }
+
   return {
     start,
     stop,
     diagnostics,
     management,
+    readContext,
   };
 }

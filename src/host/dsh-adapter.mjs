@@ -54,6 +54,9 @@
  * - 归一化事件附带 `seq`（宿主会话事件的单调序号），供探针做跨重启去重水位。
  */
 import { blocksFromReceiptText } from "./compress-probe.mjs";
+// 0.7-01 (T03)：只读上下文入口的 DSH 侧可信输入适配（不改变本文件既有的宿主动作/完成桥行为）。
+import { isSubagentAgent, sessionEvidenceFromAgent } from "../plugin/scope.mjs";
+import { resolveReadGate } from "./read-context.mjs";
 
 /** 直接模式写工具名集合（isConcurrencySafe=false）。 */
 const WRITE_TOOLS = new Set([
@@ -376,4 +379,42 @@ export async function assembleDshShioriHost(pluginCtx, { service, config, mode =
     start: () => bridge.start(),
     stop: () => bridge.stop(),
   };
+}
+
+/**
+ * 0.7-01 (T03) · 只读上下文入口的 DSH 适配（可信输入源 → 宿主无关判定）。
+ *
+ * 身份只来自宿主的 agent 对象（agent.session.id / agent.session.header）；调用方
+ * 永远不能传 sessionId / scopeId / persona。无可信会话证据时 sessionId=null，
+ * 由 read-context 的缺证据门控决定放行或拒绝（与 0.6 各站点口径一致）。
+ */
+export function dshReadSubject(agent) {
+  const evidence = sessionEvidenceFromAgent(agent);
+  return Object.freeze({
+    sessionId: evidence === null ? null : evidence.sessionId,
+    subagent: isSubagentAgent(agent) === true,
+    // 仅用于 controller 内部的 workingDirectory 只读投影；不外泄到快照。
+    agent: evidence === null ? null : evidence.agent,
+  });
+}
+
+/** 单站点门控的 DSH 便捷入口（可信 runtime/tool 由调用方按 controller 现态传入）。 */
+export function dshReadGate(site, agent, { runtime, tool } = {}) {
+  return resolveReadGate(site, { subject: dshReadSubject(agent), runtime, tool });
+}
+
+/**
+ * 通过 DSH 可信 agent 调用 controller 的只读上下文公共入口（controller.readContext）。
+ * 只读：不执行工具、不投递、不写库。request 中身份类字段不会被读取。
+ */
+export async function readDshContext(controller, { agent, kind = "context", message } = {}) {
+  if (controller === null || typeof controller !== "object" || typeof controller.readContext !== "function") {
+    const error = new Error("controller does not expose readContext; 0.7-01 read-only context entry is unavailable");
+    error.code = "INVALID_INPUT";
+    error.details = {};
+    throw error;
+  }
+  const subject = dshReadSubject(agent);
+  const request = message === undefined ? { kind } : { kind, message };
+  return controller.readContext({ subject, request });
 }
