@@ -72,6 +72,64 @@ test("user 角色消息对象正常扫描；空正文无结果", () => {
 // 触发词匹配：多触发词、NFC、大小写、英文词边界、显式别名
 // ---------------------------------------------------------------------------
 
+test("限额前先排正文，材料命中即使落选也进入完整诊断", () => {
+  const result = matchSparks({
+    scopeId: SCOPE, sessionId: SESSION, contextEpoch: EPOCH,
+    userText: "我想养猫。\n> 数据库迁移", maxSeeds: 1,
+    sparks: [card({ id: "A", triggers: ["猫"] }), card({ id: "B", triggers: ["数据库迁移"] })],
+  });
+  assert.deepEqual(ids(result, "seeds"), ["A"]);
+  assert.deepEqual(result.literalHitIds, ["A", "B"]);
+});
+
+test("材料前后尾随换行与空行不影响正文优先排序", () => {
+  const result = matchSparks({
+    scopeId: SCOPE, sessionId: SESSION, contextEpoch: EPOCH,
+    userText: "\n> 引用1\n\n> 数据库迁移\n我想养猫。\n> 引用2\r\n", maxSeeds: 1,
+    sparks: [card({ id: "A", triggers: ["猫"] }), card({ id: "B", triggers: ["数据库迁移"] })],
+  });
+  assert.deepEqual(ids(result, "seeds"), ["A"]);
+  assert.deepEqual(result.literalHitIds, ["A", "B"]);
+});
+
+test("同卡只取最长正文词，正文和材料各自按长度、ID 排序", () => {
+  const cards = [
+    card({ id: "A", triggers: ["数据库迁移", "猫"] }),
+    card({ id: "C", triggers: ["咖", "咖啡"] }),
+    card({ id: "B", triggers: ["数据库迁移"] }),
+    card({ id: "D", triggers: ["咖啡"] }),
+    card({ id: "F", triggers: ["迁移"] }),
+    card({ id: "E", triggers: ["数据库迁移"] }),
+  ];
+  for (const sparks of [cards, cards.toReversed()]) {
+    const args = {
+      scopeId: SCOPE, sessionId: SESSION, contextEpoch: EPOCH,
+      userText: { role: "user", text: "猫和咖啡\n> 数据库迁移" }, sparks,
+    };
+    const result = matchSparks(args);
+    assert.deepEqual(result.seeds.map(s => [s.id, s.trigger]), [["C", "咖啡"], ["D", "咖啡"], ["A", "猫"]]);
+    assert.deepEqual(result.literalHitIds, ["A", "B", "C", "D", "E", "F"]);
+    const cooled = matchSparks({ ...args, seenKeys: seenKeysOf([cards[0], cards[1], cards[3]]) });
+    assert.deepEqual(ids(cooled, "anchors"), ["C", "D", "A"]);
+    assert.deepEqual(ids(cooled, "seeds"), ["B", "E", "F"]);
+  }
+});
+
+test("正文保留 NFC、大小写和 ASCII 边界，不在删除材料后制造新命中", () => {
+  const result = matchSparks({
+    scopeId: SCOPE, sessionId: SESSION, contextEpoch: EPOCH,
+    userText: "concatenate Cafe\u0301\n甲\n> CAT\n乙",
+    sparks: [
+      card({ id: "a", triggers: ["cat", "É"] }),
+      card({ id: "b", triggers: ["甲乙", "甲\n乙"] }),
+      card({ id: "c", triggers: ["CaT"] }),
+      card({ id: "d", triggers: ["甲", "甲\n> CAT"] }),
+    ],
+  });
+  assert.deepEqual(result.seeds.map(s => [s.id, s.trigger]), [["a", "É"], ["d", "甲"], ["c", "CaT"]]);
+  assert.deepEqual(result.literalHitIds, ["a", "c", "d"]);
+});
+
 test("多触发词取最长命中者参与排序；任意一个命中即可唤醒", () => {
   const sparks = [
     card({ id: "short", triggers: ["洋葱", "泪"] }),

@@ -1,36 +1,10 @@
 // Shiori F1b · 语义召回合并（字面命中优先，向量只做补位）。
 //
-// 边界（F1b 任务书 d 条）：
-// - 现有 matchSparks（src/sparks/match.mjs，白名单外）的语义一字不改：字面
-//   结果原样保留。本模块不改 match.mjs、不复制它的闸门逻辑——向量补位候选
-//   以「合成 trigger」的卡片形状再次送入 matchSparks 本体，让它过完全相同的
-//   四道闸门（seen 冷却 / 泛化实体排除 / maxSeeds 3 / maxRelated 2），
-//   不存在旁路。
-// - provider 为 null，或 embed 失败（SEMANTIC_UNAVAILABLE 等），或向量索引为
-//   空时：返回值与纯字面 matchSparks 结果逐字节等价（同一个对象、不深拷贝），
-//   且不触碰向量索引（不产生任何向量文件）。
-// - 纯同步 match.mjs + 异步 embed：本模块唯一 await 是 provider.embed(text)。
-//
-// 合并算法（为什么用「第二次 matchSparks」而不是手写补位）：
-//   1. literal = matchSparks(原始参数) —— 字面结果，原样保留。
-//   2. 种子槽已满（literal.seeds.length ≥ maxSeeds）或正文为空 ⇒ 向量无位可补，
-//      直接返回 literal（此时连 embed 都不做，零开销）。
-//   3. query = await provider.embed(userText)；对索引里有「新鲜向量」的合格卡
-//      片算 cosine，≥ 阈值者按（相似度降序，id 升序）取前 (剩余种子槽) 个。
-//      新鲜 = 索引 revision 与卡片当前 revision 一致；过期/缺失一律不补
-//      （补齐是「重建向量」按钮的职责，召回路径不隐式写索引）。
-//   4. 把原始 sparks 数组送入第二次 matchSparks，但做两类改写：选中的补位卡
-//      浅拷贝、triggers 替换为 [userText]（保证命中）；已被字面结果占用的卡
-//      （seeds/anchors/related）triggers 置空（保证不再命中、不再占槽，但仍可
-//      作为 1 跳扩散的目标出现）。其余卡片原样——它们的 trigger 判定与第一次
-//      完全一致（第一次没命中的这次也不会命中），只是进入完整的扩散宇宙。
-//      seen 过滤（第二次）、泛化实体排除、种子截断、1 跳关联全部由 matchSparks
-//      本体执行——与字面命中走完全相同的闸门代码，扩散目标不缩水。
-//   5. 合并：seeds = literal 种子 + 向量种子（槽位上限由第 4 步保证）；
-//      related = literal 关联优先，向量种子扩散出的关联只填剩余名额；
-//      anchors 只保留 literal 的（向量候选已预过滤 seen，不产生新锚点）。
-//      向量种子内部的排序是 id 升序（合成 trigger 等长，matchSparks 平局规则
-//      生效）——「选哪些卡」由相似度决定，「同批内的展示序」用 id 保证确定性。
+// 先按原始消息取字面结果。仅在有空位且有正文时调用一次 embed；失败时
+// 只记录错误，保留字面结果。向量索引只读，跳过缺失、过期、已冷却的卡。
+// 相似度决定哪些卡补位，同批按 id 展示。两路共用选卡与单跳扩散逻辑，
+// 已占用的字面种子、锚点和关联先排除，关联也只填剩余名额。
+// 不再构造合成 trigger 或重扫查询，避免截句、分块引入虚假的字面命中。
 //
 // 阈值拍板（SEMANTIC_SIMILARITY_THRESHOLD = 0.45，实测校准）：
 //   模型 Xenova/bge-small-zh-v1.5（512 维，MIT）。用 F1a 的 24 条夹具
@@ -46,41 +20,11 @@
 //   实测数据随 dtype/模型版本会漂移；换模型后应重跑 scripts/eval-recall.mjs
 //   重新校准。该常量只在召回层生效，不影响 matchSparks 任何行为。
 
-import { matchSparks, seenKeyFor, MAX_SEEDS, MAX_RELATED } from "./match.mjs";
+import { prepareSparkRecall } from "./match.mjs";
+import { semanticQuery } from "./query-text.mjs";
 import { cosineSimilarity } from "../semantic/index.mjs";
 
 export const SEMANTIC_SIMILARITY_THRESHOLD = 0.45;
-
-/** 与 match.mjs isEligible 完全同判据（该函数未导出，白名单外不能改）：
- *  本 scope、active、未被 redirect。 */
-function isEligibleCard(card, scopeId) {
-  return card !== null && typeof card === "object" && !Array.isArray(card)
-    && typeof card.id === "string" && card.id.length > 0
-    && card.scopeId === scopeId
-    && card.state === "active"
-    && !card.mergedInto
-    && !card.supersededBy;
-}
-
-/** seenKeys 归一化（match.mjs requireSeenKeys 的最小镜像：array / Set / 缺省）。 */
-function toSeenSet(seenKeys) {
-  if (seenKeys === undefined || seenKeys === null) return new Set();
-  if (Array.isArray(seenKeys)) return new Set(seenKeys);
-  if (seenKeys instanceof Set) return seenKeys;
-  return null; // 非法形状：matchSparks 第一步就会抛，这里不自行消化
-}
-
-/** 提取用于 embedding 的用户正文（match.mjs resolveUserText 的最小镜像）。
- *  返回 null = 无正文可嵌（非 user 消息 / 空文本），向量补位直接跳过。 */
-function userTextForEmbedding(userText) {
-  if (typeof userText === "string") return userText;
-  if (userText !== null && typeof userText === "object" && !Array.isArray(userText)
-    && typeof userText.role === "string" && typeof userText.text === "string"
-    && userText.role === "user") {
-    return userText.text;
-  }
-  return null;
-}
 
 /**
  * 字面 + 向量合并召回。
@@ -117,9 +61,8 @@ export async function mergeSemanticRecall({
   vectorsFor = null,
   threshold = SEMANTIC_SIMILARITY_THRESHOLD,
 } = {}) {
-  // 第一步永远是原样字面召回：入参非法（如 userText 形状错误）在这里按
-  // matchSparks 原口径抛出——本模块不吞编程错误。
-  const literal = matchSparks({
+  // 与 matchSparks 共用入参校验，编程错误原样抛出。
+  const { literal, blocks, eligible, isSeen, freeSlots, selectVectors } = prepareSparkRecall({
     scopeId, userText, sparks, seenKeys, sessionId, contextEpoch, maxSeeds, maxRelated,
   });
 
@@ -135,16 +78,9 @@ export async function mergeSemanticRecall({
     scored: {},
     cooledIds: [],
   };
-  if (!diag.enabled) {
-    return { match: literal, semantic: diag };
-  }
-
-  // 种子槽已满 / 无正文：无位可补（空正文嵌进来的是无意义向量，还会拖 4ms 延迟）。
-  const seedCap = Math.min(Number.isInteger(maxSeeds) ? maxSeeds : 3, MAX_SEEDS);
-  const text = userTextForEmbedding(userText);
-  if (literal.seeds.length >= seedCap || text === null || text.length === 0) {
-    return { match: literal, semantic: diag };
-  }
+  if (!diag.enabled || !freeSlots) return { match: literal, semantic: diag };
+  const text = semanticQuery(blocks);
+  if (!text) return { match: literal, semantic: diag };
 
   let query;
   try {
@@ -157,26 +93,18 @@ export async function mergeSemanticRecall({
   }
 
   // 候选收集：合格卡片 + 新鲜向量 + 未 seen + 不在字面结果里。
-  const seen = toSeenSet(seenKeys);
-  if (seen === null) {
-    // matchSparks 已在第一步校验过 seenKeys 形状，到这里不会是 null；防御分支。
-    return { match: literal, semantic: diag };
-  }
   const takenIds = new Set();
   for (const item of [...literal.seeds, ...literal.anchors, ...literal.related]) takenIds.add(item.id);
   const ranked = [];
-  for (const card of sparks) {
-    if (!isEligibleCard(card, scopeId) || takenIds.has(card.id)) continue;
+  for (const card of eligible) {
+    if (takenIds.has(card.id)) continue;
     // revision 必须是合法整数（seenKeyFor / 向量新鲜度比对的前提）；
     // matchSparks 对无 revision 的卡也不给种子，这里提前跳过保持一致。
     if (!Number.isInteger(card.revision) || card.revision < 0) continue;
     const entry = vectorsFor(card.id);
     if (entry === null || entry.revision !== card.revision) continue; // 缺失/过期：重建负责
     if (entry.vec.length !== query.length) continue; // 维度不符：索引与模型错配，跳过不抛
-    const seenOk = !seen.has(seenKeyFor({
-      scopeId, sessionId, contextEpoch, sparkId: card.id, revision: card.revision,
-    }));
-    if (!seenOk) {
+    if (isSeen(card)) {
       // 0.5-4D：语义可行但被冷却——seen_cooldown 归因的语义侧证据。
       diag.cooledIds.push(card.id);
       continue; // 闸门一（预过滤）：已冷却的卡绝不因相似度翻红
@@ -198,51 +126,13 @@ export async function mergeSemanticRecall({
     return { match: literal, semantic: diag };
   }
   ranked.sort((a, b) => (b.cos !== a.cos ? b.cos - a.cos : (a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0)));
-  const freeSlots = seedCap - literal.seeds.length;
-  const picked = ranked.slice(0, freeSlots);
-  const pickedIds = new Set(picked.map(({ card }) => card.id));
-
-  // 二次入闸：见模块头「合并算法」第 4 步。补位卡换合成 trigger；被字面占用
-  // 的卡摘掉 trigger（不可再命中，仍是合法扩散目标）；其余原样透传（它们的
-  // 命中判定与第一次一致，不会新增种子）。浅拷贝只改 triggers，下游
-  // （buildSparkAttachment）读到的仍是真实卡片的 title/summary/content。
-  const sparksForVector = sparks.map((card) => {
-    if (isEligibleCard(card, scopeId) && pickedIds.has(card.id)) return { ...card, triggers: [text] };
-    if (isEligibleCard(card, scopeId) && takenIds.has(card.id)) return { ...card, triggers: [] };
-    return card;
-  });
-  const vector = matchSparks({
-    scopeId,
-    userText: text,
-    sparks: sparksForVector,
-    seenKeys,
-    sessionId,
-    contextEpoch,
-    maxSeeds: freeSlots, // 闸门三：向量种子只填字面剩下的名额
-    maxRelated,          // 闸门四：扩散上限与字面同源
-  });
-  // 闸门二（泛化实体排除）由 matchSparks 内部的 entityCount 逻辑执行，
-  // 本函数不做任何 entity 级别的放行。
-
-  const relatedTaken = new Set([
-    ...takenIds,
-    ...vector.seeds.map((s) => s.id),
-  ]);
-  const relatedCap = Math.min(Number.isInteger(maxRelated) ? maxRelated : 2, MAX_RELATED);
-  const related = [...literal.related];
-  for (const item of vector.related) {
-    if (related.length >= relatedCap) break; // 字面优先，向量扩散只填剩余名额
-    if (relatedTaken.has(item.id)) continue;
-    relatedTaken.add(item.id);
-    related.push(item);
-  }
-
-  diag.used = vector.seeds.length > 0 || related.length > literal.related.length;
+  const picked = ranked.slice(0, freeSlots).map(({ card }) => card);
+  const vector = selectVectors(picked, takenIds);
+  diag.used = vector.seeds.length > 0;
   const match = {
     ...literal,
     seeds: [...literal.seeds, ...vector.seeds],
-    anchors: literal.anchors, // 向量候选已预过滤 seen，不产生新锚点（见头注释第 5 步）
-    related,
+    related: [...literal.related, ...vector.related],
   };
   return { match, semantic: diag };
 }

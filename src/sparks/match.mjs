@@ -11,10 +11,11 @@
 //  2. 只许 1 跳：从种子与已 seen 直接命中锚点扩散一次；显式 links 优先，
 //     其次合格 entities；entity 在可见 active 卡中出现超过 5 次视为
 //     泛化标签，不扩散；关联先过滤 seen 再取最多 maxRelated(默认 2) 个。
-//  3. 排序确定性：归一化后最长匹配 trigger 优先，平局按 id 升序；
+//  3. 正文命中优先于仅材料命中，层内按归一化后最长 trigger、id 升序；
 //     NFC 归一化、英文大小写折叠、纯 ASCII 词用词边界匹配，原文不改。
 
 import { fail, isPlainRecord, describe } from "../core/errors.mjs";
+import { bodyBlocks } from "./query-text.mjs";
 
 // 已 seen 直接命中锚点上限（DESIGN §4.3.3：最多 3 个稳定选出的锚点）。
 export const MAX_ANCHORS = 3;
@@ -161,33 +162,37 @@ function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// 返回该 trigger 是否命中正文。英文词边界：命中位置的两侧不得紧邻
+// 全文和各个正文块复用同一个匹配器。英文词边界：命中位置的两侧不得紧邻
 // [A-Za-z0-9]（"cat" 不命中 "concatenate"，可命中 "a cat!"）。
-function triggerHits(textLower, triggerLower) {
+function matcherFor(triggerLower) {
   if (isAsciiWord(triggerLower)) {
     const re = new RegExp(`(?<![a-z0-9])${escapeRegex(triggerLower)}(?![a-z0-9])`);
-    return re.test(textLower);
+    return text => re.test(text);
   }
-  return textLower.includes(triggerLower);
+  return text => text.includes(triggerLower);
 }
 
-// 单卡最长命中 trigger（原文返回，长度按归一化小写形式计）。
-function longestHit(card, textLower) {
-  let best = null;
+// 先验证全文命中，只有原文连续正文块内的命中才能升到正文层。
+// 同一卡片仅返回一条记录，材料里的长词不影响该卡在正文层的排名或触发词。
+function bestHit(card, textLower, blocks) {
+  let body = null;
+  let material = null;
   for (const trigger of triggerList(card)) {
     const normalized = trigger.normalize("NFC").toLowerCase();
-    if (normalized.length === 0) continue;
-    if (triggerHits(textLower, normalized)) {
-      if (best === null || normalized.length > best.len) {
-        best = { trigger, len: normalized.length };
-      }
+    const matchLen = normalized.length;
+    const matches = matcherFor(normalized);
+    if (!matches(textLower)) continue;
+    if (blocks.some(block => block === textLower || matches(block))) {
+      if (!body || matchLen > body.matchLen) body = { card, trigger, matchLen, inBody: true };
+    } else if (!material || matchLen > material.matchLen) {
+      material = { card, trigger, matchLen, inBody: false };
     }
   }
-  return best;
+  return body ?? material;
 }
 
-// 确定性排序：最长命中 trigger 优先，平局按 id 升序（码点序）。
-function byLongestTriggerThenId(a, b) {
+function byPriority(a, b) {
+  if (a.inBody !== b.inBody) return a.inBody ? -1 : 1;
   if (b.matchLen !== a.matchLen) return b.matchLen - a.matchLen;
   if (a.card.id < b.card.id) return -1;
   if (a.card.id > b.card.id) return 1;
@@ -198,7 +203,12 @@ function byLongestTriggerThenId(a, b) {
 // matchSparks
 // ---------------------------------------------------------------------------
 
-export function matchSparks({
+export function matchSparks(args = {}) {
+  return prepareSparkRecall(args).literal;
+}
+
+/** @internal 仅供 semantic-recall.mjs 内部复用：共用一次校验、分块和资格筛选；向量候选只复用选卡与扩散，不参与字面扫描。 */
+export function prepareSparkRecall({
   scopeId,
   userText,
   sparks,
@@ -219,26 +229,17 @@ export function matchSparks({
     fail("INVALID_INPUT", `sparks must be an array, got ${describe(sparks)}`);
   }
   const seen = requireSeenKeys(seenKeys);
-  const text = resolveUserText(userText);
-
-  const emptyResult = { scopeId, sessionId, contextEpoch, seeds: [], related: [], anchors: [], literalHitIds: [] };
-  if (text === null || text.length === 0) {
-    return emptyResult;
-  }
-
+  const text = resolveUserText(userText) ?? "";
+  const blocks = bodyBlocks(text);
   const textLower = text.normalize("NFC").toLowerCase();
+  const blocksLower = blocks.map(block => block === text ? textLower : block.normalize("NFC").toLowerCase());
 
   // 资格筛选 + 直接命中候选（0 跳）。
-  const eligible = sparks.filter((card) => isEligible(card, scopeId));
+  const eligible = text ? sparks.filter((card) => isEligible(card, scopeId)) : [];
   const hits = [];
   for (const card of eligible) {
-    const hit = longestHit(card, textLower);
-    if (hit) {
-      hits.push({ card, trigger: hit.trigger, matchLen: hit.len });
-    }
-  }
-  if (hits.length === 0) {
-    return emptyResult;
+    const hit = bestHit(card, textLower, blocksLower);
+    if (hit) hits.push(hit);
   }
 
   // key 是否已 seen：按当前 revision 构造键整体比较；换 revision 即视为
@@ -247,16 +248,38 @@ export function matchSparks({
     scopeId, sessionId, contextEpoch,
     sparkId: card.id, revision: card.revision,
   }));
-  const hasRevision = (card) => Number.isInteger(card.revision) && card.revision >= 0;
+  // 全量诊断包含已冷却及被种子、锚点上限截断的真实命中，按 id 稳定输出。
+  const literal = {
+    scopeId, sessionId, contextEpoch,
+    ...selectHits({ hits, eligible, isSeen, seedCap, relatedCap }),
+    literalHitIds: hits.map(({ card }) => card.id).sort(),
+  };
+  const freeSlots = seedCap - literal.seeds.length;
+  function selectVectors(cards, takenIds) {
+    // 相似度决定入围，入围后按 id 排列。无字面触发词，不能把查询写进投递元数据。
+    return selectHits({
+      hits: cards.map(card => ({ card, trigger: null, matchLen: 0, inBody: false })),
+      eligible, isSeen, seedCap: freeSlots, relatedCap: relatedCap - literal.related.length, takenIds,
+    });
+  }
+  return { literal, blocks, eligible, isSeen, freeSlots, selectVectors };
+}
 
+function selectHits({ hits, eligible, isSeen, seedCap, relatedCap, takenIds }) {
+  if (!hits.length) return { seeds: [], related: [], anchors: [] };
+  const hasRevision = (card) => Number.isInteger(card.revision) && card.revision >= 0;
   const hitsWithRevision = hits.filter(({ card }) => hasRevision(card));
 
   // 先过滤 seen，再截取种子：已 seen 的直接命中只作为锚点，不占种子名额，
   // 因此前三张已冷却不会阻止第四张未 seen 种子入选。
-  const unseenHits = hitsWithRevision.filter(({ card }) => !isSeen(card));
-  const seenHits = hitsWithRevision.filter(({ card }) => isSeen(card));
-  unseenHits.sort(byLongestTriggerThenId);
-  seenHits.sort(byLongestTriggerThenId);
+  const unseenHits = [];
+  const seenHits = [];
+  for (const hit of hitsWithRevision) {
+    if (isSeen(hit.card)) seenHits.push(hit);
+    else unseenHits.push(hit);
+  }
+  unseenHits.sort(byPriority);
+  seenHits.sort(byPriority);
 
   const seeds = unseenHits.slice(0, seedCap).map(({ card, trigger }) => ({
     id: card.id, revision: card.revision, spark: card, trigger,
@@ -264,11 +287,12 @@ export function matchSparks({
   const anchors = seenHits.slice(0, MAX_ANCHORS).map(({ card, trigger }) => ({
     id: card.id, revision: card.revision, spark: card, trigger,
   }));
+  if (!relatedCap || (!seeds.length && !anchors.length)) return { seeds, related: [], anchors };
 
   // 1 跳扩散：种子 + 锚点，只扩散一次；显式 links 优先于 entity 共现。
   // 候选先全部收集去重，再按稳定键排序后截取 —— 选择与传入 sparks[] 及
   // 触发词的枚举顺序无关（评审 H3）。
-  const taken = new Set();
+  const taken = new Set(takenIds);
   for (const item of [...seeds, ...anchors]) taken.add(item.id);
   const expanders = [...seeds, ...anchors];
 
@@ -328,13 +352,5 @@ export function matchSparks({
     .slice(0, relatedCap)
     .map(({ card, via }) => ({ id: card.id, revision: card.revision, spark: card, via }));
 
-  // 0.5-4D（评审 R1）：全量字面命中 id——含被 seedCap/MAX_ANCHORS 截断的种子与
-  // 锚点候选（slice 之外的命中原来直接丢弃，投递诊断会把它们误归因为
-  // literal_miss「没识别出来」，实际是「命中但没进槽」）。只加字段不改任何
-  // 既有字段与判定；按 id 码点序稳定输出。召回合并层经 { ...literal } 展开
-  // 原样透传，投递诊断（diagnostics.mjs buildRoundRecord）消费。
-  const literalHitIds = hits
-    .map(({ card }) => card.id)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return { scopeId, sessionId, contextEpoch, seeds, related, anchors, literalHitIds };
+  return { seeds, related, anchors };
 }
