@@ -8,12 +8,23 @@ import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lockBusy } from './errors.mjs';
 import { sleep, writeFileSynced } from './fsutil.mjs';
+import { resolveWithLinks, comparableRoot } from './path-canon.mjs';
 
 const als = new AsyncLocalStorage();
 const procState = new Map();
 const LOCK_NAME = '.shiori-lock';
 const GUARD_NAME = '.shiori-lock.guard';
 const transientRemoval = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+// 0.7-03：锁身份走 path-canon 归一化（Windows 大小写 / Junction / 尾分隔符）。
+// 锁文件与 guard 仍落在解析后的物理 root 上，所以不同 stateRoot / 路径别名 / 独立
+// 进程指向同一物理库时共享同一把锁；进程内队列与重入键用 comparableRoot 比较。
+function canonicalLockRoot(root) {
+  if (typeof root !== 'string' || root.length === 0) return { ioRoot: root, key: root };
+  // 不可解析的链接/IO 错误必须向上传播（fail-closed），绝不回退到字面路径另开一把锁。
+  const resolved = resolveWithLinks(root);
+  return { ioRoot: resolved, key: comparableRoot(resolved) };
+}
 
 function busy(root, phase, reason, cause) {
   const err = lockBusy(reason, {
@@ -194,22 +205,24 @@ async function release(root, token, timeoutMs, retryMs) {
 }
 
 export async function withLock(rootReal, opts, fn) {
+  const lockRoot = canonicalLockRoot(rootReal);
+  const ioRoot = lockRoot.ioRoot;
   const ctx = als.getStore();
-  if (ctx?.active && ctx.root === rootReal) return fn();
+  if (ctx?.active && ctx.key === lockRoot.key) return fn();
   const timeoutMs = opts?.timeoutMs ?? 10_000;
   const retryMs = opts?.retryMs ?? 50;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || !Number.isFinite(retryMs) || retryMs <= 0) {
     throw new TypeError('Invalid lock timeout/retry options');
   }
-  let st = procState.get(rootReal);
-  if (!st) { st = { queueTail: Promise.resolve() }; procState.set(rootReal, st); }
+  let st = procState.get(lockRoot.key);
+  if (!st) { st = { queueTail: Promise.resolve() }; procState.set(lockRoot.key, st); }
   const turn = st.queueTail;
   let releaseQueue;
   st.queueTail = new Promise(resolve => { releaseQueue = resolve; });
   await turn;
   const token = randomBytes(16).toString('hex');
   let acquired = false, failed = false, primary, result;
-  const owner = { root: rootReal, token, active: true };
+  const owner = { root: lockRoot.key, key: lockRoot.key, ioRoot, token, active: true };
   // F7：payload 恒带 owner（pid + acquiredAt 由锁自身注入，不接受调用方覆盖；
   // host / app / workspace / instance 为可选展示信息，调用方 opts.owner 传入，
   // 畸形字段清洗后不出现）。旧 payload（v0.1.0 无 owner）的读取方按 top-level
@@ -221,7 +234,7 @@ export async function withLock(rootReal, opts, fn) {
   const ownerInfo = sanitizeOwner(opts?.owner);
   if (ownerInfo) Object.assign(payload.owner, ownerInfo);
   try {
-    await acquire(rootReal, payload, Date.now() + timeoutMs, retryMs);
+    await acquire(ioRoot, payload, Date.now() + timeoutMs, retryMs);
     acquired = true;
     try { result = await als.run(owner, fn); } catch (err) { failed = true; primary = err; }
   } catch (err) { failed = true; primary = err; }
@@ -229,7 +242,7 @@ export async function withLock(rootReal, opts, fn) {
     // Async descendants from a completed fn must not inherit stale reentrancy authority.
     owner.active = false;
     try {
-      if (acquired) await release(rootReal, token, timeoutMs, retryMs);
+      if (acquired) await release(ioRoot, token, timeoutMs, retryMs);
     } catch (cleanup) { primary = failed ? withCleanupError(primary, cleanup) : cleanup; failed = true; }
     finally { releaseQueue(); }
   }
@@ -239,7 +252,7 @@ export async function withLock(rootReal, opts, fn) {
 
 export function holdsLock(rootReal) {
   const ctx = als.getStore();
-  return !!(ctx?.active && ctx.root === rootReal);
+  return !!(ctx?.active && ctx.key === canonicalLockRoot(rootReal).key);
 }
 
 // F7 只读探针：读一次锁文件，报告当前持有者。不取 guard、不重试、不获取锁、
@@ -253,6 +266,7 @@ export function holdsLock(rootReal) {
 // top-level 字段回退拼出），owner.host 与 owner.app/workspace/instance 仅在
 // payload 带有合法 owner 字段时出现（鸭子类型，缺失即回退 PID 展示）。
 export async function inspectExternalHolder(rootReal) {
+  rootReal = canonicalLockRoot(rootReal).ioRoot;
   const lockPath = path.join(rootReal, LOCK_NAME);
   let stat;
   try { stat = await fsp.lstat(lockPath); }

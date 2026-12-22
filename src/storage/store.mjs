@@ -25,11 +25,12 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 
 import {
-  invalidInput, revisionConflict, budgetRejected, invalidState, notFound, wrapIoError,
+  StorageError, invalidInput, revisionConflict, budgetRejected, invalidState, notFound, wrapIoError, lockBusy,
 } from './errors.mjs';
 import {
   sha256Buffer, readFileOrNull, hashFileOrNull, writeFileSynced,
   atomicReplace, fsyncDirBestEffort, isCanonicalIso, isIsoDateOrTimestamp,
+  sleep, stableStringify,
 } from './fsutil.mjs';
 import {
   validateKey, validateScopeId, validateOperationId,
@@ -37,6 +38,9 @@ import {
   groupsFilePath,
 } from './paths.mjs';
 import { withLock } from './lockfile.mjs';
+import {
+  createTxCoordinator, openTxCoordinator, recoveryIncompleteError, receiptFromJournal,
+} from './tx-coordinator.mjs';
 import { serializeTopicFile, parseTopicFile, patchTopicIndex } from './frontmatter.mjs';
 import {
   computePayloadHash, readJournal, saveJournal, listJournals, newJournal,
@@ -53,12 +57,16 @@ import {
   assertGroupsExist, GROUPS_VERSION, validateGroupsData, serializeGroupsFile, parseGroupsFile,
 } from '../core/groups.mjs';
 import { buildIndexProjection } from '../core/index-projection.mjs';
-import { readGroups } from './groups.mjs';
 // 0.5 批次 2 A 线：retention/archiveOrigin 枚举与默认值以 core/topics.mjs 为唯一
 // 权威（storage → core 单向依赖，与 groups 同向；frontmatter.mjs 已同款引用）。
 import { RETENTION_VALUES, ARCHIVE_ORIGIN_VALUES } from '../core/topics.mjs';
 
-const FAULT_POINTS = new Set(['prepare', 'backup', 'first-rename', 'renames', 'marker']);
+// 旧断点（prepare/backup/first-rename/renames/marker）保持兼容；
+// 0.7-03 增补 generation（代次更新后）、committed（完成记录/回执落盘后）、before-receipt（返回回执前）。
+const FAULT_POINTS = new Set([
+  'prepare', 'backup', 'first-rename', 'renames', 'marker',
+  'generation', 'committed', 'before-receipt',
+]);
 
 function creationFields(meta) {
   return Object.fromEntries(['createdIn', 'createdOn', 'createdByHost']
@@ -77,6 +85,7 @@ function isHex64(v) {
 export async function createFileStore({
   root, activeScopeId, policy, renderL1, config,
   lockTimeoutMs = 10_000, retryMs = 50, faultAfter = null,
+  stateRoot = null, txCoordinator = null, beforeCommit = null,
 }) {
   if (typeof root !== 'string' || root.trim() === '') {
     throw invalidInput('root 必须显式提供（无隐式 home 默认值）');
@@ -95,9 +104,17 @@ export async function createFileStore({
   if (faultAfter !== null && !FAULT_POINTS.has(faultAfter)) {
     throw invalidInput(`faultAfter 只支持 ${[...FAULT_POINTS].join('/')}`, { faultAfter });
   }
+  if (beforeCommit !== null && typeof beforeCommit !== 'function') {
+    throw invalidInput('beforeCommit 必须注入为函数（或 null）');
+  }
+  if (stateRoot !== null && (typeof stateRoot !== 'string' || stateRoot.length === 0)) {
+    throw invalidInput('stateRoot 显式提供时必须是非空路径字符串；不参与数据锁归属');
+  }
 
   await fsp.mkdir(root, { recursive: true });
-  const rootReal = await fsp.realpath(path.resolve(root));
+  // 物理根经 path-canon 归一（Windows 大小写 / Junction / 尾分隔符）；协调目录与锁
+  // 只认这个物理 dataRoot，绝不按各宿主自己的 stateRoot 分裂成两套。
+  const rootReal = createTxCoordinator({ root }).rootReal;
 
   // R4：任何创建/读写之前，先验证已存在的管理路径没有越根 symlink/junction。
   // scopes/<active>、topics、journal、state、staging 都可能被预先植入链接。
@@ -150,9 +167,20 @@ export async function createFileStore({
     assertRealInsideRoot(rootReal, real);
   }
 
+  let coordinator = txCoordinator;
+  if (coordinator === null || coordinator === undefined) {
+    coordinator = await openTxCoordinator({ rootReal, beforeCommit });
+  } else {
+    if (typeof coordinator !== 'object' || typeof coordinator.readState !== 'function') {
+      throw invalidInput('txCoordinator 注入对象必须提供 readState 等协调接口');
+    }
+    if (typeof coordinator.ensureInitialized === 'function') await coordinator.ensureInitialized();
+  }
+
   return new FileStore({
     rootReal, activeScopeId, policy, renderL1, config,
     lockTimeoutMs, retryMs, faultAfter, dirs,
+    stateRoot, coordinator, beforeCommit,
   });
 }
 
@@ -173,8 +201,12 @@ function validateConfigShape(config) {
 }
 
 class FileStore {
-  constructor({ rootReal, activeScopeId, policy, renderL1, config, lockTimeoutMs, retryMs, faultAfter, dirs }) {
+  constructor({ rootReal, activeScopeId, policy, renderL1, config, lockTimeoutMs, retryMs, faultAfter, dirs, stateRoot, coordinator, beforeCommit }) {
     this.rootReal = rootReal;
+    this.stateRoot = stateRoot;
+    this.coordinator = coordinator;
+    this.txCoordinator = coordinator;
+    this.beforeCommit = beforeCommit;
     this.activeScopeId = activeScopeId;
     this.policy = policy;
     this.renderL1 = renderL1;
@@ -209,6 +241,105 @@ class FileStore {
 
   withLock(fn) {
     return withLock(this.rootReal, { timeoutMs: this.lockTimeoutMs, retryMs: this.retryMs }, fn);
+  }
+
+  /**
+   * 无锁乐观读：读取本身不获取跨进程锁，只观察协调状态 seq。写方在修改任何正文前
+   * 进入 committing/recovering 并推进 seq，结束后回 idle 再推进；读方发现 seq 或状态
+   * 变化即重试，因此拿到的 core/topics/groups/generation 属于同一完整代。
+   * 只读路径永不取恢复锁、永不调用 recover()；遇到非稳定协调状态只等待写方回 idle，超时抛 LOCK_BUSY。
+   */
+  async #withReadView(fn) {
+    const deadline = Date.now() + Math.max(this.lockTimeoutMs, 1);
+    const hasMarker = async () => (typeof this.coordinator.hasRecoveryMarker === 'function'
+      ? await this.coordinator.hasRecoveryMarker() : false);
+    for (;;) {
+      const st = await this.coordinator.readState();
+      const marker = await hasMarker();
+      if (st.status === 'idle' && !marker) {
+        let result;
+        try {
+          result = await fn(st);
+        } catch (err) {
+          const after = await this.coordinator.readState().catch(() => null);
+          if (after && (after.seq !== st.seq || after.status !== 'idle')) {
+            if (Date.now() >= deadline) {
+              throw lockBusy('并发提交期间读取重试超时（读取未持有写锁）', { phase: 'read-retry' });
+            }
+            continue;
+          }
+          throw err;
+        }
+        const after = await this.coordinator.readState();
+        if (after.status === 'idle' && after.seq === st.seq) return result;
+        if (Date.now() >= deadline) {
+          throw lockBusy('并发提交期间读取重试超时（读取未持有写锁）', { phase: 'read-retry', seqBefore: st.seq, seqAfter: after.seq });
+        }
+        continue;
+      }
+      // 恢复未完成的稳定终态，或 idle + 持久恢复标记（外部标记/异常残留）：写方一律被阻止。
+      // 读方只按同一 seq 乐观读当前磁盘视图，绝不隐式调用 recover() 或清除标记。
+      if (st.status === 'recovery-incomplete' || (st.status === 'idle' && marker)) {
+        let result;
+        try {
+          result = await fn(st);
+        } catch (err) {
+          const after = await this.coordinator.readState().catch(() => null);
+          if (after && (after.seq !== st.seq || after.status !== st.status)) {
+            if (Date.now() >= deadline) {
+              throw lockBusy('恢复状态变化期间读取重试超时（读取未持有写锁）', { phase: 'read-retry', stateStatus: st.status });
+            }
+            continue;
+          }
+          throw err;
+        }
+        const after = await this.coordinator.readState();
+        if (after.status === st.status && after.seq === st.seq) return result;
+        if (Date.now() >= deadline) {
+          throw lockBusy('恢复状态变化期间读取重试超时（读取未持有写锁）', {
+            phase: 'read-retry', stateStatus: st.status, seqBefore: st.seq, seqAfter: after.seq,
+          });
+        }
+        continue;
+      }
+      if (marker) {
+        // 标记在场但状态非稳定终态：恢复未完成只能显式 recover() 处理，只读路径不得清标记。
+        if (Date.now() >= deadline) {
+          throw lockBusy('恢复未完成且带恢复标记，读取等待超时（不隐式清理标记）', {
+            phase: 'read-wait', stateStatus: st.status, seq: st.seq, operationId: st.operationId ?? null, recoveryIncomplete: true,
+          });
+        }
+        await sleep(this.retryMs);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw lockBusy('协调器尚未空闲，读取等待超时（读取未持有写锁）', {
+          phase: 'read-wait', stateStatus: st.status, seq: st.seq, operationId: st.operationId ?? null,
+        });
+      }
+      // 提交/恢复持锁的极短窗口：只读路径绝不调用 recover()（不取锁、不改协调态、不清标记），
+      // 仅等待写方回到 idle/recovery-incomplete 后由上方分支按乐观 seq 读取。
+      await sleep(this.retryMs);
+    }
+  }
+
+  /** 只读代次（不修复/不写盘），供无锁读取路径使用。 */
+  async #readGenerationReadOnly() {
+    const raw = await readFileOrNull(this.pointerFile());
+    if (raw !== null) {
+      try {
+        const p = JSON.parse(raw.toString('utf8'));
+        if (Number.isInteger(p.generation) && p.generation >= 0) return p.generation;
+      } catch { /* 推导 */ }
+    }
+    const journals = await listJournals(this.rootReal);
+    let max = 0;
+    for (const j of journals) {
+      if (!j.corrupted && j.phase === 'committed' && Number.isInteger(j.generationAfter)) {
+        max = Math.max(max, j.generationAfter);
+      }
+    }
+    return max;
   }
 
   // ---------- 读取 ----------
@@ -345,16 +476,14 @@ class FileStore {
   }
 
   async readCore() {
-    return this.withLock(async () => {
-      await this.#reconcileLocked();
+    return this.#withReadView(async () => {
       const { core } = await this.#effectiveView();
       return { text: core.text, revision: core.revision, scopeId: core.scopeId };
     });
   }
 
   async listTopics() {
-    return this.withLock(async () => {
-      await this.#reconcileLocked();
+    return this.#withReadView(async () => {
       const { topics } = await this.#effectiveView();
       return topics;
     });
@@ -362,8 +491,7 @@ class FileStore {
 
   async readTopic(key) {
     validateKey(key);
-    return this.withLock(async () => {
-      await this.#reconcileLocked();
+    return this.#withReadView(async () => {
       for (const scopeId of this.activeScopeId === 'global' ? ['global'] : [this.activeScopeId, 'global']) {
         const file = this.topicFile(scopeId, key);
         await assertNoEscapeViaSymlink(this.rootReal, file);
@@ -410,20 +538,20 @@ class FileStore {
     });
   }
 
+  // 读组清单不取跨进程锁（与无锁读取同一栅栏）：groups.json 本身是原子替换的单文件，
+  // 多文件一致性由协调器 state.seq 保证。写路径仍在 store lock 内调用本方法。
   async #groupsLocked() {
-    try {
-      const { revision, data } = await readGroups({ dataRoot: this.rootReal, scopeId: this.activeScopeId });
-      return { groups: data.groups, groupsRevision: revision };
-    } catch (error) {
-      if (error.code !== 'NOT_FOUND') throw error;
-      return { groups: [], groupsRevision: null };
-    }
+    const file = groupsFilePath(this.rootReal, this.activeScopeId);
+    await assertNoEscapeViaSymlink(this.rootReal, file);
+    const raw = await readFileOrNull(file);
+    if (raw === null) return { groups: [], groupsRevision: null };
+    const data = parseGroupsFile(raw, `groups.json(${this.activeScopeId})`);
+    return { groups: data.groups, groupsRevision: sha256Buffer(raw) };
   }
 
   async snapshot({ includeGroups = false } = {}) {
-    return this.withLock(async () => {
-      await this.#reconcileLocked();
-      const generation = await this.#readGenerationLocked();
+    return this.#withReadView(async () => {
+      const generation = await this.#readGenerationReadOnly();
       const { core, topics } = await this.#effectiveView();
       return {
         generation,
@@ -435,26 +563,25 @@ class FileStore {
   }
 
   async legacyReport() {
-    return this.withLock(async () => {
-      await this.#reconcileLocked();
+    return this.#withReadView(async () => {
       await this.#effectiveView();
       return { shadow: this.lastScan.shadow, legacy: this.lastScan.legacy };
     });
   }
 
   async diagnostics() {
-    const generation = await this.withLock(async () => {
-      await this.#reconcileLocked();
-      return this.#readGenerationLocked();
-    });
+    const generation = await this.#readGenerationReadOnly();
     const journals = await listJournals(this.rootReal);
+    const state = await this.coordinator.readState();
     return {
       root: this.rootReal,
       activeScopeId: this.activeScopeId,
+      stateRoot: this.stateRoot,
       generation,
       journalCount: journals.length,
       lastScan: this.lastScan,
       faultAfter: this.faultAfter,
+      coordinator: { status: state.status, seq: state.seq, operationId: state.operationId ?? null },
     };
   }
 
@@ -506,94 +633,75 @@ class FileStore {
     });
   }
 
-  async commit({ operationId, expectedGeneration, changes, groups, approvalDigest, approvedAt }, checkIndex) {
-    validateOperationId(operationId);
-    if (approvedAt !== undefined && (!isCanonicalIso(approvedAt) || !isHex64(approvalDigest))) {
-      throw invalidInput('invalid approval metadata');
-    }
-    if (expectedGeneration !== undefined && expectedGeneration !== null
-        && (!Number.isInteger(expectedGeneration) || expectedGeneration < 0)) {
-      throw invalidInput('expectedGeneration 必须是非负整数、null 或 undefined', { expectedGeneration });
-    }
-    if (!Array.isArray(changes) || (changes.length === 0 && groups === undefined)) {
-      throw invalidInput('changes 必须是非空数组');
-    }
-    // P2#12b（0.5-1A）删组单事务：groups 变更（组清单全量替换，含删组）作为本
-    // 提交的一个条目，与 core/topic 变更走同一 journal/staging/备份/原子替换/
-    // 崩溃恢复路径——成员重挂与组条目删除要么一起生效、要么整体不生效，不存在
-    // 「迁移已提交、删组失败」的半迁移状态。形状校验在此完成（service 层只透传）；
-    // CAS 与并发复核在锁内做（下方 groupsEntry 构建处）。
-    let groupsRequest = null;
-    if (groups !== undefined) {
-      if (groups === null || typeof groups !== 'object' || Array.isArray(groups)) {
-        throw invalidInput('groups 变更必须是对象 {expectedRevision, groups}', { got: typeof groups });
-      }
-      if (!('expectedRevision' in groups)) {
-        throw invalidInput('groups.expectedRevision 必须显式提供（groups.json 不存在为 null）');
-      }
-      if (groups.expectedRevision !== null && !isHex64(groups.expectedRevision)) {
-        throw invalidInput('groups.expectedRevision 必须是 null 或 64 位 hex sha256', {
-          got: groups.expectedRevision,
-        });
-      }
-      groupsRequest = {
-        expectedRevision: groups.expectedRevision,
-        // 形状校验（复用 core 纯逻辑，与 writeGroups 同口径）；锁内构建条目时
-        // serializeGroupsFile 会再验一次，两处同一实现。
-        data: validateGroupsData({ version: GROUPS_VERSION, groups: groups.groups }, 'groups.json(待写入)'),
-      };
-    }
-    // R1：payload 身份包含可信 activeScopeId——同 root 不同 scope 的相同请求
-    // 是不同操作，不得命中彼此的幂等结果。
-    // groups 变更属于操作身份：同 operationId 重放必须逐字段重复原 groups 载荷，
-    // 否则视为不同 payload 拒绝（防「换清单重放」命中旧幂等结果）。
-    const payloadHash = computePayloadHash({
+  #viewFingerprint(generation, view, prior) {
+    const topics = view.topics.map((t) => ({ key: t.key, scopeId: t.scopeId, revision: t.revision }))
+      .sort((a, b) => (a.key === b.key ? (a.scopeId < b.scopeId ? -1 : a.scopeId > b.scopeId ? 1 : 0) : (a.key < b.key ? -1 : 1)));
+    return sha256Buffer(stableStringify({
       scopeId: this.activeScopeId,
-      expectedGeneration,
-      ...(approvalDigest !== undefined ? { approvalDigest } : {}),
-      changes: groupsRequest !== null
-        ? [...changes, { kind: 'groups', expectedRevision: groupsRequest.expectedRevision, groups: groupsRequest.data.groups }]
-        : changes,
-    });
+      generation,
+      core: { scopeId: view.core.scopeId, revision: view.core.revision },
+      topics,
+      groupsRevision: prior.groupsRevision ?? null,
+    }));
+  }
 
-    return this.withLock(async () => {
-      const recoverReport = await this.#reconcileLocked();
-
-      // R3：损坏/无法校验的 journal = 状态不明确，开放写入前显式阻塞
-      const blocked = recoverReport.operations.filter((op) => String(op.action).startsWith('blocked-'));
-      if (blocked.length > 0) {
-        throw invalidState('存在损坏或无法校验的 journal，提交被阻止（状态不明确时不得无提示开放写入）', {
-          blocked,
-          hint: '人工核验磁盘状态后修复或移除对应 journal 文件，再重试',
-        });
+  async #runBeforeCommit(hooks, ctx) {
+    const ordered = Array.isArray(hooks) ? hooks : [hooks];
+    for (const hook of ordered) {
+      if (typeof hook !== 'function') continue;
+      const result = await hook(ctx);
+      if (result === false || (result && typeof result === 'object' && result.allowed === false)) {
+        const code = result && typeof result.code === 'string' && result.code.length > 0
+          ? result.code : 'TX_BEFORE_COMMIT_REJECTED';
+        const message = result && typeof result.reason === 'string' && result.reason.length > 0
+          ? result.reason : 'beforeCommit 复核拒绝提交（未写入任何正文/日志）';
+        const extra = result && result.details && typeof result.details === 'object' ? result.details : {};
+        throw new StorageError(code, message, { phase: 'before-commit', operationId: ctx.operationId, ...extra });
       }
+    }
+  }
 
-      // 幂等：同 operationId 已有 journal
-      const existing = await readJournal(this.rootReal, operationId);
-      if (existing && !existing.corrupted) {
-        if (existing.payloadHash !== payloadHash) {
-          throw revisionConflict(
-            `operationId "${operationId}" 已被不同 payload 使用（重放必须逐字段重复原调用；作用域也参与操作身份）`,
-            { operationId, recordedPhase: existing.phase, recordedScopeId: existing.scopeId ?? null },
-          );
-        }
-        if (existing.phase === 'committed') {
-          return existing.result;
-        }
-        // aborted：允许同 payload 全新尝试（journal 将被覆盖重写）
-      }
+  #beforeCommitContext({ hookPhase, operationId, expectedGeneration, generation, payloadHash, changes, approvalDigest, approvedAt, entries, existing, journal }) {
+    return {
+      phase: hookPhase,
+      replay: hookPhase === 'replay',
+      operationId,
+      scopeId: this.activeScopeId,
+      rootReal: this.rootReal,
+      stateRoot: this.stateRoot,
+      expectedGeneration: expectedGeneration ?? null,
+      currentGeneration: generation,
+      gatingGeneration: generation,
+      payloadHash,
+      changes,
+      approvalDigest: approvalDigest ?? null,
+      approvedAt: approvedAt ?? null,
+      entries: entries.map((e) => ({
+        index: e.index, kind: e.kind, key: e.key ?? null, file: e.file,
+        beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
+      })),
+      existing: existing ? {
+        operationId: existing.operationId, phase: existing.phase, payloadHash: existing.payloadHash,
+        generationBefore: existing.generationBefore ?? null, generationAfter: existing.generationAfter ?? null,
+        result: existing.result ?? null,
+      } : null,
+      journal: journal ? { operationId: journal.operationId, generationBefore: journal.generationBefore, generationAfter: journal.generationAfter } : null,
+    };
+  }
 
-      const generation = await this.#readGenerationLocked();
-      if (expectedGeneration !== undefined && expectedGeneration !== null
-          && expectedGeneration !== generation) {
+  /**
+   * 锁外准备：在无锁乐观读视图里完成 CAS/格式/组/渲染/预算（policy/render/checkIndex 可慢、可思考）。
+   * 不写任何盘；真正落盘在短锁内再次复核代次、指纹与 CAS 后执行。
+   */
+  async #prepareCommit({ operationId, expectedGeneration, changes, groupsRequest, payloadHash, approvalDigest, approvedAt, checkIndex }) {
+    const base = await this.#withReadView(async () => {
+      const generation = await this.#readGenerationReadOnly();
+      if (expectedGeneration !== undefined && expectedGeneration !== null && expectedGeneration !== generation) {
         throw revisionConflict('generation 已前进（expectedGeneration 与当前不一致）', {
           expectedGeneration, currentGeneration: generation,
         });
       }
-
-      // ---- 解析每个 change 为计划条目（CAS 校验）----
       const seenTargets = new Set();
-      /** @type {{change,index,kind,key?,file,buffer,beforeRevision,afterRevision,stagingFile,backupFile}[]} */
       const entries = [];
       let coreChangeCount = 0;
       for (let i = 0; i < changes.length; i += 1) {
@@ -608,9 +716,7 @@ class FileStore {
           throw invalidInput(`changes[${i}].kind 只支持 "core" | "topic"`, { kind: change.kind });
         }
         if (change.kind === 'core') coreChangeCount += 1;
-        if (coreChangeCount > 1) {
-          throw invalidInput('一次提交最多一个 core 变更');
-        }
+        if (coreChangeCount > 1) throw invalidInput('一次提交最多一个 core 变更');
         if (!('expectedRevision' in change)) {
           throw invalidInput(`changes[${i}].expectedRevision 必须显式提供（新文件为 null）`);
         }
@@ -618,19 +724,14 @@ class FileStore {
         if (exp !== null && !isHex64(exp)) {
           throw invalidInput(`changes[${i}].expectedRevision 必须是 null 或 64 位 hex`, { got: exp });
         }
-
-        let file; let buffer; let key = undefined;
+        let file; let buffer; let key;
         if (change.kind === 'core') {
-          if (typeof change.text !== 'string') {
-            throw invalidInput(`changes[${i}].text（core 正文）必须是字符串`);
-          }
+          if (typeof change.text !== 'string') throw invalidInput(`changes[${i}].text（core 正文）必须是字符串`);
           assertEncodableUtf8(change.text, `changes[${i}].text`);
           file = this.coreFile(this.activeScopeId);
           buffer = Buffer.from(change.text, 'utf8');
         } else {
-          if (typeof change.key !== 'string') {
-            throw invalidInput(`changes[${i}].key（topic）必须是字符串`);
-          }
+          if (typeof change.key !== 'string') throw invalidInput(`changes[${i}].key（topic）必须是字符串`);
           key = validateKey(change.key);
           file = this.topicFile(this.activeScopeId, key);
           if (change.indexPatch === undefined) buffer = this.#buildTopicBuffer(i, key, change);
@@ -639,26 +740,16 @@ class FileStore {
           }
         }
         const targetId = `${change.kind}:${key ?? ''}`;
-        if (seenTargets.has(targetId)) {
-          throw invalidInput(`changes[${i}] 与同批其他变更重复（${targetId}）`);
-        }
+        if (seenTargets.has(targetId)) throw invalidInput(`changes[${i}] 与同批其他变更重复（${targetId}）`);
         seenTargets.add(targetId);
         await assertNoEscapeViaSymlink(this.rootReal, file);
-        // 大小写别名碰撞先于 CAS 判定：Windows stat 会把 'ABC.md' 解析到已有
-        // 'abc.md'，若先做 CAS 会误报 REVISION_CONFLICT 而非明确的碰撞（R9）
-        if (change.kind === 'topic') {
-          await assertNoCaseCollision(path.dirname(file), path.basename(file));
-        }
+        if (change.kind === 'topic') await assertNoCaseCollision(path.dirname(file), path.basename(file));
         const current = await hashFileOrNull(file);
         if (current === null && exp !== null) {
-          throw revisionConflict(`目标文件不存在但 expectedRevision 非 null`, {
-            file, expectedRevision: exp, actualRevision: null,
-          });
+          throw revisionConflict('目标文件不存在但 expectedRevision 非 null', { file, expectedRevision: exp, actualRevision: null });
         }
         if (current !== null && exp === null) {
-          throw revisionConflict('目标文件已存在但 expectedRevision 为 null（已有文件必须提供哈希）', {
-            file, actualRevision: current,
-          });
+          throw revisionConflict('目标文件已存在但 expectedRevision 为 null（已有文件必须提供哈希）', { file, actualRevision: current });
         }
         if (current !== null && exp !== null && current !== exp) {
           throw revisionConflict('revision CAS 失败：磁盘内容与期望哈希不一致（含手改检测）', {
@@ -678,8 +769,6 @@ class FileStore {
         });
       }
 
-      // ---- P2#12b：groups 变更条目（CAS 在锁内；与 core/topic 同一 entries 管线）----
-      // 条目进入同一 staging/备份/journal/逐文件 rename/崩溃恢复路径，绝不旁路写盘。
       let groupsEntry = null;
       if (groupsRequest !== null) {
         const file = groupsFilePath(this.rootReal, this.activeScopeId);
@@ -691,217 +780,356 @@ class FileStore {
             file, expectedRevision: groupsRequest.expectedRevision, actualRevision: current,
           });
         }
-        // before 清单用于「被删组」集合计算（候选复核用）；文件缺失视为空清单。
         const beforeData = raw === null
           ? { version: GROUPS_VERSION, groups: [] }
           : parseGroupsFile(raw, `groups.json(${this.activeScopeId})`);
         const buffer = serializeGroupsFile(groupsRequest.data);
         groupsEntry = {
-          change: { kind: 'groups' },
-          index: entries.length,
-          kind: 'groups',
-          key: undefined,
-          file,
-          buffer,
-          beforeGroups: beforeData.groups,
-          afterGroups: groupsRequest.data.groups,
-          beforeRevision: current,
-          afterRevision: sha256Buffer(buffer),
+          change: { kind: 'groups' }, index: entries.length, kind: 'groups', key: undefined, file, buffer,
+          beforeGroups: beforeData.groups, afterGroups: groupsRequest.data.groups,
+          beforeRevision: current, afterRevision: sha256Buffer(buffer),
           stagingFile: joinUnder(this.rootReal, 'staging', operationId, `after-${entries.length}.bin`),
           backupFile: joinUnder(this.rootReal, 'staging', operationId, `backup-${entries.length}.bin`),
         };
         entries.push(groupsEntry);
       }
-
-      // ---- S3 分组：本批写入携带的 group 必须已建组（组清单校验在预算评估前）----
-      // P2#12b：本事务自带组清单变更时，按「提交后」的清单校验——迁移改挂只引用
-      // 存活组，引用被删组在提交前即拒。
       const prior = groupsEntry
         ? { groups: groupsEntry.beforeGroups, groupsRevision: groupsEntry.beforeRevision }
         : await this.#groupsLocked();
-      const beforeGroups = prior.groups;
-      const afterGroups = groupsEntry?.afterGroups ?? beforeGroups;
-      // 在幂等命中之后、组引用校验之前复核审批快照。手工移除目标组也返回版本冲突。
       const view = await this.#effectiveView();
-      if (checkIndex) checkIndex({ ...view, ...prior, generation });
-      this.#assertCommitGroupsExist(entries, { version: GROUPS_VERSION, groups: afterGroups });
+      const fingerprint = this.#viewFingerprint(generation, view, prior);
+      return { generation, entries, groupsEntry, prior, view, fingerprint };
+    });
 
-      // ---- 预算：完整可见快照经注入渲染器生成 current/candidate 文本 ----
-      const currentRendered = buildIndexProjection({
-        activeScopeId: this.activeScopeId, coreText: view.core.text, topics: view.topics, groups: beforeGroups,
-      }, this.renderL1);
-      if (!currentRendered || typeof currentRendered.text !== 'string') {
-        throw invalidInput('renderL1 必须返回 {text,chars,bytes,indexText}');
+    const { generation, entries, groupsEntry, prior, view, fingerprint } = base;
+    const beforeGroups = prior.groups;
+    const afterGroups = groupsEntry?.afterGroups ?? beforeGroups;
+    if (checkIndex) checkIndex({ ...view, ...prior, generation });
+    this.#assertCommitGroupsExist(entries, { version: GROUPS_VERSION, groups: afterGroups });
+
+    const currentRendered = buildIndexProjection({
+      activeScopeId: this.activeScopeId, coreText: view.core.text, topics: view.topics, groups: beforeGroups,
+    }, this.renderL1);
+    if (!currentRendered || typeof currentRendered.text !== 'string') {
+      throw invalidInput('renderL1 必须返回 {text,chars,bytes,indexText}');
+    }
+    const candidateCoreText = entries.some((e) => e.kind === 'core')
+      ? entries.find((e) => e.kind === 'core').change.text
+      : view.core.text;
+    const topicMap = new Map(view.topics.map((t) => [t.key, t]));
+    for (const e of entries) {
+      if (e.kind !== 'topic') continue;
+      const parsed = parseTopicFile(e.buffer);
+      const meta = parsed.hasFrontMatter ? parsed.meta : null;
+      topicMap.set(e.key, {
+        key: e.key, title: meta ? meta.title : e.key, summary: meta ? meta.summary : '',
+        scopeId: this.activeScopeId, revision: e.afterRevision, updated: meta ? meta.updated : null,
+        body: parsed.hasFrontMatter ? parsed.body : e.buffer.toString('utf8'),
+        group: parsed.group, pinned: parsed.pinned,
+        ...(meta?.groupLocked === 'true' ? { groupLocked: true } : {}),
+        ...(meta?.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
+        ...(meta?.visibility === 'public' ? { visibility: 'public' } : {}),
+        retention: parsed.retention, archiveOrigin: parsed.archiveOrigin,
+        ...(meta?.archivedAt ? { archivedAt: meta.archivedAt } : {}),
+      });
+    }
+    const candidateTopics = [...topicMap.values()]
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    if (groupsEntry !== null) {
+      const afterKeys = new Set(groupsEntry.afterGroups.map((g) => g.key));
+      const removedKeys = groupsEntry.beforeGroups.map((g) => g.key).filter((k) => !afterKeys.has(k));
+      if (removedKeys.length > 0) {
+        const offenders = candidateTopics
+          .filter((t) => t.scopeId === this.activeScopeId && t.group.some((g) => removedKeys.includes(g)))
+          .map((t) => ({ key: t.key, group: t.group }));
+        if (offenders.length > 0) {
+          throw invalidState(
+            `组 "${removedKeys.join('、')}" 正在本事务删除，但提交复核发现仍有 topic 挂载`
+            + `（${offenders.map((o) => o.key).join('、')}）——本事务整体回滚（改挂与删组均未生效），`
+            + '请重跑删组（重跑会把这些新成员一并迁移）',
+            { removedKeys, offenders },
+          );
+        }
       }
-      const candidateCoreText = entries.some((e) => e.kind === 'core')
-        ? entries.find((e) => e.kind === 'core').change.text
-        : view.core.text;
-      const topicMap = new Map(view.topics.map((t) => [t.key, t]));
-      for (const e of entries) {
-        if (e.kind !== 'topic') continue;
-        const parsed = parseTopicFile(e.buffer);
-        const meta = parsed.hasFrontMatter ? parsed.meta : null;
-        topicMap.set(e.key, {
-          key: e.key,
-          title: meta ? meta.title : e.key,
-          summary: meta ? meta.summary : '',
-          scopeId: this.activeScopeId,
-          revision: e.afterRevision,
-          updated: meta ? meta.updated : null,
-          body: parsed.hasFrontMatter ? parsed.body : e.buffer.toString('utf8'),
-          // S3：候选快照同样携带 group/pinned（与扫描视图同形状，快照不丢字段）。
-          // 0.5 A 线：retention/archiveOrigin 同款透传。
-          group: parsed.group,
-          pinned: parsed.pinned,
-          ...(meta?.groupLocked === 'true' ? { groupLocked: true } : {}),
-          ...(meta?.indexVisibility ? { indexVisibility: meta.indexVisibility } : {}),
-          ...(meta?.visibility === 'public' ? { visibility: 'public' } : {}),
-          retention: parsed.retention,
-          archiveOrigin: parsed.archiveOrigin,
-          ...(meta?.archivedAt ? { archivedAt: meta.archivedAt } : {}),
-        });
+    }
+    const oldKeys = new Set(beforeGroups.map((g) => g.key));
+    const newKeys = new Set(afterGroups.map((g) => g.key));
+    const originalTopics = new Set(view.topics.map((t) => t.key));
+    for (const t of candidateTopics) {
+      if (newKeys.has(t.key) && (!oldKeys.has(t.key) || !originalTopics.has(t.key))) {
+        throw invalidInput('专题和分组不能共用标识，请更换标识', { key: t.key });
       }
-      const candidateTopics = [...topicMap.values()]
-        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-      // ---- P2#12b：删组并发复核（候选视图整体验证）----
-      // 被删组 = before 有、after 没有的组 key。候选视图（磁盘真值 + 本批改挂结果）
-      // 里仍挂着被删组的 topic = 快照之后并发新挂进来的成员——整个提交拒绝回滚
-      //（topic 改挂与组条目删除都未生效），任何时刻不产生悬空 key、不留半迁移；
-      // 调用方重跑时会把新成员一并纳入迁移计划后成功。
-      if (groupsEntry !== null) {
-        const afterKeys = new Set(groupsEntry.afterGroups.map((g) => g.key));
-        const removedKeys = groupsEntry.beforeGroups
-          .map((g) => g.key)
-          .filter((k) => !afterKeys.has(k));
-        if (removedKeys.length > 0) {
-          const offenders = candidateTopics
-            .filter((t) => t.scopeId === this.activeScopeId && t.group.some((g) => removedKeys.includes(g)))
-            .map((t) => ({ key: t.key, group: t.group }));
-          if (offenders.length > 0) {
-            throw invalidState(
-              `组 "${removedKeys.join('、')}" 正在本事务删除，但提交复核发现仍有 topic 挂载`
-              + `（${offenders.map((o) => o.key).join('、')}）——本事务整体回滚（改挂与删组均未生效），`
-              + '请重跑删组（重跑会把这些新成员一并迁移）',
-              { removedKeys, offenders },
-            );
+    }
+    const candidateRendered = buildIndexProjection({
+      activeScopeId: this.activeScopeId, coreText: candidateCoreText, topics: candidateTopics, groups: afterGroups,
+    }, this.renderL1);
+    if (!candidateRendered || typeof candidateRendered.text !== 'string') {
+      throw invalidInput('renderL1 必须返回 {text,chars,bytes,indexText}');
+    }
+    const policyResult = await this.policy({
+      currentText: currentRendered.text, candidateText: candidateRendered.text, config: this.config,
+    });
+    if (!policyResult || typeof policyResult.allowed !== 'boolean') {
+      throw invalidInput('policy 必须返回含布尔 allowed 的结果');
+    }
+    const budget = {
+      ...policyResult,
+      currentChars: policyResult.currentChars ?? currentRendered.text.length,
+      candidateChars: policyResult.candidateChars ?? candidateRendered.text.length,
+    };
+    if (policyResult.allowed !== true) {
+      throw budgetRejected(`预算策略拒绝本次提交: ${policyResult.reason ?? '未提供原因'}`, { budget });
+    }
+
+    const journal = newJournal({
+      operationId,
+      scopeId: this.activeScopeId,
+      payloadHash,
+      generationBefore: generation,
+      generationAfter: generation + 1,
+      changes: entries.map((e) => ({
+        index: e.index, kind: e.kind, key: e.key, file: e.file,
+        stagingFile: e.stagingFile, backupFile: e.backupFile,
+        beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
+      })),
+    });
+    if (approvedAt !== undefined) {
+      journal.approvalDigest = approvalDigest;
+      journal.approvedAt = approvedAt;
+    }
+    journal.budget = budget;
+    return { generation, entries, groupsEntry, prior, view, fingerprint, journal };
+  }
+
+  async commit(plan, checkIndex, commitOptions = {}) {
+    const { operationId, expectedGeneration, changes, groups, approvalDigest, approvedAt, beforeCommit } = plan ?? {};
+    validateOperationId(operationId);
+    if (approvedAt !== undefined && (!isCanonicalIso(approvedAt) || !isHex64(approvalDigest))) {
+      throw invalidInput('invalid approval metadata');
+    }
+    if (expectedGeneration !== undefined && expectedGeneration !== null
+        && (!Number.isInteger(expectedGeneration) || expectedGeneration < 0)) {
+      throw invalidInput('expectedGeneration 必须是非负整数、null 或 undefined', { expectedGeneration });
+    }
+    if (!Array.isArray(changes) || (changes.length === 0 && groups === undefined)) {
+      throw invalidInput('changes 必须是非空数组');
+    }
+    let groupsRequest = null;
+    if (groups !== undefined) {
+      if (groups === null || typeof groups !== 'object' || Array.isArray(groups)) {
+        throw invalidInput('groups 变更必须是对象 {expectedRevision, groups}', { got: typeof groups });
+      }
+      if (!('expectedRevision' in groups)) {
+        throw invalidInput('groups.expectedRevision 必须显式提供（groups.json 不存在为 null）');
+      }
+      if (groups.expectedRevision !== null && !isHex64(groups.expectedRevision)) {
+        throw invalidInput('groups.expectedRevision 必须是 null 或 64 位 hex sha256', { got: groups.expectedRevision });
+      }
+      groupsRequest = {
+        expectedRevision: groups.expectedRevision,
+        data: validateGroupsData({ version: GROUPS_VERSION, groups: groups.groups }, 'groups.json(待写入)'),
+      };
+    }
+    const payloadHash = computePayloadHash({
+      scopeId: this.activeScopeId,
+      expectedGeneration,
+      ...(approvalDigest !== undefined ? { approvalDigest } : {}),
+      changes: groupsRequest !== null
+        ? [...changes, { kind: 'groups', expectedRevision: groupsRequest.expectedRevision, groups: groupsRequest.data.groups }]
+        : changes,
+    });
+    // 实例注入的 beforeCommit 是强制复核闸门，调用方附加钩子只能排在它之后，绝不能覆盖跳过。
+    const hooks = [];
+    if (typeof this.beforeCommit === 'function') hooks.push(this.beforeCommit);
+    for (const extraHook of [beforeCommit, commitOptions?.beforeCommit]) {
+      if (extraHook === null || extraHook === undefined) continue;
+      if (typeof extraHook !== 'function') {
+        throw invalidInput('beforeCommit 必须注入为函数、null 或 undefined');
+      }
+      if (!hooks.includes(extraHook)) hooks.push(extraHook);
+    }
+    const conflictError = (existing) => {
+      const err = revisionConflict(
+        `operationId "${operationId}" 已被不同 payload 使用（重放必须逐字段重复原调用；作用域也参与操作身份）`,
+        { operationId, recordedPhase: existing.phase, recordedScopeId: existing.scopeId ?? null,
+          txCode: 'OPERATION_CONFLICT', reasonCode: 'OPERATION_CONFLICT' },
+      );
+      return err;
+    };
+
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      // 快路径（短锁）：恢复残留 + 命中已提交重放/冲突；不跑 policy/render。
+      const fast = await this.withLock(async () => {
+        await this.#ensureCleanForCommitLocked();
+        const existing = await readJournal(this.rootReal, operationId);
+        if (existing && !existing.corrupted) {
+          if (existing.payloadHash !== payloadHash) throw conflictError(existing);
+          if (existing.phase === 'committed') {
+            const generation = await this.#readGenerationLocked();
+            if (typeof this.coordinator.probeReceipts === 'function') await this.coordinator.probeReceipts(operationId);
+            if (typeof this.coordinator.syncReceiptForJournal === 'function') await this.coordinator.syncReceiptForJournal(existing);
+            await this.#runBeforeCommit(hooks, this.#beforeCommitContext({
+              hookPhase: 'replay', operationId, expectedGeneration, generation, payloadHash, changes,
+              approvalDigest, approvedAt, journal: existing, existing,
+              entries: (Array.isArray(existing.changes) ? existing.changes : []).map((e, i) => ({
+                index: e.index ?? i, kind: e.kind, key: e.key ?? null, file: e.file,
+                beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
+              })),
+            }));
+            return { replay: true, result: existing.result };
           }
         }
-      }
-      // 只禁止新增的同名冲突。历史冲突由目录展开并提供诊断，仍可正常编辑。
-      const oldKeys = new Set(beforeGroups.map(g => g.key));
-      const newKeys = new Set(afterGroups.map(g => g.key));
-      const originalTopics = new Set(view.topics.map(t => t.key));
-      for (const t of candidateTopics) {
-        if (newKeys.has(t.key) && (!oldKeys.has(t.key) || !originalTopics.has(t.key))) {
-          throw invalidInput('专题和分组不能共用标识，请更换标识', { key: t.key });
+        return null;
+      });
+      if (fast) return fast.result;
+
+      // 锁外重准备：CAS/渲染/预算可能很慢或等待模型，全程不持锁。
+      const prep = await this.#prepareCommit({
+        operationId, expectedGeneration, changes, groupsRequest, payloadHash, approvalDigest, approvedAt, checkIndex,
+      });
+
+      const outcome = await this.withLock(async () => {
+        await this.#ensureCleanForCommitLocked();
+        const existing = await readJournal(this.rootReal, operationId);
+        if (existing && !existing.corrupted) {
+          if (existing.payloadHash !== payloadHash) throw conflictError(existing);
+          if (existing.phase === 'committed') {
+            const generation = await this.#readGenerationLocked();
+            if (typeof this.coordinator.probeReceipts === 'function') await this.coordinator.probeReceipts(operationId);
+            if (typeof this.coordinator.syncReceiptForJournal === 'function') await this.coordinator.syncReceiptForJournal(existing);
+            await this.#runBeforeCommit(hooks, this.#beforeCommitContext({
+              hookPhase: 'replay', operationId, expectedGeneration, generation, payloadHash, changes,
+              approvalDigest, approvedAt, existing, journal: existing,
+              entries: (Array.isArray(existing.changes) ? existing.changes : prep.entries).map((e, i) => ({
+                index: e.index ?? i, kind: e.kind, key: e.key ?? null, file: e.file,
+                beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
+              })),
+            }));
+            return { kind: 'done', result: existing.result };
+          }
+          if (existing.phase === 'prepared' || existing.phase === 'committing') {
+            throw recoveryIncompleteError('存在未完成的同 operationId 事务，恢复尚未完成', {
+              operationId, recordedPhase: existing.phase, txCode: 'RECOVERY_INCOMPLETE',
+            });
+          }
         }
-      }
-      const candidateRendered = buildIndexProjection({
-        activeScopeId: this.activeScopeId, coreText: candidateCoreText, topics: candidateTopics, groups: afterGroups,
-      }, this.renderL1);
-      if (!candidateRendered || typeof candidateRendered.text !== 'string') {
-        throw invalidInput('renderL1 必须返回 {text,chars,bytes,indexText}');
-      }
-
-      const policyResult = await this.policy({
-        currentText: currentRendered.text,
-        candidateText: candidateRendered.text,
-        config: this.config,
-      });
-      if (!policyResult || typeof policyResult.allowed !== 'boolean') {
-        throw invalidInput('policy 必须返回含布尔 allowed 的结果');
-      }
-      const budget = {
-        ...policyResult,
-        currentChars: policyResult.currentChars ?? currentRendered.text.length,
-        candidateChars: policyResult.candidateChars ?? candidateRendered.text.length,
-      };
-      if (policyResult.allowed !== true) {
-        throw budgetRejected(`预算策略拒绝本次提交: ${policyResult.reason ?? '未提供原因'}`, {
-          budget, recoverReport,
-        });
-      }
-
-      // ---- staging + journal(prepared) ----
-      const stagingDir = joinUnder(this.rootReal, 'staging', operationId);
-      try {
-        await fsp.mkdir(stagingDir, { recursive: true });
-      } catch (err) {
-        throw wrapIoError(`mkdir ${stagingDir}`, err);
-      }
-      for (const e of entries) {
-        await writeFileSynced(e.stagingFile, e.buffer);
-      }
-      const journal = newJournal({
-        operationId,
-        scopeId: this.activeScopeId,
-        payloadHash,
-        generationBefore: generation,
-        generationAfter: generation + 1,
-        changes: entries.map((e) => ({
-          index: e.index, kind: e.kind, key: e.key, file: e.file,
-          stagingFile: e.stagingFile, backupFile: e.backupFile,
-          beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
-        })),
-      });
-      if (approvedAt !== undefined) {
-        journal.approvalDigest = approvalDigest;
-        journal.approvedAt = approvedAt;
-      }
-      journal.budget = budget;
-      await saveJournal(this.rootReal, journal);
-      if (this.faultAfter === 'prepare') crashNow();
-
-      // ---- 备份目标当前内容（回滚依据）----
-      for (const e of entries) {
-        if (e.beforeRevision === null) continue; // 新文件无备份
-        const bytes = await readFileOrNull(e.file);
-        if (bytes !== null) await writeFileSynced(e.backupFile, bytes);
-      }
-      if (this.faultAfter === 'backup') crashNow();
-
-      journal.phase = 'committing';
-      await saveJournal(this.rootReal, journal);
-
-      // ---- 逐文件应用（rename 前复核，发现手改立即中止回滚）----
-      const applied = [];
-      for (const [n, e] of entries.entries()) {
-        const cur = await hashFileOrNull(e.file);
-        if (cur === e.afterRevision) { applied.push(e); continue; }
-        if (cur !== e.beforeRevision) {
-          await this.#abortMidCommit(journal, entries, applied, stagingDir, {
-            index: e.index, file: e.file, expected: e.beforeRevision, observed: cur,
+        const generation = await this.#readGenerationLocked();
+        if (expectedGeneration !== undefined && expectedGeneration !== null && expectedGeneration !== generation) {
+          throw revisionConflict('generation 已前进（expectedGeneration 与当前不一致）', {
+            expectedGeneration, currentGeneration: generation,
           });
         }
-        await atomicReplace(e.file, e.buffer);
-        await fsyncDirBestEffort(path.dirname(e.file));
-        applied.push(e);
-        if (n === 0 && this.faultAfter === 'first-rename') crashNow();
-      }
-      if (this.faultAfter === 'renames') crashNow();
+        // 短锁内 CAS/视图指纹复核：准备期间若有并发提交或手改，释放锁重做锁外准备。
+        const curView = await this.#effectiveView();
+        const curPrior = await this.#groupsLocked();
+        const curFingerprint = this.#viewFingerprint(generation, curView, curPrior);
+        if (generation !== prep.generation || curFingerprint !== prep.fingerprint) {
+          return { kind: 'stale' };
+        }
+        for (const e of prep.entries) {
+          const cur = await hashFileOrNull(e.file);
+          if (cur !== e.beforeRevision) return { kind: 'stale' };
+        }
 
-      // ---- 提交标记 + 指针 + 清理 ----
-      journal.phase = 'committed';
-      journal.result = {
-        operationId,
-        generation: journal.generationAfter,
-        changes: entries.map((e) => ({
-          kind: e.kind, key: e.key,
-          beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
-        })),
-        budget,
-      };
-      await saveJournal(this.rootReal, journal);
-      if (this.faultAfter === 'marker') crashNow();
+        // 协调目录写权限（尤其回执目录）必须在动正文前实证；单次正常提交只探测一次，
+        // 失败抛 TX_COORDINATOR_UNAVAILABLE 且尚未触达正文/staging/journal。
+        if (typeof this.coordinator.probeReceipts === 'function') await this.coordinator.probeReceipts(operationId);
 
-      await this.#writeGenerationLocked(journal.generationAfter, operationId);
-      try {
-        await fsp.rm(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch (err) {
-        throw wrapIoError(`rm ${stagingDir}`, err);
-      }
-      return journal.result;
-    });
+        // 写盘前最后一刻的授权/代次/任期/目标/依赖版本复核（仍在短锁临界区，未动盘）。
+        const hookCtx = this.#beforeCommitContext({
+          hookPhase: 'commit', operationId, expectedGeneration, generation, payloadHash, changes,
+          approvalDigest, approvedAt, entries: prep.entries, existing, journal: prep.journal,
+        });
+        await this.#runBeforeCommit(hooks, hookCtx);
+        let entered = false;
+        let journal = prep.journal;
+        const { entries } = prep;
+        const stagingDir = joinUnder(this.rootReal, 'staging', operationId);
+        try {
+          await this.coordinator.beginCommit({ operationId, scopeId: this.activeScopeId });
+          entered = true;
+          try {
+            await fsp.mkdir(stagingDir, { recursive: true });
+          } catch (err) {
+            throw wrapIoError(`mkdir ${stagingDir}`, err);
+          }
+          for (const e of entries) await writeFileSynced(e.stagingFile, e.buffer);
+          await saveJournal(this.rootReal, journal);
+          if (this.faultAfter === 'prepare') crashNow();
+
+          for (const e of entries) {
+            if (e.beforeRevision === null) continue;
+            const bytes = await readFileOrNull(e.file);
+            if (bytes !== null) await writeFileSynced(e.backupFile, bytes);
+          }
+          if (this.faultAfter === 'backup') crashNow();
+
+          journal.phase = 'committing';
+          await saveJournal(this.rootReal, journal);
+
+          const applied = [];
+          for (const [n, e] of entries.entries()) {
+            const cur = await hashFileOrNull(e.file);
+            if (cur === e.afterRevision) { applied.push(e); continue; }
+            if (cur !== e.beforeRevision) {
+              await this.#abortMidCommit(journal, entries, applied, stagingDir, {
+                index: e.index, file: e.file, expected: e.beforeRevision, observed: cur,
+              });
+            }
+            await atomicReplace(e.file, e.buffer);
+            await fsyncDirBestEffort(path.dirname(e.file));
+            applied.push(e);
+            if (n === 0 && this.faultAfter === 'first-rename') crashNow();
+          }
+          if (this.faultAfter === 'renames') crashNow();
+
+          journal.phase = 'committed';
+          journal.result = {
+            operationId,
+            generation: journal.generationAfter,
+            changes: entries.map((e) => ({
+              kind: e.kind, ...(e.key !== undefined ? { key: e.key } : {}),
+              beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
+            })),
+            budget: prep.journal.budget,
+          };
+          await saveJournal(this.rootReal, journal);
+          if (this.faultAfter === 'marker' || this.faultAfter === 'committed') crashNow();
+
+          await this.#writeGenerationLocked(journal.generationAfter, operationId);
+          if (this.faultAfter === 'generation') crashNow();
+          if (this.faultAfter === 'before-receipt') crashNow();
+
+          try {
+            await fsp.rm(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+          } catch (err) {
+            throw wrapIoError(`rm ${stagingDir}`, err);
+          }
+          await this.coordinator.writeReceipt(receiptFromJournal(journal));
+          await this.coordinator.finishIdle({ lastOperationId: operationId, lastGeneration: journal.generationAfter });
+          return { kind: 'done', result: journal.result };
+        } catch (err) {
+          if (entered) {
+            try {
+              const rep = await this.#recoverUnderLock();
+              if (rep && rep.recoveryIncomplete) err.recoveryIncomplete = true;
+            } catch (recoveryErr) {
+              err.recoveryError = { code: recoveryErr?.code ?? null, message: recoveryErr?.message ?? String(recoveryErr) };
+              try {
+                await this.coordinator.markRecoveryIncomplete({
+                  reason: 'commit-error-recovery-failed', operationId,
+                  error: err?.message ?? String(err),
+                });
+              } catch { /* 保留原始提交错误，同时 fail-closed 状态已尽力标记 */ }
+            }
+          }
+          throw err;
+        }
+      });
+      if (outcome.kind === 'stale') continue;
+      return outcome.result;
+    }
+    throw revisionConflict('并发提交导致准备视图反复过期，提交未生效，请重试', { operationId, attempts: 16 });
   }
 
   /** 结构化 topic / 裸文本 topic → 目标文件字节（写入前完成全部格式校验）。 */
@@ -1274,7 +1502,8 @@ class FileStore {
           operationId: j.operationId,
           generation: j.generationAfter,
           changes: j.changes.map((e) => ({
-            kind: e.kind, key: e.key, beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
+            kind: e.kind, ...(e.key !== undefined ? { key: e.key } : {}),
+            beforeRevision: e.beforeRevision, afterRevision: e.afterRevision,
           })),
           budget: j.budget ?? null,
         };
@@ -1365,16 +1594,126 @@ class FileStore {
     return { index: entry.index, action: 'kept-no-backup' };
   }
 
+  /** 必须在 withLock 内调用：进入 recovering → 补账/回执 → 全清才回 idle 并清 marker。 */
+  async #recoverUnderLock() {
+    await this.coordinator.beginRecovery();
+    let report = { operations: [], orphansRemoved: [], pointerAdvanced: false };
+    try {
+      report = await this.#reconcileLocked();
+      const journals = await listJournals(this.rootReal);
+      for (const j of journals) {
+        if (!j.corrupted && (j.phase === 'committed' || j.phase === 'aborted')) {
+          await this.coordinator.syncReceiptForJournal(j);
+        }
+      }
+      const incomplete = report.operations.filter((op) => {
+        const action = String(op.action);
+        return action.startsWith('blocked-') || action === 'aborted-incomplete';
+      });
+      if (incomplete.length > 0) {
+        const hasAbortedIncomplete = incomplete.some((op) => String(op.action) === 'aborted-incomplete');
+        await this.coordinator.markRecoveryIncomplete({
+          reason: hasAbortedIncomplete ? 'aborted-incomplete' : 'reconcile-blocked', operations: report.operations,
+        });
+        report.recoveryIncomplete = true;
+      } else {
+        await this.coordinator.finishIdle();
+        report.recoveryIncomplete = false;
+      }
+      return report;
+    } catch (err) {
+      report.recoveryIncomplete = true;
+      try {
+        await this.coordinator.markRecoveryIncomplete({
+          reason: 'recovery-failed',
+          error: String(err?.message ?? err),
+          operations: report.operations ?? [],
+        });
+        report.operations.push({ operationId: null, action: 'recovery-error', message: String(err?.message ?? err) });
+      } catch (markErr) {
+        report.markError = String(markErr?.message ?? markErr);
+      }
+      throw err;
+    }
+  }
+
+  /** 提交前短锁内自检：无标记的崩溃残留可自动恢复；recovery-incomplete 标记/状态必须显式 recover() 成功后才能写入。 */
+  async #ensureCleanForCommitLocked() {
+    const state = await this.coordinator.readState();
+    const markerPresent = await this.coordinator.hasRecoveryMarker();
+    // 协调状态是写事务栅栏：idle 且无恢复标记即没有未完成写入，免去每次正常提交对历史 journal 的 O(N) 扫描；
+    // 非 idle / 带标记才列 journal 判定待恢复项（也避免损坏 journal 在健康路径被反复读取）。
+    let journals = [];
+    if (state.status !== 'idle' || markerPresent) journals = await listJournals(this.rootReal);
+    const pending = journals.some((j) => j.corrupted || j.phase === 'prepared' || j.phase === 'committing');
+    if (state.status === 'recovery-incomplete' || markerPresent) {
+      let marker = null;
+      if (markerPresent && typeof this.coordinator.readRecoveryMarker === 'function') {
+        try { marker = await this.coordinator.readRecoveryMarker(); } catch { marker = null; }
+      }
+      const markerReason = marker && !marker.corrupted ? (marker.reason ?? null) : null;
+      const markerOps = marker && !marker.corrupted && Array.isArray(marker.operations) ? marker.operations : [];
+      // 只有“reconcile 遇损坏/非法 journal 而 blocked”的既有 legacy 阻塞可在证据清除后自检恢复；
+      // aborted-incomplete、冲突或任何其它/无操作的标记一律要求显式 store.recover()。
+      const onlyBlockedOps = markerOps.length > 0 && markerOps.every((op) => op
+        && typeof op.action === 'string' && op.action.startsWith('blocked-'));
+      // 既有 boundaries 契约：blocked 恢复遗留的损坏 journal 未清除前，拒绝仍以 INVALID_STATE 表示；
+      // 人工移除该证据后允许短锁自检完成清理（兼容既有“移除损坏 journal 后恢复可写”用例）。
+      const resetFromBlocked = state.status === 'recovery-incomplete' && markerPresent
+        && markerReason === 'reconcile-blocked' && onlyBlockedOps;
+      if (resetFromBlocked && pending) {
+        throw invalidState('存在损坏或无法校验的 journal/恢复未完成，提交被阻止（状态不明确时不得无提示开放写入）', {
+          blocked: journals.filter((j) => j.corrupted).map((j) => ({ file: j.file, stem: j.stem, reason: j.reason })),
+          recoveryIncomplete: true, txCode: 'RECOVERY_INCOMPLETE', reasonCode: 'RECOVERY_INCOMPLETE',
+          hint: '人工核验磁盘状态后修复或移除对应 journal 文件，并显式调用 recover() 成功后再重试',
+        });
+      }
+      const resolvedBlockedRecovery = resetFromBlocked && !pending;
+      if (!resolvedBlockedRecovery) {
+        // recovery-incomplete.json / state=recovery-incomplete 是恢复未完成的持久闸门：
+        // 只有显式 store.recover() 完整成功才可清除，commit() 不得隐式调用恢复或清标记。
+        throw recoveryIncompleteError('恢复尚未完成（recovery-incomplete 标记/状态在场），必须先显式调用 recover() 成功后才能写入', {
+          phase: 'pre-write', recoveryIncomplete: true,
+          txCode: 'RECOVERY_INCOMPLETE', reasonCode: 'RECOVERY_INCOMPLETE',
+          stateStatus: state.status, stateOperationId: state.operationId ?? null,
+          markerReason: marker && !marker.corrupted ? markerReason : (markerPresent ? 'corrupted-or-unreadable' : null),
+          hint: '人工核验并清理损坏 journal 后显式调用 store.recover()，待 healthy=true 且恢复标记清除后再写入',
+        });
+      }
+    }
+    let report = null;
+    if (state.status !== 'idle' || markerPresent || pending) report = await this.#recoverUnderLock();
+    if (report && report.recoveryIncomplete) {
+      const blocked = report.operations.filter((op) => String(op.action).startsWith('blocked-'));
+      const err = invalidState('存在损坏或无法校验的 journal/恢复未完成，提交被阻止（状态不明确时不得无提示开放写入）', {
+        blocked, recoveryIncomplete: true, txCode: 'RECOVERY_INCOMPLETE', reasonCode: 'RECOVERY_INCOMPLETE',
+        hint: '人工核验磁盘状态后修复或移除对应 journal 文件，再重试',
+      });
+      throw err;
+    }
+    const stNow = await this.coordinator.readState();
+    if (stNow.status !== 'idle' || (await this.coordinator.hasRecoveryMarker())) {
+      throw recoveryIncompleteError('事务协调器未回到 idle，必须先完成恢复才能写入', {
+        phase: 'pre-write', stateStatus: stNow.status, stateOperationId: stNow.operationId ?? null,
+        recoveryIncomplete: true, txCode: 'RECOVERY_INCOMPLETE', reasonCode: 'RECOVERY_INCOMPLETE',
+      });
+    }
+  }
   async recover() {
     return this.withLock(async () => {
-      const report = await this.#reconcileLocked();
+      const report = await this.#recoverUnderLock();
       await this.#effectiveView();
       report.shadow = this.lastScan.shadow;
       report.legacy = this.lastScan.legacy;
       report.generation = await this.#readGenerationLocked();
-      report.healthy = report.operations.every((op) => !String(op.action).includes('conflict')
+      report.healthy = !report.recoveryIncomplete && report.operations.every((op) => !String(op.action).includes('conflict')
         && !String(op.action).startsWith('blocked-'));
       return report;
     });
+  }
+
+  /** 查看某 operationId 的正文/日志/回执状态（committed / aborted / conflict / pending / unknown / corrupt）。 */
+  async inspectOperation(operationId) {
+    return this.coordinator.inspectOperation(operationId);
   }
 }

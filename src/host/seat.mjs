@@ -452,6 +452,11 @@ export function createSeatProbe({ registry } = {}) {
  * @param {number} [opts.heartbeatMs] / [opts.staleMs] / [opts.takeoverMs] / [opts.releaseMs] 判据参数
  * @param {number} [opts.intervalMs] 判定轮询间隔（默认等于心跳间隔）
  * @param {() => number} [opts.now] 时钟注入（测试）
+ * @param {"seat"|"transaction"} [opts.writeMode] 写权模式：
+ *   - "seat"（默认，0.6 回退）：长期占座位 + 只读滞回守卫，语义与 0.6 完全一致；
+ *   - "transaction"（0.7 短事务）：不占长期座位，委托 write-coordinator.mjs 的
+ *     fail-closed 协调器；入口保留只是为了兼容现有宿主对 createSeatGuard 的调用。
+ *   新宿主应直接使用 createWriteCoordinator()（默认 transaction）。
  * @returns {Promise<{registry, guard, degraded, status, stop}>}
  */
 export async function createSeatGuard({
@@ -464,7 +469,41 @@ export async function createSeatGuard({
   now,
   instanceId,
   startedAt,
+  writeMode = "seat",
+  io,
+  syncIo,
+  lockTimeoutMs,
+  retryMs,
 } = {}) {
+  if (writeMode !== "seat" && writeMode !== "transaction") {
+    throw new TypeError(`writeMode must be one of seat, transaction, got ${JSON.stringify(writeMode)}`);
+  }
+  if (writeMode === "transaction") {
+    // 动态 import 避免 seat.mjs ↔ write-coordinator.mjs 的静态环（后者需要旧的 seat 回退）。
+    const { createWriteCoordinator } = await import("./write-coordinator.mjs");
+    const coordinator = await createWriteCoordinator({
+      dataRoot,
+      writeMode: "transaction",
+      instanceId: instanceId ?? undefined,
+      now,
+      io,
+      syncIo,
+      lockTimeoutMs,
+      retryMs,
+    });
+    return {
+      registry: null,
+      coordinator,
+      guard: coordinator.guard,
+      degraded: coordinator.status().writable !== true,
+      status() {
+        return { ...coordinator.status(), seat: { mode: "transaction", announced: false, degraded: coordinator.status().writable !== true } };
+      },
+      async stop() {
+        return coordinator.stop();
+      },
+    };
+  }
   const registry = createSeatRegistry({ dataRoot, heartbeatMs, staleMs, takeoverMs, instanceId, startedAt });
   const guard = createReadonlyGuard({
     probe: createSeatProbe({ registry }),

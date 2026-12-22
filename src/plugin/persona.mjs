@@ -206,7 +206,8 @@ export function createPersonaAdapter({ dir, scopeId, maxChars, lockTimeoutMs = 1
     return structuredClone(journal.result);
   }
 
-  async function commit(request) {
+  async function commit(request, options = {}) {
+    const beforeCommit = options && typeof options.beforeCommit === "function" ? options.beforeCommit : null;
     stats.commits += 1;
     // service 契约：{operationId, changes:[{kind:'persona', text, expectedRevision}]}
     if (request === null || typeof request !== "object" || Array.isArray(request)) {
@@ -241,11 +242,28 @@ export function createPersonaAdapter({ dir, scopeId, maxChars, lockTimeoutMs = 1
       const fingerprint = computePayloadHash({ scopeId, text, expectedRevision });
       const opFile = path.join(opsDir, `${operationId}.json`);
 
-      // —— 持久重放先于 live CAS ——
+      // 0.7-02 工程债收口：beforeCommit 必须在取得文件锁之后、任何重放返回/落盘之前执行。
+      // 先读已有账目定向（committed/prepared 走重放授权，无账目走新提交授权），
+      // 新提交阶段还会在同一锁内复核编辑基准。绝不修改 request 对象。
       const priorBytes = await readFileOrNull(opFile);
+      let prior = null;
       if (priorBytes !== null) {
-        let prior = null;
         try { prior = JSON.parse(priorBytes.toString("utf8")); } catch { /* 损坏账目按冲突处理 */ }
+      }
+      if (beforeCommit !== null) {
+        const currentNow = await readCurrent();
+        await beforeCommit({
+          request,
+          operationId,
+          expectedRevision,
+          mode: prior !== null ? "replay" : "commit",
+          priorPhase: prior?.phase ?? null,
+          current: { present: currentNow.present, hash: currentNow.hash },
+        });
+      }
+
+      // —— 持久重放先于 live CAS ——
+      if (priorBytes !== null) {
         if (prior !== null) {
           if (prior.payloadHash !== fingerprint) {
             fail("INVALID_INPUT", `operationId "${operationId}" was already used with a different persona payload`, {
@@ -269,6 +287,17 @@ export function createPersonaAdapter({ dir, scopeId, maxChars, lockTimeoutMs = 1
             stats.conflicts += 1;
             fail("REVISION_CONFLICT", "persona CAS failed: disk revision differs from expectedRevision", {
               expectedRevision, actualRevision: diskNow,
+            });
+          }
+          // prepared 且尚未落盘：同一锁内按新提交重新复核（授权 + 编辑基准）。
+          if (beforeCommit !== null) {
+            await beforeCommit({
+              request,
+              operationId,
+              expectedRevision,
+              mode: "commit",
+              priorPhase: prior.phase,
+              current: { present: diskNow !== null, hash: diskNow },
             });
           }
         }

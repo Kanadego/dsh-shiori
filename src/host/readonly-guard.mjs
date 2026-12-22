@@ -108,9 +108,28 @@ export function createReadonlyStateMachine({ holdMs = READONLY_HOLD_MS, releaseM
   }
 
   /**
+   * 无法判定时立刻翻只读（fail-closed）。只给显式选择 failureMode:"closed" 的
+   * 写权协调方用（0.7 短事务模式的 coordination 目录故障）：写权无法验证就拒绝写，
+   * 绝不放行。恢复后的可写仍由 observe(FREE) 的 releaseMs 滞回决定。
+   */
+  function forceReadonly(holderInfo = null) {
+    const t = clock();
+    if (writable) {
+      writable = false;
+      readonlySince = t;
+    }
+    holder = holderInfo ?? { unavailable: true };
+    heldSince = heldSince ?? t;
+    releasedAt = null;
+    lastProbeAt = t;
+    return status();
+  }
+
+  /**
    * 无法判定时立刻回到可写（fail-open）。只给「判据本身坏掉」的场景用：
    * 座位目录不可写、磁盘错误等。探针抛错不走这里（保持现状，见 createReadonlyGuard.poll）——
-   * 瞬时不可读是「这一轮没看清」，不是「判据不存在」。
+   * 瞬时不可读是「这一轮没看清」，不是「判据不存在」。0.6 座位回退路径沿用此语义；
+   * 0.7 短事务模式必须用 failureMode:"closed"。
    */
   function reset() {
     writable = true;
@@ -122,7 +141,7 @@ export function createReadonlyStateMachine({ holdMs = READONLY_HOLD_MS, releaseM
     return status();
   }
 
-  return { observe, status, reset };
+  return { observe, status, reset, forceReadonly };
 }
 
 /**
@@ -185,14 +204,21 @@ export function assertNotHostLocked(guard) {
  * @param {number} [opts.intervalMs] 轮询间隔（默认 1000；探针只读一次锁文件，开销极低）
  * @param {number} [opts.holdMs] / [opts.releaseMs] 滞回阈值（透传状态机）
  * @param {() => number} [opts.now] 时钟注入
+ * @param {"open"|"closed"} [opts.failureMode] 探针不可用/抛错时的处置：
+ *   "open"（默认，0.6 兼容）= 保持可写；"closed"（0.7 短事务）= 立刻只读拒写，
+ *   直到探针恢复成功并按释放滞回（releaseMs）重新可写。
  * @returns {{poll, start, stop, assertWritable, status}}
  */
-export function createReadonlyGuard({ probe, intervalMs = 1000, holdMs, releaseMs, now } = {}) {
+export const READONLY_FAILURE_MODES = Object.freeze(["open", "closed"]);
+export function createReadonlyGuard({ probe, intervalMs = 1000, holdMs, releaseMs, now, failureMode = "open" } = {}) {
   if (typeof probe !== "function") {
     throw new TypeError("createReadonlyGuard requires a probe() function");
   }
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
     throw new TypeError("Invalid readonly guard polling interval");
+  }
+  if (!READONLY_FAILURE_MODES.includes(failureMode)) {
+    throw new TypeError(`failureMode must be one of ${READONLY_FAILURE_MODES.join(", ")}, got ${JSON.stringify(failureMode)}`);
   }
   const machine = createReadonlyStateMachine({ holdMs, releaseMs, now });
   let timer = null;
@@ -203,14 +229,34 @@ export function createReadonlyGuard({ probe, intervalMs = 1000, holdMs, releaseM
     polling = true;
     try {
       const observation = await probe();
-      // 判据不可用（座位目录不可写等）：fail-open 立刻回可写，绝不把整台机器锁死。
-      // 原因不丢在 guard 里——宿主诊断把 seat.status().degraded / lastError 一并报出。
-      if (observation?.unavailable === true) return machine.reset();
+      // 判据不可用（座位目录不可写等）：
+      // - open（0.6 回退）：fail-open 立刻回可写，绝不把整台机器锁死；原因不丢在
+      //   guard 里——宿主诊断把 seat.status().degraded / lastError 一并报出。
+      // - closed（0.7 短事务）：无法验证写权就立刻只读拒写，等恢复后再放开。
+      if (observation?.unavailable === true) {
+        if (failureMode === "closed") {
+          return machine.forceReadonly({
+            unavailable: true,
+            failureMode,
+            reason: observation.reason ?? "PROBE_UNAVAILABLE",
+          });
+        }
+        return machine.reset();
+      }
       return machine.observe(observation);
-    } catch {
-      // 探针失败（锁文件暂不可读等）绝不推进状态机，也不许把错误抛进定时器
-      // （start 的 void poll() 会变成 unhandled rejection）。只读判定只能由
-      // 一次成功观察翻转；失败保持现状，由下一次轮询重试。
+    } catch (error) {
+      // 探针失败（锁文件暂不可读等）绝不许把错误抛进定时器（start 的 void poll()
+      // 会变成 unhandled rejection）。
+      // - open：不推进状态机，保持现状，由下一次轮询重试。
+      // - closed：立刻只读拒写，避免把「无法验证」当成「可写」。
+      if (failureMode === "closed") {
+        return machine.forceReadonly({
+          unavailable: true,
+          failureMode,
+          reason: error?.code ?? "PROBE_ERROR",
+          message: error?.message ?? String(error),
+        });
+      }
       return machine.status();
     } finally {
       polling = false;
@@ -237,6 +283,8 @@ export function createReadonlyGuard({ probe, intervalMs = 1000, holdMs, releaseM
       const status = machine.status();
       if (!status.writable) throw hostLockedError(status.holder);
     },
-    status: machine.status,
+    status() {
+      return { ...machine.status(), failureMode };
+    },
   };
 }

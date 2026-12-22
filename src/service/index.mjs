@@ -10,6 +10,10 @@ import {
 } from '../core/topics.mjs';
 import { createFileStore } from '../storage/index.mjs';
 import { isCanonicalIso, isIsoDateOrTimestamp } from '../storage/fsutil.mjs';
+import { readJournal } from '../storage/journal.mjs';
+import { StorageError } from '../storage/errors.mjs';
+import { createEditBaselineTracker } from '../host/edit-baseline.mjs';
+import { createTxReceiptStore, isCommittedReceiptStatus } from './tx-receipt.mjs';
 
 const PREFIX = 'shiori-r1.';
 const guards = new AsyncLocalStorage();
@@ -85,8 +89,22 @@ function decode(token) {
 }
 const isHash = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 
-/** personaAdapter: independent read()/commit(request) with its own durable CAS/idempotency. */
-export async function createShioriService({ root, activeScopeId, config = {}, personaAdapter, now = () => new Date() } = {}) {
+/**
+ * personaAdapter: independent read()/commit(request) with its own durable CAS/idempotency.
+ *
+ * 0.7-03 可选事务模式（全部缺省时既有行为逐字节保持）：
+ * - txMode / protectEdits / editBaseline(tracker|true) 启用编辑基准保护、锁内复核、
+ *   事务回执与刷新失败分离；可注入共享 tracker 使 tools 与 service 共用会话基准。
+ * - receiptDir / txReceipts / receiptStore 指定持久回执位置（默认 <root>/.tx-receipts）。
+ * - refresh（或 refreshProjection）为提交后的幂等副作用；失败返回 committed_refresh_failed。
+ * - authorizeReceipt / bindingPolicy 用于查回执、重放与补刷新时的实时授权复核。
+ */
+export async function createShioriService({
+  root, activeScopeId, config = {}, personaAdapter, now = () => new Date(),
+  txMode = false, protectEdits = false, editBaseline, editBaselineTracker,
+  txReceipts, receiptStore, receiptDir, refresh, refreshProjection,
+  authorizeReceipt, bindingPolicy = null, policyCtx = null, expectedEpoch = null,
+} = {}) {
   if (typeof root !== 'string' || !path.isAbsolute(root)) fail('INVALID_INPUT', 'explicit absolute root is required');
   if (typeof activeScopeId !== 'string' || !activeScopeId) fail('INVALID_INPUT', 'trusted activeScopeId is required');
   if (personaAdapter !== undefined && (typeof personaAdapter?.read !== 'function' || typeof personaAdapter?.commit !== 'function')) {
@@ -102,6 +120,28 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
     },
   });
   if (typeof store.withLock !== 'function') fail('UNSUPPORTED', 'storage coordinator withLock is required');
+  const givenTracker = editBaseline && typeof editBaseline === 'object'
+    ? editBaseline
+    : (editBaselineTracker && typeof editBaselineTracker === 'object' ? editBaselineTracker : null);
+  const trackerFlag = editBaseline === true || editBaselineTracker === true || protectEdits === true;
+  const txEnabled = txMode === true || trackerFlag || givenTracker !== null
+    || (txReceipts !== undefined && txReceipts !== null && txReceipts !== false)
+    || (receiptStore !== undefined && receiptStore !== null)
+    || typeof receiptDir === 'string';
+  const baselineTracker = givenTracker ?? (txEnabled ? createEditBaselineTracker({ now }) : null);
+  const refreshCallback = [refresh, refreshProjection].find(fn => typeof fn === 'function') ?? null;
+  let receipts = null;
+  if (txEnabled) {
+    if (txReceipts && typeof txReceipts === 'object' && typeof txReceipts.readRaw === 'function') receipts = txReceipts;
+    else if (receiptStore && typeof receiptStore === 'object' && typeof receiptStore.readRaw === 'function') receipts = receiptStore;
+    else {
+      const receiptRoot = typeof txReceipts === 'string' ? txReceipts
+        : (typeof receiptDir === 'string' ? receiptDir : path.join(root, '.tx-receipts'));
+      receipts = createTxReceiptStore({
+        dir: receiptRoot, scopeId: activeScopeId, now,
+      });
+    }
+  }
   const rootId = hash(store.rootReal);
   function timestamp() {
     const value = now();
@@ -174,6 +214,447 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
     }
     return t;
   }
+  // ---------- 0.7-03 事务辅助：基准、回执与刷新 ----------
+  function txError(code, message, details) {
+    const error = new Error(message);
+    error.code = code;
+    if (details !== undefined) error.details = details;
+    return error;
+  }
+  function normalizeTxEditor(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const sessionId = typeof value.sessionId === 'string' ? value.sessionId
+      : (typeof value.id === 'string' ? value.id : null);
+    const actor = typeof value.actor === 'string' ? value.actor : sessionId;
+    return { actor, sessionId };
+  }
+  function publicBaseline(meta, target) {
+    const source = meta?.source;
+    const baseline = {
+      actor: meta?.actor ?? null,
+      sessionId: meta?.sessionId ?? null,
+      scopeId: meta?.scopeId ?? activeScopeId,
+      target: meta?.target ?? target,
+      baseRevision: meta?.baseRevision ?? null,
+      baseDigest: meta?.baseDigest ?? null,
+      capturedAt: meta?.capturedAt ?? null,
+    };
+    if (meta?.kind !== undefined) baseline.kind = meta.kind;
+    if (meta?.key !== undefined) baseline.key = meta.key;
+    if (source !== undefined) baseline.source = source;
+    return baseline;
+  }
+  function rawRevisionFromVisible(value, kind, key) {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== 'string') fail('INVALID_INPUT', 'baseline revision must be a string or null');
+    if (value.startsWith(PREFIX)) return parseToken(value, kind, kind === 'topic' ? key : null).targetRevision;
+    if (isHash(value)) return value;
+    fail('INVALID_INPUT', 'invalid baseline revision');
+  }
+  function attachConflictInfo(error, info = {}) {
+    if (!error || typeof error !== 'object') return error;
+    if (!error.details || typeof error.details !== 'object') error.details = {};
+    for (const field of ['baseline', 'dependencies', 'currentRevision', 'actualRevision']) {
+      if (info[field] !== undefined) {
+        if (error.details[field] === undefined) error.details[field] = info[field];
+        if (error[field] === undefined) error[field] = info[field];
+      }
+    }
+    return error;
+  }
+  function serializeTxError(error) {
+    const code = error && typeof error.code === 'string' && error.code.length > 0 ? error.code : 'ERROR';
+    const serialized = { code, message: error && error.message !== undefined ? String(error.message) : String(error) };
+    if (error && error.details !== undefined) {
+      try { serialized.details = JSON.parse(JSON.stringify(error.details)); }
+      catch { serialized.details = { note: 'unserializable error details' }; }
+    }
+    return serialized;
+  }
+  function receiptView(record, overrides = {}) {
+    const result = record.result ?? null;
+    const view = {
+      ...(result && typeof result === 'object' && !Array.isArray(result) ? result : {}),
+      operationId: record.operationId,
+      scopeId: record.scopeId,
+      status: overrides.status ?? record.status,
+      committed: record.committed === true,
+      result,
+      error: record.error ?? null,
+      refresh: record.refresh ?? null,
+      baseline: record.baseline ?? [],
+      dependencies: record.dependencies ?? [],
+      requestHash: record.requestHash,
+      createdAt: record.createdAt ?? null,
+      updatedAt: record.updatedAt ?? null,
+    };
+    if (overrides.replayed) view.replayed = true;
+    if (overrides.receiptPersisted === false) {
+      view.receiptPersisted = false;
+      if (overrides.receiptError) view.receiptError = overrides.receiptError;
+    }
+    return view;
+  }
+  function normalizeAuthDecision(result) {
+    if (result === false || result === null) return { allowed: false, reason: 'denied' };
+    if (result === true || result === undefined) return { allowed: true, reason: 'ok' };
+    if (result && typeof result === 'object' && typeof result.allowed === 'boolean') {
+      return { allowed: result.allowed, reason: typeof result.reason === 'string' ? result.reason : (result.allowed ? 'ok' : 'denied') };
+    }
+    return { allowed: false, reason: 'invalid-authorization-result' };
+  }
+  async function authorizeReceiptAction(action, operationId, access = {}) {
+    if (!receipts) return;
+    const acc = access && typeof access === 'object' && !Array.isArray(access) ? access : {};
+    const ed = normalizeTxEditor(acc.editor) ?? normalizeTxEditor({ actor: acc.actor, sessionId: acc.sessionId });
+    const base = {
+      action, operationId,
+      scopeId: acc.scopeId ?? activeScopeId,
+      editor: ed ?? { actor: acc.actor ?? null, sessionId: acc.sessionId ?? null },
+      actor: acc.actor ?? ed?.actor ?? null,
+      sessionId: acc.sessionId ?? ed?.sessionId ?? null,
+    };
+    const deny = (reason) => new StorageError('UNAUTHORIZED', `receipt access denied: ${reason}`, { action, reason });
+    const run = async (fn, thisArg, args) => {
+      try {
+        const decision = normalizeAuthDecision(await fn.apply(thisArg, args));
+        if (!decision.allowed) throw deny(decision.reason);
+      } catch (error) {
+        if (error instanceof StorageError || error?.code === 'UNAUTHORIZED') throw error;
+        throw deny(error?.message ? String(error.message) : 'authorization-error');
+      }
+    };
+    const runPolicy = async (policy, pctx, epoch, ctx) => {
+      if (typeof policy.authorizeReceipt === 'function') { await run(policy.authorizeReceipt, policy, [ctx]); return; }
+      if (typeof policy === 'function') { await run(policy, undefined, [ctx]); return; }
+      if (typeof policy.authorize === 'function') {
+        await run(policy.authorize, policy, [pctx ?? {}, {
+          action: 'read', resource: { kind: 'receipt', key: operationId, visibility: 'private' },
+          expectedEpoch: epoch ?? null,
+        }]);
+        return;
+      }
+      throw deny('binding-policy-missing-authorize');
+    };
+    // 1) 工厂级授权永远先执行；只用闭包里的工厂配置，绝不被单次 access 覆盖。
+    const factoryCtx = { ...base, access: acc, bindingPolicy, policyCtx, expectedEpoch };
+    if (typeof authorizeReceipt === 'function') await run(authorizeReceipt, undefined, [factoryCtx]);
+    if (bindingPolicy !== null && bindingPolicy !== undefined) {
+      await runPolicy(bindingPolicy, policyCtx, expectedEpoch, factoryCtx);
+    }
+    // 2) 注入 store 自带的工厂级授权也必须在附加校验之前执行。
+    if (typeof receipts.authorize === 'function') {
+      await receipts.authorize({ ...base, access: {} });
+    }
+    // 3) 工厂允许后，单次 access 的附加校验只能作为 AND 叠加。
+    const callFns = [];
+    for (const candidate of [acc.authorize, acc.authorizeReceipt]) {
+      if (typeof candidate !== 'function') continue;
+      if (candidate === authorizeReceipt) continue;
+      if (!callFns.includes(candidate)) callFns.push(candidate);
+    }
+    const callPolicy = acc.bindingPolicy !== undefined && acc.bindingPolicy !== bindingPolicy ? acc.bindingPolicy : null;
+    const callPolicyCtx = acc.policyCtx !== undefined ? acc.policyCtx : (policyCtx ?? null);
+    const callExpectedEpoch = acc.expectedEpoch !== undefined ? acc.expectedEpoch : (expectedEpoch ?? null);
+    if (callFns.length > 0 || (callPolicy !== null && callPolicy !== undefined)) {
+      const callCtx = { ...base, access: acc, bindingPolicy: callPolicy, policyCtx: callPolicyCtx, expectedEpoch: callExpectedEpoch };
+      for (const fn of callFns) await run(fn, undefined, [callCtx]);
+      if (callPolicy !== null && callPolicy !== undefined) {
+        await runPolicy(callPolicy, callPolicyCtx, callExpectedEpoch, callCtx);
+      }
+    }
+  }
+  async function saveReceiptSafe(record) {
+    try {
+      const stored = await receipts.put(record);
+      return { ok: true, stored, error: null };
+    } catch (error) {
+      return { ok: false, stored: record, error: serializeTxError(error) };
+    }
+  }
+  async function recordFailureReceipt({ operationId, requestHash, status, error, baseline = [], dependencies = [] }) {
+    if (!receipts) return;
+    // 撤权拒绝绝不落盘或改写回执。
+    if (error?.code === 'UNAUTHORIZED') return;
+    try {
+      await store.withLock(async () => {
+        // 持锁实时重读，不能依据锁外快照覆盖已提交或不同请求的回执。
+        const current = await receipts.readRaw(operationId).catch(() => null);
+        if (current && isCommittedReceiptStatus(current.status)) return;
+        if (current && current.requestHash !== requestHash) return;
+        const at = timestamp();
+        const record = {
+          version: 1, operationId, scopeId: activeScopeId, requestHash, status,
+          committed: false, result: null, error: serializeTxError(error), refresh: null,
+          baseline: Array.isArray(baseline) ? baseline : [], dependencies: Array.isArray(dependencies) ? dependencies : [],
+          createdAt: current?.createdAt ?? at, updatedAt: at,
+        };
+        await saveReceiptSafe(record);
+      });
+    } catch {
+      // 落失败回执不能掩盖原始业务错误。
+    }
+  }
+  async function performRefresh(operationId, record, requestInput = null) {
+    if (!refreshCallback) {
+      return {
+        refresh: { required: false, ok: true, attempts: 0, refreshedAt: null },
+        error: null, persistedStatus: 'committed',
+      };
+    }
+    const prevEffect = await receipts.readEffectRaw(operationId).catch(() => null);
+    const attempts = Number.isInteger(prevEffect?.attempts) ? prevEffect.attempts + 1 : 1;
+    const startedAt = timestamp();
+    try {
+      await receipts.putEffect(operationId, { state: 'running', attempts, startedAt, updatedAt: startedAt });
+    } catch (journalError) {
+      const failure = serializeTxError(journalError);
+      failure.code = failure.code === 'ERROR' ? 'REFRESH_JOURNAL_FAILED' : failure.code;
+      return {
+        refresh: { required: true, ok: false, attempts: 0, lastError: failure, refreshedAt: null },
+        error: failure, persistedStatus: 'committed_refresh_failed',
+      };
+    }
+    try {
+      await refreshCallback({
+        operationId, scopeId: activeScopeId, result: record.result,
+        changes: record.result?.changes ?? [], resultRecord: record,
+        ...(requestInput ? { request: requestInput } : {}),
+      });
+      const refreshedAt = timestamp();
+      await receipts.putEffect(operationId, { state: 'done', attempts, refreshedAt, updatedAt: refreshedAt }).catch(() => {});
+      return {
+        refresh: { required: true, ok: true, attempts, refreshedAt },
+        error: null, persistedStatus: 'committed',
+      };
+    } catch (refreshError) {
+      const failure = serializeTxError(refreshError);
+      if (failure.code === 'ERROR') failure.code = 'REFRESH_FAILED';
+      const failedAt = timestamp();
+      await receipts.putEffect(operationId, { state: 'failed', attempts, lastError: failure, failedAt, updatedAt: failedAt }).catch(() => {});
+      return {
+        refresh: { required: true, ok: false, attempts, lastError: failure, refreshedAt: null },
+        error: failure, persistedStatus: 'committed_refresh_failed',
+      };
+    }
+  }
+  async function finalizeCommittedReceipt({
+    operationId, requestHash, result, baseline = [], dependencies = [],
+    existingRaw = null, replay = false, requestInput = null,
+  }) {
+    const at = timestamp();
+    const createdAt = existingRaw?.createdAt ?? at;
+    let refresh = existingRaw?.refresh ?? { required: false, ok: true, attempts: 0, refreshedAt: null };
+    let error = existingRaw?.error ?? null;
+    let status = existingRaw?.status === 'committed_refresh_failed' ? 'committed_refresh_failed' : 'committed';
+    let responseStatus = replay ? 'unchanged' : status;
+    if (replay) {
+      const marker = await receipts.readEffectRaw(operationId).catch(() => null);
+      if (marker) {
+        const attempts = Number.isInteger(marker.attempts) ? marker.attempts : 1;
+        if (marker.state === 'done') {
+          refresh = { required: true, ok: true, attempts, refreshedAt: marker.refreshedAt ?? null };
+          error = null;
+          status = 'committed';
+          responseStatus = existingRaw?.status === 'committed_refresh_failed' ? 'committed_refresh_failed' : 'unchanged';
+        } else {
+          const failure = marker.lastError ?? {
+            code: marker.state === 'running' ? 'REFRESH_INTERRUPTED' : 'REFRESH_FAILED',
+            message: marker.state === 'running'
+              ? 'previous refresh outcome is unknown after interruption; automatic refresh was not repeated'
+              : 'previous projection refresh failed',
+          };
+          refresh = { required: true, ok: false, attempts, lastError: failure, refreshedAt: null };
+          error = failure;
+          status = 'committed_refresh_failed';
+          responseStatus = 'committed_refresh_failed';
+        }
+      } else if (existingRaw?.status === 'committed_refresh_failed') {
+        // 已有回执明确记载“已提交但刷新失败”：重放绝不能自动再次刷新，
+        // 只能由显式补刷新入口再试。
+        refresh = existingRaw.refresh ?? { required: true, ok: false, attempts: 1, refreshedAt: null };
+        error = existingRaw.error ?? null;
+        status = 'committed_refresh_failed';
+        responseStatus = 'committed_refresh_failed';
+      } else if (refreshCallback) {
+        const outcome = await performRefresh(operationId, { operationId, scopeId: activeScopeId, result }, requestInput);
+        refresh = outcome.refresh;
+        error = outcome.error;
+        status = outcome.persistedStatus;
+        responseStatus = status === 'committed' ? 'unchanged' : 'committed_refresh_failed';
+      } else {
+        refresh = { required: false, ok: true, attempts: 0, refreshedAt: null };
+        error = null;
+        status = 'committed';
+        responseStatus = existingRaw?.status === 'committed_refresh_failed' ? 'committed_refresh_failed' : 'unchanged';
+      }
+    } else if (refreshCallback) {
+      const outcome = await performRefresh(operationId, { operationId, scopeId: activeScopeId, result }, requestInput);
+      refresh = outcome.refresh;
+      error = outcome.error;
+      status = outcome.persistedStatus;
+      responseStatus = status;
+    }
+    const updatedAt = timestamp();
+    const record = {
+      version: 1, operationId, scopeId: activeScopeId, requestHash,
+      status, committed: true, result, error, refresh,
+      baseline: Array.isArray(baseline) ? baseline : [],
+      dependencies: Array.isArray(dependencies) ? dependencies : [],
+      createdAt, updatedAt,
+    };
+    const saved = await saveReceiptSafe(record);
+    return receiptView(saved.stored, {
+      status: responseStatus,
+      ...(replay ? { replayed: true } : {}),
+      ...(saved.ok ? {} : { receiptPersisted: false, receiptError: saved.error }),
+    });
+  }
+  async function readReceipt(operationId, access = {}) {
+    if (!receipts) return null;
+    await authorizeReceiptAction('receipt.read', operationId, access);
+    const record = await receipts.readRaw(operationId);
+    return record ? receiptView(record) : null;
+  }
+  const queryReceipt = readReceipt;
+  async function listReceipts(access = {}) {
+    if (!receipts) return [];
+    await authorizeReceiptAction('receipt.list', null, access);
+    const rows = await receipts.list({ ...(access && typeof access === 'object' ? access : {}), authorize: () => true });
+    return rows.map((record) => receiptView(record));
+  }
+  async function retryRefresh(operationId, access = {}) {
+    if (!receipts) return null;
+    await authorizeReceiptAction('receipt.refresh', operationId, access);
+    const record = await receipts.readRaw(operationId);
+    if (!record) return null;
+    if (!record.committed || !record.result) return receiptView(record);
+    if (record.status === 'committed' || record.refresh?.ok === true || record.status === 'unchanged') {
+      return receiptView(record, { status: 'committed' });
+    }
+    if (!refreshCallback) {
+      return receiptView(record, { status: 'committed_refresh_failed' });
+    }
+    const marker = await receipts.readEffectRaw(operationId).catch(() => null);
+    if (marker?.state === 'done') {
+      const updatedAt = timestamp();
+      const completed = {
+        ...record, status: 'committed', committed: true, error: null,
+        refresh: { required: true, ok: true, attempts: marker.attempts ?? 1, refreshedAt: marker.refreshedAt ?? null },
+        updatedAt,
+      };
+      const saved = await saveReceiptSafe(completed);
+      return receiptView(saved.stored, saved.ok ? { status: 'committed' } : { status: 'committed', receiptPersisted: false, receiptError: saved.error });
+    }
+    const outcome = await performRefresh(operationId, record, null);
+    const next = {
+      ...record, status: outcome.persistedStatus, committed: true,
+      error: outcome.error, refresh: outcome.refresh, updatedAt: timestamp(),
+    };
+    const saved = await saveReceiptSafe(next);
+    return receiptView(saved.stored, saved.ok ? {} : { receiptPersisted: false, receiptError: saved.error });
+  }
+  const retryReceiptRefresh = retryRefresh;
+  async function validateProtectedBaseline({ input, rawChanges, changes, operationId }) {
+    const editor = normalizeTxEditor(input.editor);
+    const baselines = [];
+    const dependencies = [];
+    for (let i = 0; i < changes.length; i += 1) {
+      const c = changes[i];
+      const raw = rawChanges[i] ?? {};
+      const kind = c.kind;
+      const key = kind === 'topic' ? c.key : null;
+      const target = kind === 'core' ? 'core' : `topic:${key}`;
+      const rawMeta = raw.editBaseline ?? (Array.isArray(input.editBaseline) ? input.editBaseline[i] : input.editBaseline) ?? null;
+      const meta = rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? rawMeta : null;
+      const source = meta?.source === 'session' || meta?.source === 'tracker' ? 'session' : 'explicit';
+      const explicitExpected = c.expectedRevision;
+      let baseRaw;
+      let baselineRecord;
+      if (source === 'session') {
+        const actor = meta?.actor ?? editor?.actor ?? null;
+        const sessionId = meta?.sessionId ?? editor?.sessionId ?? null;
+        const wantedTarget = meta?.target ?? target;
+        if (wantedTarget !== target) {
+          throw attachConflictInfo(txError('REVISION_CONFLICT', 'edit baseline target does not match change target', {
+            operationId, target, baselineTarget: wantedTarget, reason: 'baseline-target-mismatch',
+          }), { baseline: meta, dependencies: [], currentRevision: null });
+        }
+        const entry = baselineTracker ? baselineTracker.getEntry({ actor, sessionId, scopeId: activeScopeId, target }) : null;
+        if (!entry) {
+          throw txError('BASELINE_REQUIRED', `missing edit baseline for ${target}: trusted read/injection snapshot is required before writing`, {
+            operationId, target, actor, sessionId, scopeId: activeScopeId, reason: 'missing-edit-baseline',
+          });
+        }
+        baselineRecord = { source: 'session', ...publicBaseline(entry.meta, target) };
+        baseRaw = rawRevisionFromVisible(entry.meta.baseRevision, kind, key);
+        if (explicitExpected !== baseRaw) {
+          const error = attachConflictInfo(txError('REVISION_CONFLICT', `change expectedRevision does not match captured edit baseline for ${target}`, {
+            operationId, target, baseline: baselineRecord, dependencies: [], currentRevision: null,
+            expectedRevision: explicitExpected, baseRevision: baseRaw, reason: 'baseline-revision-mismatch',
+          }), { baseline: baselineRecord, dependencies: [], currentRevision: null });
+          throw error;
+        }
+      } else {
+        baseRaw = explicitExpected;
+        if (meta && meta.source === 'explicit') {
+          const metaRaw = rawRevisionFromVisible(meta.baseRevision, kind, key);
+          if (metaRaw !== explicitExpected) {
+            throw attachConflictInfo(txError('REVISION_CONFLICT', `explicit baseline revision does not match change expectedRevision for ${target}`, {
+              operationId, target, baseline: publicBaseline(meta, target), dependencies: [],
+              expectedRevision: explicitExpected, baseRevision: metaRaw, reason: 'baseline-revision-mismatch',
+            }), { baseline: publicBaseline(meta, target), dependencies: [], currentRevision: null });
+          }
+          baselineRecord = { source: 'explicit', ...publicBaseline(meta, target) };
+        } else {
+          baselineRecord = {
+            source: 'explicit', actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null,
+            scopeId: activeScopeId, target, kind, key, baseRevision: explicitExpected,
+            baseDigest: null, capturedAt: null,
+          };
+        }
+      }
+      let item = null;
+      if (kind === 'core') item = await store.readCore();
+      else {
+        try { item = await store.readTopic(key); }
+        catch (error) { if (error?.code === 'NOT_FOUND') item = null; else throw error; }
+      }
+      const itemRevision = item?.revision ?? null;
+      const itemScope = item?.scopeId ?? activeScopeId;
+      const currentRaw = itemScope === activeScopeId ? itemRevision : null;
+      const dependency = {
+        target, kind, key, baseRevision: baseRaw, currentRevision: currentRaw,
+        changed: baseRaw !== currentRaw, baseDigest: baselineRecord.baseDigest ?? null,
+      };
+      dependencies.push(dependency);
+      baselines.push(baselineRecord);
+      if (baseRaw !== currentRaw) {
+        const error = attachConflictInfo(txError('REVISION_CONFLICT',
+          `edit baseline for ${target} is stale: base revision differs from current version; refusing blind overwrite (re-read or merge required)`, {
+            operationId, target, baseline: baselineRecord, dependencies: dependencies.slice(),
+            currentRevision: currentRaw, actualRevision: currentRaw,
+            expectedRevision: baseRaw, baseRevision: baseRaw, reason: 'stale-edit-baseline',
+          }), { baseline: baselineRecord, dependencies: dependencies.slice(), currentRevision: currentRaw });
+        error.dependencies = dependencies.slice();
+        error.baseline = baselineRecord;
+        error.currentRevision = currentRaw;
+        error.actualRevision = currentRaw;
+        throw error;
+      }
+    }
+    return { baselines, dependencies };
+  }
+  function captureBaselineInternal({ editor, kind, key = null, baseRevision = null, text = '', meta = null }) {
+    if (!txEnabled || !baselineTracker || !editor) return null;
+    const ed = normalizeTxEditor(editor);
+    if (!ed) return null;
+    return baselineTracker.capture({
+      actor: ed.actor ?? null, sessionId: ed.sessionId ?? null, scopeId: activeScopeId,
+      kind, key, baseRevision: baseRevision ?? null, text: text ?? '',
+      ...(meta && typeof meta === 'object' && !Array.isArray(meta) ? { meta } : {}),
+    });
+  }
   async function current(kind, key) {
     if (kind === 'core') return store.readCore();
     try { return await store.readTopic(key); }
@@ -213,10 +694,14 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       if (target !== t.targetRevision) fail('REVISION_CONFLICT', 'active target changed since read');
     }
   }
-  async function readCore() {
+  async function readCore(editor = null) {
     return store.withLock(async () => {
       const s = await store.snapshot();
-      return { ...s.core, revision: tokenFor('core', s.core, s.generation, timestamp()) };
+      const view = { ...s.core, revision: tokenFor('core', s.core, s.generation, timestamp()) };
+      if (txEnabled && editor) {
+        captureBaselineInternal({ editor, kind: 'core', baseRevision: view.revision, text: s.core.text ?? '' });
+      }
+      return view;
     });
   }
   function project(s) {
@@ -227,54 +712,95 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
     return hash(JSON.stringify([rootId, activeScopeId, s.generation, s.groupsRevision,
       s.core.scopeId, s.core.revision, s.topics.map(t => [t.key, t.scopeId, t.revision])]));
   }
-  async function readIndexSnapshot() {
+  async function readIndexSnapshot(editor = null) {
     const s = await store.snapshot({ includeGroups: true });
     const at = timestamp();
+    const topics = s.topics.map(t => ({ ...t, revision: tokenFor('topic', t, s.generation, at) }));
+    if (txEnabled && editor) {
+      captureBaselineInternal({ editor, kind: 'core', baseRevision: tokenFor('core', s.core, s.generation, at), text: s.core.text });
+      for (const t of topics) {
+        captureBaselineInternal({ editor, kind: 'topic', key: t.key, baseRevision: t.revision, text: t.body ?? '',
+          meta: { title: t.title, summary: t.summary, group: Array.isArray(t.group) ? t.group : [] } });
+      }
+    }
     return { activeScopeId, signature: indexSignature(s), groups: s.groups, groupsRevision: s.groupsRevision,
       coreText: s.core.text, projection: project(s),
       topicRevisions: Object.fromEntries(s.topics.map(t => [t.key, t.revision])),
-      topics: s.topics.map(t => ({ ...t, revision: tokenFor('topic', t, s.generation, at) })) };
+      topics };
   }
-  async function readCoreView({ includeDirectory = false } = {}) {
+  async function readCoreView(options = {}, editorOverride = null) {
+    // 0.7-03：支持 readCoreView(editor) / readCoreView({editor}) / readCoreView({includeDirectory}, editor)。
+    const rawOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const looksLikeEditor = !('includeDirectory' in rawOptions) && !('editor' in rawOptions)
+      && (typeof rawOptions.actor === 'string' || typeof rawOptions.sessionId === 'string');
+    const includeDirectory = !looksLikeEditor && rawOptions.includeDirectory === true;
+    const editor = editorOverride ?? rawOptions.editor ?? (looksLikeEditor ? rawOptions : null);
     return store.withLock(async () => {
       const s = await store.snapshot({ includeGroups: true });
       const projection = project(s);
       const { text: rendered, diagnostics } = projection;
-      // body = 磁盘上的 core 正文（不含派生索引）。面板编辑必须写回 body，
-      // 否则会把渲染出来的索引一起固化进 core（core_write 不剥离索引）。
-      return { text: rendered, ...(diagnostics.length ? { indexDiagnostics: diagnostics } : {}),
+      const view = {
+        text: rendered, ...(diagnostics.length ? { indexDiagnostics: diagnostics } : {}),
         ...(includeDirectory ? { directorySnapshot: { projection,
           activeScopeId, signature: indexSignature(s), coreText: s.core.text, groups: s.groups, groupsRevision: s.groupsRevision, topics: s.topics,
           topicRevisions: Object.fromEntries(s.topics.map(t => [t.key, t.revision])),
         } } : {}),
         body: s.core.text,
-        revision: tokenFor('core', s.core, s.generation, timestamp(), hash(rendered)), scopeId: s.core.scopeId };
+        revision: tokenFor('core', s.core, s.generation, timestamp(), hash(rendered)), scopeId: s.core.scopeId,
+      };
+      if (txEnabled && editor) {
+        captureBaselineInternal({ editor, kind: 'core', baseRevision: view.revision, text: view.body });
+        if (includeDirectory) {
+          const issuedAt = timestamp();
+          for (const item of s.topics) {
+            captureBaselineInternal({
+              editor, kind: 'topic', key: item.key,
+              baseRevision: tokenFor('topic', item, s.generation, issuedAt),
+              text: item.body ?? '',
+              meta: { title: item.title, summary: item.summary, group: Array.isArray(item.group) ? item.group : [] },
+            });
+          }
+        }
+      }
+      return view;
     });
   }
-  async function readTopic(key) {
+  async function readTopic(key, editor = null) {
     validateKey(key);
     return store.withLock(async () => {
       const s = await store.snapshot();
       const item = await store.readTopic(key);
-      return { ...item,
+      const view = { ...item,
         // 0.5 A 线：保留策略两字段透出（store 读路径已补缺省值，?? 只兜旧快照形状）。
         retention: item.retention ?? DEFAULT_RETENTION,
         archiveOrigin: item.archiveOrigin ?? DEFAULT_ARCHIVE_ORIGIN,
         revision: tokenFor('topic', item, s.generation, timestamp()) };
+      if (txEnabled && editor) {
+        captureBaselineInternal({ editor, kind: 'topic', key: item.key, baseRevision: view.revision, text: item.body ?? '',
+          meta: { title: item.title, summary: item.summary, group: Array.isArray(item.group) ? item.group : [] } });
+      }
+      return view;
     });
   }
-  async function listTopics() {
+  async function listTopics(editor = null) {
     return store.withLock(async () => {
       const s = await store.snapshot(); const at = timestamp();
       // 归档标记供面板第二批接线（L3 页归档徽章/排序）使用：
       // archived 布尔 + 原始 archivedAt（缺省 = 未归档，字段省略）。
       // 0.5 A 线：retention/archiveOrigin 透出（B 线 memory_read 组目录按成员
       // 目录消费 retention 字段；store 读路径已补缺省值，?? 只兜旧快照形状）。
-      return s.topics.map(item => ({ ...item,
+      const rows = s.topics.map(item => ({ ...item,
         archived: typeof item.archivedAt === 'string' && item.archivedAt.length > 0,
         retention: item.retention ?? DEFAULT_RETENTION,
         archiveOrigin: item.archiveOrigin ?? DEFAULT_ARCHIVE_ORIGIN,
         revision: tokenFor('topic', item, s.generation, at) }));
+      if (txEnabled && editor) {
+        for (const row of rows) {
+          captureBaselineInternal({ editor, kind: 'topic', key: row.key, baseRevision: row.revision, text: row.body ?? '',
+            meta: { title: row.title, summary: row.summary, group: Array.isArray(row.group) ? row.group : [] } });
+        }
+      }
+      return rows;
     });
   }
   async function search(query) {
@@ -312,13 +838,250 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       || (a.entry.key < b.entry.key ? -1 : a.entry.key > b.entry.key ? 1 : 0));
     return [...active, ...archivedPairs.map(p => p.entry)];
   }
-  async function readPersona() {
-    return personaAdapter ? personaAdapter.read() : { name: null, text: null };
+  async function readPersona(editor = null) {
+    const persona = personaAdapter ? await personaAdapter.read() : { name: null, text: null };
+    if (txEnabled && editor) {
+      captureBaselineInternal({ editor, kind: 'persona', baseRevision: persona?.revision ?? null, text: persona?.text ?? '' });
+    }
+    return persona;
   }
+  function captureEditBaseline(args = {}) {
+    if (!txEnabled || !baselineTracker) return null;
+    const { editor, kind, key = null, baseRevision = null, text = '', meta = null } = args && typeof args === 'object' ? args : {};
+    return captureBaselineInternal({ editor, kind, key, baseRevision, text, meta });
+  }
+  async function mutateMemoryProtected({ input, tokens, changes, beforeCommit, requestHash }) {
+    const operationId = input.operationId;
+    const rawChanges = Array.isArray(input.changes) ? input.changes : [];
+    const editor = normalizeTxEditor(input.editor);
+    const accessBase = { editor, actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null };
+    const existingEarly = await receipts.readRaw(operationId).catch(() => null);
+    if (existingEarly && existingEarly.requestHash === requestHash && isCommittedReceiptStatus(existingEarly.status)) {
+      await store.withLock(async () => {
+        if (beforeCommit) await beforeCommit();
+        await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+      });
+      const replayStatus = existingEarly.status === 'committed_refresh_failed' ? 'committed_refresh_failed' : 'unchanged';
+      return receiptView(existingEarly, { status: replayStatus, replayed: true });
+    }
+    let baselineList = [];
+    let depsList = [];
+    let result = null;
+    let replayDetected = false;
+    try {
+      result = await store.withLock(async () => {
+        // 受保护路径：锁内先复核实时授权（包括重放/重复请求），再碰回执或磁盘。
+        if (beforeCommit) await beforeCommit();
+        const existing = await receipts.readRaw(operationId);
+        if (existing) {
+          // 任何已有回执的命中都必须先复核实时重放授权；撤权后不得返回结果或泄漏存在性。
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+          if (existing.requestHash !== requestHash) {
+            throw txError('REVISION_CONFLICT', `operationId "${operationId}" already exists with a different payload`, {
+              operationId, reason: 'operation-id-payload-mismatch', recordedStatus: existing.status ?? null,
+            });
+          }
+          if (isCommittedReceiptStatus(existing.status)) {
+            replayDetected = true;
+            return existing.result;
+          }
+        }
+        let priorJournal = null;
+        try { priorJournal = await readJournal(store.rootReal, operationId); } catch { priorJournal = null; }
+        const priorCommitted = priorJournal && !priorJournal.corrupted && priorJournal.phase === 'committed';
+        // 事务模式不以 token 的整库 generation 当乐观锁：无关对象提交只推进 generation，
+        // 目标依赖由 validateProtectedBaseline 的逐目标版本比较与 store CAS 复核。
+        const expectedGeneration = input.expectedGeneration ?? undefined;
+        const checkIndex = input.expectedIndexSignature === undefined ? undefined : snapshot => {
+          if (indexSignature(snapshot) !== input.expectedIndexSignature) fail('REVISION_CONFLICT', '目录已变更，请重新预览');
+        };
+        const commitArgs = {
+          operationId, expectedGeneration,
+          ...(input.approvalDigest !== undefined ? { approvalDigest: input.approvalDigest } : {}),
+          ...(input.approvedAt !== undefined ? { approvedAt: input.approvedAt } : {}),
+          changes,
+          ...(input.groups !== undefined ? { groups: input.groups } : {}),
+        };
+        if (priorCommitted) {
+          // 回执丢失后的重放：只复核实时授权与 journal 载荷；已生效的 CAS 前提不再要求。
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+          const replayResult = await store.commit(commitArgs, checkIndex);
+          replayDetected = true;
+          return scopedReceipt(replayResult);
+        }
+        const validation = await validateProtectedBaseline({ input, rawChanges, changes, operationId });
+        baselineList = validation.baselines;
+        depsList = validation.dependencies;
+        try {
+          const committed = await guards.run(async () => {}, () => store.commit(commitArgs, checkIndex));
+          return scopedReceipt(committed);
+        } catch (error) {
+          if (error?.code === 'REVISION_CONFLICT') {
+            const lastBaseline = baselineList.at(-1) ?? null;
+            let currentRaw = error.details?.currentRevision ?? error.details?.actualRevision ?? error.currentRevision ?? null;
+            let deps = Array.isArray(error.details?.dependencies) ? error.details.dependencies.slice() : null;
+            try {
+              if (changes.length > 0) {
+                const ch = changes[changes.length - 1];
+                let item = null;
+                if (ch.kind === 'core') item = await store.readCore();
+                else { try { item = await store.readTopic(ch.key); } catch { item = null; } }
+                const latest = (item?.scopeId ?? activeScopeId) === activeScopeId ? (item?.revision ?? null) : null;
+                currentRaw = latest;
+                if (deps && deps.length > 0) {
+                  deps = deps.map((dep, idx) => idx === deps.length - 1 ? { ...dep, currentRevision: latest, changed: dep.baseRevision !== latest } : dep);
+                } else if (depsList.length > 0) {
+                  deps = depsList.map((dep, idx) => idx === depsList.length - 1 ? { ...dep, currentRevision: latest, changed: dep.baseRevision !== latest } : dep);
+                }
+              }
+            } catch { /* 诊断补充不得掩盖原始冲突 */ }
+            attachConflictInfo(error, {
+              baseline: error.details?.baseline ?? error.baseline ?? lastBaseline,
+              dependencies: deps ?? (depsList.length ? depsList.slice() : []),
+              currentRevision: currentRaw,
+              actualRevision: error.details?.actualRevision ?? error.actualRevision ?? currentRaw,
+            });
+            if (error.currentRevision === undefined) error.currentRevision = currentRaw;
+            if (error.actualRevision === undefined) error.actualRevision = currentRaw;
+          }
+          throw error;
+        }
+      });
+    } catch (error) {
+      const status = error?.code === 'REVISION_CONFLICT' ? 'conflict' : 'rejected';
+      await recordFailureReceipt({
+        operationId, requestHash, status, error,
+        baseline: error?.details?.baseline ? [error.details.baseline] : baselineList,
+        dependencies: error?.details?.dependencies ?? depsList,
+      });
+      throw error;
+    }
+    const existingAfter = existingEarly ?? await receipts.readRaw(operationId).catch(() => null);
+    return finalizeCommittedReceipt({
+      operationId, requestHash, result, baseline: baselineList, dependencies: depsList,
+      existingRaw: existingAfter, replay: replayDetected, requestInput: input,
+    });
+  }
+
+  async function mutatePersonaProtected({ input, beforeCommit, requestHash, personaChange }) {
+    const operationId = input.operationId;
+    const editor = normalizeTxEditor(input.editor);
+    const accessBase = { editor, actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null };
+    const existingEarly = await receipts.readRaw(operationId).catch(() => null);
+    let baselineList = [];
+    let depsList = [];
+    let adapterMode = null;
+    let result;
+    try {
+      result = await personaAdapter.commit(input, {
+        beforeCommit: async (ctx) => {
+          const event = ctx && typeof ctx === 'object' ? ctx : {};
+          const mode = event.mode === 'replay' ? 'replay' : 'commit';
+          if (beforeCommit) await beforeCommit({ ...event, mode });
+          adapterMode = mode;
+          if (mode === 'replay') {
+            await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+            return;
+          }
+          const rawMeta = input.editBaseline ?? null;
+          const meta = rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? rawMeta : null;
+          const source = meta?.source === 'session' || meta?.source === 'tracker' ? 'session' : 'explicit';
+          const expectedRaw = personaChange.expectedRevision;
+          let currentRaw;
+          if (event.current && Object.hasOwn(event.current, 'hash')) currentRaw = event.current.hash ?? null;
+          else {
+            try { currentRaw = (await personaAdapter.read())?.revision ?? null; }
+            catch { currentRaw = expectedRaw; }
+          }
+          let baselineRecord;
+          let baseRaw = expectedRaw;
+          if (source === 'session') {
+            const actor = meta?.actor ?? editor?.actor ?? null;
+            const sessionId = meta?.sessionId ?? editor?.sessionId ?? null;
+            const entry = baselineTracker ? baselineTracker.getEntry({ actor, sessionId, scopeId: activeScopeId, target: 'persona' }) : null;
+            if (!entry) {
+              throw txError('BASELINE_REQUIRED', 'missing edit baseline for persona: trusted read/injection snapshot is required before writing', {
+                operationId, target: 'persona', actor, sessionId, scopeId: activeScopeId, reason: 'missing-edit-baseline',
+              });
+            }
+            baselineRecord = { source: 'session', ...publicBaseline(entry.meta, 'persona') };
+            baseRaw = rawRevisionFromVisible(entry.meta.baseRevision, 'persona', null);
+            if (expectedRaw !== baseRaw) {
+              throw txError('REVISION_CONFLICT', 'persona change expectedRevision does not match captured edit baseline', {
+                operationId, target: 'persona', baseline: baselineRecord, dependencies: [],
+                expectedRevision: expectedRaw, baseRevision: baseRaw, reason: 'baseline-revision-mismatch',
+              });
+            }
+          } else if (meta && meta.source === 'explicit') {
+            const metaRaw = rawRevisionFromVisible(meta.baseRevision, 'persona', null);
+            if (metaRaw !== expectedRaw) {
+              throw txError('REVISION_CONFLICT', 'explicit persona baseline revision does not match change expectedRevision', {
+                operationId, target: 'persona', baseline: publicBaseline(meta, 'persona'), dependencies: [],
+                expectedRevision: expectedRaw, baseRevision: metaRaw, reason: 'baseline-revision-mismatch',
+              });
+            }
+            baselineRecord = { source: 'explicit', ...publicBaseline(meta, 'persona') };
+          } else {
+            baselineRecord = {
+              source: 'explicit', actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null,
+              scopeId: activeScopeId, target: 'persona', kind: 'persona', key: null,
+              baseRevision: expectedRaw, baseDigest: null, capturedAt: null,
+            };
+          }
+          const dependency = {
+            target: 'persona', kind: 'persona', key: null,
+            baseRevision: baseRaw, currentRevision: currentRaw,
+            changed: baseRaw !== currentRaw, baseDigest: baselineRecord.baseDigest ?? null,
+          };
+          baselineList = [baselineRecord];
+          depsList = [dependency];
+          if (baseRaw !== currentRaw) {
+            throw attachConflictInfo(txError('REVISION_CONFLICT',
+              'edit baseline for persona is stale: base revision differs from current card; refusing blind overwrite', {
+                operationId, target: 'persona', baseline: baselineRecord, dependencies: [dependency],
+                currentRevision: currentRaw, actualRevision: currentRaw,
+                expectedRevision: baseRaw, baseRevision: baseRaw, reason: 'stale-edit-baseline',
+              }), { baseline: baselineRecord, dependencies: [dependency], currentRevision: currentRaw });
+          }
+        },
+      });
+    } catch (error) {
+      let failure = error;
+      if (failure?.code === 'INVALID_INPUT' && typeof failure.message === 'string'
+        && /already used with a different persona payload/i.test(failure.message)) {
+        failure = txError('REVISION_CONFLICT', 'operationId was already used with a different persona payload', {
+          operationId, target: 'persona', reason: 'same-operation-different-payload',
+          baseline: baselineList, dependencies: depsList,
+        });
+      }
+      const status = failure?.code === 'REVISION_CONFLICT' ? 'conflict' : 'rejected';
+      await recordFailureReceipt({
+        operationId, requestHash, status, error: failure,
+        baseline: failure?.details?.baseline ? [failure.details.baseline] : baselineList,
+        dependencies: failure?.details?.dependencies ?? depsList,
+      });
+      throw failure;
+    }
+    const scoped = scopedReceipt(result);
+    const replay = adapterMode === 'replay';
+    const existingAfter = existingEarly && existingEarly.requestHash === requestHash
+      ? existingEarly : await receipts.readRaw(operationId).catch(() => null);
+    return finalizeCommittedReceipt({
+      operationId, requestHash, result: scoped, baseline: baselineList, dependencies: depsList,
+      existingRaw: existingAfter, replay, requestInput: input,
+    });
+  }
+
   async function mutate(request, beforeCommit) {
     record(request, 'request'); noScope(request);
     if (!Array.isArray(request.changes) || (!request.changes.length && request.groups === undefined)) fail('INVALID_INPUT', 'changes must be nonempty without groups');
     const input = structuredClone(request); // freeze identity across awaits/caller mutation
+    if (txEnabled) {
+      const opId = input.operationId;
+      if (typeof opId !== 'string' || opId.length === 0 || !opId.isWellFormed()) {
+        fail('INVALID_INPUT', 'operationId must be a non-empty string');
+      }
+    }
     for (const c of input.changes) { record(c, 'change'); noScope(c); }
     const personas = input.changes.filter(c => c.kind === 'persona');
     if (personas.length) {
@@ -328,17 +1091,39 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
       // 同批会把 groups 静默丢弃，显式拒绝（防静默丢数据，groups 通路自身防线）。
       if (input.groups !== undefined) fail('INVALID_INPUT', 'persona changes cannot carry a groups field');
       const c = personas[0]; text(c.text, 'persona text');
-      if (!('expectedRevision' in c)) fail('INVALID_INPUT', 'expectedRevision is required');
+      if (!('expectedRevision' in c)) {
+        if (txEnabled) throw txError('BASELINE_REQUIRED', 'persona change requires explicit expectedRevision or a captured edit baseline', {
+          operationId: input.operationId, target: 'persona', reason: 'missing-expected-revision',
+        });
+        fail('INVALID_INPUT', 'expectedRevision is required');
+      }
       if (!c.text.length || c.text.length > validated.persona.maxChars) fail('INVALID_INPUT', 'persona length outside configured limit');
+      if (txEnabled) {
+        const requestHash = hash(stable({ scopeId: activeScopeId, kind: 'persona', text: c.text, expectedRevision: c.expectedRevision }));
+        return mutatePersonaProtected({ input, beforeCommit, requestHash, personaChange: c });
+      }
+      // 0.7-02 工程债：即便未启用事务模式，锁内 beforeCommit（expectedEpoch / 授权复核）
+      // 也必须透传到 persona adapter，在它取得自身文件锁之后、任何重放返回或落盘之前执行。
+      if (typeof beforeCommit === 'function') {
+        return personaAdapter.commit(input, {
+          beforeCommit: async (ctx) => { await beforeCommit(ctx); },
+        });
+      }
       return personaAdapter.commit(input);
     }
     // All normalization is deterministic from the caller request/token. In particular,
     // no fresh now()/generation is introduced on a retry of the same operationId.
 
     const tokens = [];
-    const changes = input.changes.map(c => {
+    const changes = input.changes.map((c, index) => {
       if (!['core', 'topic'].includes(c.kind)) fail('INVALID_INPUT', 'unsupported change kind');
-      if (!('expectedRevision' in c)) fail('INVALID_INPUT', 'expectedRevision is required');
+      if (!('expectedRevision' in c)) {
+        if (txEnabled) throw txError('BASELINE_REQUIRED', `changes[${index}] requires explicit expectedRevision or a captured edit baseline`, {
+          operationId: input.operationId, target: c.kind === 'core' ? 'core' : `topic:${c.key ?? ''}`,
+          kind: c.kind, key: c.kind === 'topic' ? (c.key ?? null) : null, reason: 'missing-expected-revision',
+        });
+        fail('INVALID_INPUT', 'expectedRevision is required');
+      }
       if (c.kind === 'topic') validateKey(c.key);
       const token = typeof c.expectedRevision === 'string' && c.expectedRevision.startsWith(PREFIX)
         ? parseToken(c.expectedRevision, c.kind, c.kind === 'topic' ? c.key : null) : null;
@@ -460,6 +1245,17 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
     });
     const generations = new Set(tokens.map(t => t.generation));
     if (generations.size > 1) fail('REVISION_CONFLICT', 'batch tokens must come from one generation');
+    if (txEnabled) {
+      const requestHash = hash(stable({
+        scopeId: activeScopeId,
+        ...(input.expectedGeneration !== undefined && input.expectedGeneration !== null ? { expectedGeneration: input.expectedGeneration } : {}),
+        ...(input.approvalDigest !== undefined ? { approvalDigest: input.approvalDigest } : {}),
+        ...(input.approvedAt !== undefined ? { approvedAt: input.approvedAt } : {}),
+        changes,
+        ...(input.groups !== undefined ? { groups: input.groups } : {}),
+      }));
+      return mutateMemoryProtected({ input, tokens, changes, beforeCommit, requestHash });
+    }
     return store.withLock(async () => {
       // Keep the operation identity stable for raw null/SHA retries. Resource CAS
       // still runs under this lock; only caller/token generations join the request.
@@ -505,5 +1301,10 @@ export async function createShioriService({ root, activeScopeId, config = {}, pe
     const entry = await store.readApprovedCommit(operationId, approvalDigest);
     return entry && { approvedAt: entry.approvedAt, result: scopedReceipt(entry.result) };
   }
-  return Object.freeze({ readPersona, readCore, readCoreView, readIndexSnapshot, readTopic, listTopics, search, mutate, readApprovedCommit });
+  return Object.freeze({
+    readPersona, readCore, readCoreView, readIndexSnapshot, readTopic, listTopics, search, mutate, readApprovedCommit,
+    activeScopeId, editBaselineTracker: baselineTracker, txMode: txEnabled,
+    captureEditBaseline,
+    readReceipt, queryReceipt, listReceipts, retryRefresh, retryReceiptRefresh,
+  });
 }

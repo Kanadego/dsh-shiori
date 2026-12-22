@@ -29,6 +29,7 @@ import { groupSoftLimitWarning } from "../core/topics.mjs";
 // core/groups.mjs 导入。core 只留纯逻辑、storage 承接文件 I/O，依赖单向无环。
 import { readGroups, writeGroups, deleteGroup } from "../storage/groups.mjs";
 import { planGroupMigration, validateGroupEntry } from "../core/groups.mjs";
+import { createEditBaselineTracker, targetFor as editBaselineTarget, baselineRequiredError } from "./edit-baseline.mjs";
 
 /** 派生索引标题（src/core/render.mjs INDEX_HEADER 的稳定前缀，子串拦截用：正文含渲染头即拒）。正文与索引在读取时拼接，正文里不得自带。 */
 const DERIVED_INDEX_HEADER = "## 主题记忆索引";
@@ -133,7 +134,7 @@ function noteActivity(activity, event) {
 function writeReceipt(mutateResult, scopeFallback) {
   const changes = mutateResult.changes ?? [];
   const first = changes[0] ?? {};
-  return {
+  const receipt = {
     operationId: mutateResult.operationId,
     generation: mutateResult.generation,
     revision: first.afterRevision ?? null,
@@ -141,6 +142,14 @@ function writeReceipt(mutateResult, scopeFallback) {
     projection: "written-pending-projection",
     changes,
   };
+  // 0.7-03 事务回执字段只在受保护服务返回时透出；legacy 路径形状保持不变。
+  if (mutateResult.status !== undefined) receipt.status = mutateResult.status;
+  if (mutateResult.committed !== undefined) receipt.committed = mutateResult.committed;
+  if (mutateResult.error !== undefined) receipt.error = mutateResult.error;
+  if (mutateResult.refresh !== undefined) receipt.refresh = mutateResult.refresh;
+  if (mutateResult.baseline !== undefined) receipt.baseline = mutateResult.baseline;
+  if (mutateResult.dependencies !== undefined) receipt.dependencies = mutateResult.dependencies;
+  return receipt;
 }
 
 /**
@@ -163,7 +172,7 @@ function writeReceipt(mutateResult, scopeFallback) {
  *   注入后 memory_read / memory_search 的成功读与 memory_append / memory_rewrite
  *   的成功写在返回后 fire-and-forget 入账，绝不阻塞、绝不影响工具语义。
  */
-export function createCompatTools({ service, getSessionInfo, config, now, readonlyGuard, dataRoot, activity } = {}) {
+export function createCompatTools({ service, getSessionInfo, config, now, readonlyGuard, dataRoot, activity, editBaseline, editBaselineTracker, txMode = false, protectEdits = false } = {}) {
   if (!service || typeof service.mutate !== "function") {
     throw INVALID_INPUT("service with mutate() is required", {});
   }
@@ -172,6 +181,121 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
     ? config.persona.maxChars
     : FALLBACK_PERSONA_MAX_CHARS;
   const clock = now ?? (() => new Date());
+  const givenTracker = editBaseline && typeof editBaseline === "object"
+    ? editBaseline
+    : (editBaselineTracker && typeof editBaselineTracker === "object" ? editBaselineTracker : null);
+  // 只有显式启用保护模式（或注入基准追踪器）才走新路径；无 options 的既有调用保持
+  // legacy read-then-CAS 逐字节兼容。
+  const serviceProtected = service.txMode === true || service.editBaselineTracker != null;
+  const baselineEnabled = txMode === true || protectEdits === true
+    || givenTracker !== null || editBaseline === true || editBaselineTracker === true
+    || serviceProtected;
+  const baselineTracker = baselineEnabled
+    ? (givenTracker ?? createEditBaselineTracker({ now: clock }))
+    : null;
+
+  function sessionEditor() {
+    let info = {};
+    try { info = getSessionInfo?.() ?? {}; } catch { info = {}; }
+    const rawSession = typeof info.sessionId === "string" && info.sessionId.length > 0 ? info.sessionId : null;
+    const rawActor = typeof info.actor === "string" && info.actor.length > 0 ? info.actor : null;
+    const scopeId = typeof info.scopeId === "string" && info.scopeId.length > 0
+      ? info.scopeId
+      : (typeof service.activeScopeId === "string" && service.activeScopeId.length > 0 ? service.activeScopeId : null);
+    return { actor: rawActor ?? rawSession ?? "local", sessionId: rawSession, scopeId };
+  }
+
+  function serviceEditorArg() {
+    const ed = sessionEditor();
+    return { actor: ed.actor, sessionId: ed.sessionId };
+  }
+
+  function captureBaseline({ kind, key = null, revision = null, text = "", meta = null }) {
+    if (!baselineEnabled) return null;
+    const ed = sessionEditor();
+    const record = baselineTracker.capture({
+      actor: ed.actor, sessionId: ed.sessionId, scopeId: ed.scopeId,
+      kind, key, baseRevision: revision ?? null, text: text ?? "",
+      ...(meta ? { meta } : {}),
+    });
+    // 若 tools 与 service 各持独立 tracker，读时同步镜像到 service 的追踪器，
+    // 使 service 能在锁内校验“最近可信读取”。
+    if (service.editBaselineTracker !== baselineTracker && typeof service.captureEditBaseline === "function") {
+      try {
+        service.captureEditBaseline({
+          editor: { actor: ed.actor, sessionId: ed.sessionId },
+          kind, key, baseRevision: revision ?? null, text: text ?? "",
+          ...(meta ? { meta } : {}),
+        });
+      } catch {
+        // 镜像失败不阻断读取；写时服务会再次校验并拒绝缺基准。
+      }
+    }
+    return record;
+  }
+
+  function resolveWriteBaseline({ tool, kind, key = null, args, requireContent = false }) {
+    const target = editBaselineTarget(kind, key);
+    const ed = sessionEditor();
+    const scopeId = ed.scopeId;
+    const query = { actor: ed.actor, sessionId: ed.sessionId, scopeId, target };
+    if (Object.hasOwn(args, "expectedRevision")) {
+      const revision = args.expectedRevision;
+      if (revision !== null && typeof revision !== "string") {
+        throw INVALID_INPUT("`expectedRevision` must be a string or null", { expectedRevision: revision });
+      }
+      const prior = baselineTracker.getEntry(query);
+      if (requireContent) {
+        if (!prior) {
+          throw baselineRequiredError(
+            `${tool}: appending requires a prior read baseline to reconstruct the body; call memory_read / soul_read first (write-time read-then-CAS is disabled in protected mode)`,
+            { tool, actor: ed.actor, sessionId: ed.sessionId, scopeId, target, kind, key, reason: "missing-edit-baseline-for-append" },
+          );
+        }
+        if (prior.meta.baseRevision !== revision) {
+          const error = new Error(`${tool}: explicit expectedRevision does not match the captured baseline content; re-read before writing`);
+          error.code = "REVISION_CONFLICT";
+          error.details = {
+            tool, actor: ed.actor, sessionId: ed.sessionId, scopeId, target,
+            baseline: prior.meta,
+            dependencies: [{ target, baseRevision: prior.meta.baseRevision, expectedRevision: revision, changed: true }],
+            expectedRevision: revision,
+          };
+          throw error;
+        }
+      }
+      return {
+        baseRevision: revision,
+        content: prior?.content ?? null,
+        priorMeta: prior?.meta ?? null,
+        baselineMeta: {
+          source: "explicit", actor: ed.actor, sessionId: ed.sessionId, scopeId,
+          target, kind, key,
+          baseRevision: revision, baseDigest: prior?.meta?.baseDigest ?? null,
+          capturedAt: prior?.meta?.capturedAt ?? null,
+        },
+      };
+    }
+    const entry = baselineTracker.getEntry(query);
+    if (!entry) {
+      throw baselineRequiredError(
+        `${tool}: no edit baseline for ${target} in this session; call memory_read / soul_read first, or pass an explicit expectedRevision where supported`,
+        { tool, actor: ed.actor, sessionId: ed.sessionId, scopeId, target, kind, key, reason: "missing-edit-baseline" },
+      );
+    }
+    if (requireContent && typeof entry.content !== "string") {
+      throw baselineRequiredError(
+        `${tool}: captured baseline for ${target} has no body content to append to; re-read first`,
+        { tool, actor: ed.actor, sessionId: ed.sessionId, scopeId, target, kind, key, reason: "missing-baseline-content" },
+      );
+    }
+    return {
+      baseRevision: entry.meta.baseRevision,
+      content: entry.content,
+      priorMeta: entry.meta,
+      baselineMeta: { source: "session", ...entry.meta },
+    };
+  }
 
   async function scopeIdOf() {
     try {
@@ -221,7 +345,14 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
       async execute(args) {
         const a = requireObject(args);
         rejectScope(a);
-        const persona = await service.readPersona();
+        const persona = baselineEnabled
+          ? await service.readPersona(serviceEditorArg())
+          : await service.readPersona();
+        captureBaseline({
+          kind: "persona",
+          revision: persona?.revision ?? null,
+          text: persona?.text ?? "",
+        });
         return {
           exists: persona?.name != null && persona?.text != null,
           persona: persona?.name ?? "none",
@@ -255,17 +386,33 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
             limit: personaMaxChars,
           });
         }
-        // 面板保存携带打开编辑器时取得的版本，模型仍使用原有读后提交路径。
-        const current = Object.hasOwn(a, "expectedRevision")
-          ? { revision: a.expectedRevision } : await service.readPersona();
-        const result = await service.mutate({
-          operationId: typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID(),
-          changes: [{
-            kind: "persona",
-            text: content,
-            expectedRevision: current?.revision ?? null,
-          }],
-        });
+        const operationId = typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID();
+        let result;
+        if (baselineEnabled) {
+          const resolved = resolveWriteBaseline({ tool: "soul_update", kind: "persona", args: a });
+          result = await service.mutate({
+            operationId,
+            editor: serviceEditorArg(),
+            editBaseline: resolved.baselineMeta,
+            changes: [{
+              kind: "persona",
+              text: content,
+              expectedRevision: resolved.baseRevision,
+            }],
+          });
+        } else {
+          // 面板保存携带打开编辑器时取得的版本，模型仍使用原有读后提交路径。
+          const current = Object.hasOwn(a, "expectedRevision")
+            ? { revision: a.expectedRevision } : await service.readPersona();
+          result = await service.mutate({
+            operationId,
+            changes: [{
+              kind: "persona",
+              text: content,
+              expectedRevision: current?.revision ?? null,
+            }],
+          });
+        }
         return writeReceipt(result, await scopeIdOf());
       },
     },
@@ -289,8 +436,15 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         const topic = resolveTopicArg(topicArg); // core / core.md / 空 → core 路径
         const sessionScope = await scopeIdOf();
         if (topic === null) {
-          const view = await service.readCoreView();
+          const view = baselineEnabled
+            ? await service.readCoreView(serviceEditorArg())
+            : await service.readCoreView();
           const text = view?.text ?? "";
+          captureBaseline({
+            kind: "core",
+            revision: view?.revision ?? null,
+            text: typeof view?.body === "string" ? view.body : text,
+          });
           // 0.5-2B R3：core 正文读取入账 read 事件（成功返回后 fire-and-forget）。
           // core 无 topicKey；scopeId 取 core 视图所属 scope（global 回落时是 global）。
           noteActivity(activity, { kind: "read", scopeId: view?.scopeId ?? sessionScope });
@@ -309,7 +463,9 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         }
         let t = null;
         try {
-          t = await service.readTopic(topic);
+          t = baselineEnabled
+            ? await service.readTopic(topic, serviceEditorArg())
+            : await service.readTopic(topic);
         } catch (error) {
           // 非 NOT_FOUND（fake service 的 INVALID_STATE / 其他 IO 失败）原样上抛，
           // 与 0.4 行为逐字节一致；组目录探测只挂在 NOT_FOUND 路径上。
@@ -362,6 +518,13 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           };
         }
         // topic 正文分支（同名组冲突规则写死：topic 优先，正文读取语义不变）。
+        captureBaseline({
+          kind: "topic", key: t.key, revision: t.revision ?? null, text: t.body ?? "",
+          meta: {
+            title: t.title, summary: t.summary,
+            group: Array.isArray(t.group) ? t.group : [],
+          },
+        });
         const sameNameListing = await readGroupsSafe(sessionScope);
         const sameNameGroup = sameNameListing?.groups.find((g) => g?.key === t.key) ?? null;
         // R3：topic 正文读取入账 read 事件（scopeId=targetScopeId；global 回落的
@@ -469,6 +632,19 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         const operationId = typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID();
         if (topic === null) {
           rejectDerivedIndex(content, "memory_append");
+          if (baselineEnabled) {
+            const resolved = resolveWriteBaseline({ tool: "memory_append", kind: "core", args: a, requireContent: true });
+            const candidate = appendBlock(resolved.content ?? "", section, content, clock());
+            const result = await service.mutate({
+              operationId,
+              editor: serviceEditorArg(),
+              editBaseline: resolved.baselineMeta,
+              changes: [{ kind: "core", text: candidate, expectedRevision: resolved.baseRevision }],
+            });
+            const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
+            noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null });
+            return receipt;
+          }
           const current = await readDiskCore();
           const candidate = appendBlock(current.text ?? "", section, content, clock());
           const result = await service.mutate({
@@ -479,6 +655,25 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           // 0.5-2B R3：成功提交后入账 updated（core 分支无 topicKey；scopeId 取
           // 提交回执的实际落点 scope——global 回落的写会落在活跃 scope）。
           noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? current.scopeId });
+          return receipt;
+        }
+        if (baselineEnabled) {
+          const resolved = resolveWriteBaseline({ tool: "memory_append", kind: "topic", key: topic, args: a, requireContent: true });
+          const candidate = appendBlock(resolved.content ?? "", section, content, clock());
+          const result = await service.mutate({
+            operationId,
+            editor: serviceEditorArg(),
+            editBaseline: resolved.baselineMeta,
+            changes: [{
+              kind: "topic",
+              key: topic,
+              text: candidate,
+              expectedRevision: resolved.baseRevision,
+              topic: {},
+            }],
+          });
+          const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
+          noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null, topicKey: topic });
           return receipt;
         }
         const current = await service.readTopic(topic);
@@ -518,6 +713,18 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         const operationId = typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID();
         if (topic === null) {
           rejectDerivedIndex(content, "memory_rewrite");
+          if (baselineEnabled) {
+            const resolved = resolveWriteBaseline({ tool: "memory_rewrite", kind: "core", args: a });
+            const result = await service.mutate({
+              operationId,
+              editor: serviceEditorArg(),
+              editBaseline: resolved.baselineMeta,
+              changes: [{ kind: "core", text: content, expectedRevision: resolved.baseRevision }],
+            });
+            const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
+            noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null });
+            return receipt;
+          }
           const current = await readDiskCore();
           const result = await service.mutate({
             operationId,
@@ -526,6 +733,24 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           const receipt = writeReceipt(result, current.scopeId);
           // 0.5-2B R3：成功提交后入账 updated（core 分支无 topicKey）。
           noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? current.scopeId });
+          return receipt;
+        }
+        if (baselineEnabled) {
+          const resolved = resolveWriteBaseline({ tool: "memory_rewrite", kind: "topic", key: topic, args: a });
+          const result = await service.mutate({
+            operationId,
+            editor: serviceEditorArg(),
+            editBaseline: resolved.baselineMeta,
+            changes: [{
+              kind: "topic",
+              key: topic,
+              text: content,
+              expectedRevision: resolved.baseRevision,
+              topic: {},
+            }],
+          });
+          const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
+          noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null, topicKey: topic });
           return receipt;
         }
         const current = await service.readTopic(topic);
@@ -580,10 +805,20 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           throw INVALID_INPUT("`expectedRevision` must be a string or null", { expectedRevision });
         }
         const operationId = typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID();
-        const result = await service.mutate({
+        const request = {
           operationId,
           changes: [{ kind: "core", text: content, expectedRevision }],
-        });
+        };
+        if (baselineEnabled) {
+          const ed = sessionEditor();
+          request.editor = { actor: ed.actor, sessionId: ed.sessionId };
+          request.editBaseline = {
+            source: "explicit", actor: ed.actor, sessionId: ed.sessionId, scopeId: ed.scopeId,
+            target: "core", kind: "core", key: null,
+            baseRevision: expectedRevision, baseDigest: null, capturedAt: null,
+          };
+        }
+        const result = await service.mutate(request);
         return writeReceipt(result, await scopeIdOf());
       },
     },
@@ -613,14 +848,35 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         const section = requireString(a, "section");
         const content = requireString(a, "content");
         assertNotHostLocked(readonlyGuard);
+        const group = a.group;
+        const operationId = typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID();
+        if (baselineEnabled) {
+          const resolved = resolveWriteBaseline({ tool: "topic_append", kind: "topic", key: topic, args: a, requireContent: true });
+          const candidate = appendBlock(resolved.content ?? "", section, content, clock());
+          const effectiveGroup = group !== undefined
+            ? group
+            : (Array.isArray(resolved.priorMeta?.meta?.group) ? resolved.priorMeta.meta.group : []);
+          const warning = groupSoftLimitWarning({ key: topic, group: effectiveGroup });
+          const result = await service.mutate({
+            operationId,
+            editor: serviceEditorArg(),
+            editBaseline: resolved.baselineMeta,
+            changes: [{
+              kind: "topic",
+              key: topic,
+              text: candidate,
+              expectedRevision: resolved.baseRevision,
+              topic: { ...(group !== undefined ? { group } : {}) },
+            }],
+          });
+          return { ...writeReceipt(result, resolved.baselineMeta.scopeId ?? null), ...(warning !== null ? { warning } : {}) };
+        }
         const current = await service.readTopic(topic);
         const candidate = appendBlock(current.body ?? "", section, content, clock());
         // S3：可选 group——缺省不传（继承 token 里的原组，append 不改组）；
         // 显式给出则改挂组（组存在性由 store 校验）。超软上限只给 warning。
-        const group = a.group;
         const effectiveGroup = group !== undefined ? group : (Array.isArray(current.group) ? current.group : []);
         const warning = groupSoftLimitWarning({ key: current.key, group: effectiveGroup });
-        const operationId = typeof a.operationId === "string" && a.operationId.length > 0 ? a.operationId : randomUUID();
         const result = await service.mutate({
           operationId,
           changes: [{
