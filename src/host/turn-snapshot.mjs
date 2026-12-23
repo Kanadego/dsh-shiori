@@ -5,6 +5,10 @@
 //   2. 在同一用户轮次与相同授权 epoch/scope 下冻结 L0/L1 注入视图，避免同轮工具往返重复读取或重复投递 Spark。
 //   3. 撤权/换绑立即使当轮冻结失效（撤权优先于冻结）。
 //   4. 多会话状态按 storeId + sessionId 严格隔离；缺可信轮次证据时记录受限能力，不强行冻结。
+//   5. 记录冻结视图的最终可见文本摘要与跳过/实际刷新计数（0.7-04）：同轮命中不重算，
+//      跨轮只在最终可见文本实际变化时计入 actualRefreshes，文本未变只计 skippedNoopRefreshes。
+
+import { digestVisibleProjection } from "./visible-refresh.mjs";
 
 function makeSessionKey(storeId, sessionId) {
   if (typeof sessionId !== 'string' || sessionId.length === 0) return null;
@@ -24,6 +28,7 @@ function getOrCreateSessionState(sessions, sessionKey) {
       deliveredSparkKeys: new Set(),
       invalidationCount: 0,
       lastEventAt: null,
+      visibleDigest: null,
     };
     sessions.set(sessionKey, state);
   }
@@ -59,7 +64,40 @@ export function createTurnSnapshotStore() {
     sparkDedupSkips: 0,
     missingTurnEvidenceCount: 0,
     lastRestrictedReason: null,
+    visibleDigest: null,
+    skippedNoopRefreshes: 0,
+    actualRefreshes: 0,
+    visibleDigestErrors: 0,
+    lastVisibleDigestError: null,
   };
+  let lastVisibleSessionKey = null;
+
+  /**
+   * 记录一次成功计算的最终可见文本摘要：与上次已提交摘要相同只累计 skippedNoopRefreshes，
+   * 不同（或首次）累计 actualRefreshes。摘要只覆盖最终可见 persona/core 文本。
+   */
+  function recordVisibleDigest(state, sessionKey, view) {
+    let digest = null;
+    try {
+      digest = digestVisibleProjection(view);
+    } catch (error) {
+      // 摘要计算失败不写入任何基线；但绝不静默吞错，记录诊断计数与最近错误码。
+      diag.visibleDigestErrors += 1;
+      diag.lastVisibleDigestError = typeof error?.code === "string" && error.code.length > 0
+        ? error.code
+        : (error instanceof Error && error.name ? error.name : "unknown");
+      return null;
+    }
+    if (state !== null && state.visibleDigest !== null && state.visibleDigest === digest) {
+      diag.skippedNoopRefreshes += 1;
+    } else {
+      diag.actualRefreshes += 1;
+    }
+    if (state !== null) state.visibleDigest = digest;
+    diag.visibleDigest = digest;
+    lastVisibleSessionKey = sessionKey ?? null;
+    return digest;
+  }
 
   function startNewTurn(state, { turnId, turnSeq = null }) {
     const changed = state.activeTurnId !== turnId || !state.turnActive;
@@ -183,6 +221,11 @@ export function createTurnSnapshotStore() {
     if (!state) return false;
     state.frozenView = null;
     state.deliveredSparkKeys.clear();
+    state.visibleDigest = null;
+    if (lastVisibleSessionKey === sessionKey) {
+      diag.visibleDigest = null;
+      lastVisibleSessionKey = null;
+    }
     state.invalidationCount += 1;
     diag.invalidations += 1;
     return true;
@@ -190,6 +233,8 @@ export function createTurnSnapshotStore() {
 
   function clearAll() {
     sessions.clear();
+    diag.visibleDigest = null;
+    lastVisibleSessionKey = null;
     diag.invalidations += 1;
     diag.clearCount += 1;
   }
@@ -219,7 +264,14 @@ export function createTurnSnapshotStore() {
         && cached.scopeId === scopeId
         && cached.authEpoch === authEpoch) {
         diag.hits += 1;
-        return { hit: true, frozen: true, invalidated: false, turnId: turnEvidence.turnId, view: cached.view };
+        return {
+          hit: true,
+          frozen: true,
+          invalidated: false,
+          turnId: turnEvidence.turnId,
+          view: cached.view,
+          visibleDigest: cached.visibleDigest ?? null,
+        };
       }
 
       diag.misses += 1;
@@ -234,18 +286,31 @@ export function createTurnSnapshotStore() {
       if (invalidatedDuringCompute) {
         return { hit: false, frozen: false, invalidated: true, turnId: turnEvidence.turnId, view };
       }
+      const visibleDigest = recordVisibleDigest(state, sessionKey, view);
       state.frozenView = {
         turnId: turnEvidence.turnId,
         scopeId,
         authEpoch,
         view,
+        visibleDigest,
       };
-      return { hit: false, frozen: true, invalidated: false, turnId: turnEvidence.turnId, view };
+      return {
+        hit: false,
+        frozen: true,
+        invalidated: false,
+        turnId: turnEvidence.turnId,
+        view,
+        visibleDigest,
+      };
     }
 
     diag.misses += 1;
+    // freezeEligible=false（例如尚未拿到可信轮次证据）时不写 frozenView，但只要
+    // sessionKey 有效仍落到会话态追踪最终可见摘要，避免相同文本持续误计 actualRefreshes。
+    const existingState = sessionKey !== null ? getOrCreateSessionState(sessions, sessionKey) : null;
     const view = await compute();
-    return { hit: false, frozen: false, invalidated: false, turnId: null, view };
+    const visibleDigest = recordVisibleDigest(existingState, sessionKey, view);
+    return { hit: false, frozen: false, invalidated: false, turnId: null, view, visibleDigest };
   }
 
   /**
@@ -317,6 +382,11 @@ export function createTurnSnapshotStore() {
       sparkDedupSkips: diag.sparkDedupSkips,
       missingTurnEvidenceCount: diag.missingTurnEvidenceCount,
       lastRestrictedReason: diag.lastRestrictedReason,
+      visibleDigest: diag.visibleDigest,
+      skippedNoopRefreshes: diag.skippedNoopRefreshes,
+      actualRefreshes: diag.actualRefreshes,
+      visibleDigestErrors: diag.visibleDigestErrors,
+      lastVisibleDigestError: diag.lastVisibleDigestError,
       activeSessions: sessions.size,
       capabilities: Object.freeze({
         turnFreeze: diag.missingTurnEvidenceCount > 0

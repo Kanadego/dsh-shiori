@@ -14,6 +14,8 @@ import { readJournal } from '../storage/journal.mjs';
 import { StorageError } from '../storage/errors.mjs';
 import { createEditBaselineTracker } from '../host/edit-baseline.mjs';
 import { createTxReceiptStore, isCommittedReceiptStatus } from './tx-receipt.mjs';
+import { createInMemoryConflictStore, chooseMergeMode, conflictHint } from './conflict-pipeline.mjs';
+import { mergeThreeWay, resolveConflict } from '../core/conflict-merge.mjs';
 
 const PREFIX = 'shiori-r1.';
 const guards = new AsyncLocalStorage();
@@ -104,6 +106,7 @@ export async function createShioriService({
   txMode = false, protectEdits = false, editBaseline, editBaselineTracker,
   txReceipts, receiptStore, receiptDir, refresh, refreshProjection,
   authorizeReceipt, bindingPolicy = null, policyCtx = null, expectedEpoch = null,
+  conflictMode = false, conflictStore = null, maxSafeMergeRetries, beforeMergeResubmit = null,
 } = {}) {
   if (typeof root !== 'string' || !path.isAbsolute(root)) fail('INVALID_INPUT', 'explicit absolute root is required');
   if (typeof activeScopeId !== 'string' || !activeScopeId) fail('INVALID_INPUT', 'trusted activeScopeId is required');
@@ -124,10 +127,14 @@ export async function createShioriService({
     ? editBaseline
     : (editBaselineTracker && typeof editBaselineTracker === 'object' ? editBaselineTracker : null);
   const trackerFlag = editBaseline === true || editBaselineTracker === true || protectEdits === true;
+  const conflictEnabled = conflictMode === true || (conflictStore !== null && conflictStore !== undefined);
+  const retryLimit = maxSafeMergeRetries === undefined || maxSafeMergeRetries === null ? 1 : maxSafeMergeRetries;
+  if (!Number.isSafeInteger(retryLimit) || retryLimit < 0) fail('INVALID_INPUT', 'maxSafeMergeRetries must be a non-negative integer');
+  if (beforeMergeResubmit !== null && beforeMergeResubmit !== undefined && typeof beforeMergeResubmit !== 'function') fail('INVALID_INPUT', 'beforeMergeResubmit must be a function');
   const txEnabled = txMode === true || trackerFlag || givenTracker !== null
     || (txReceipts !== undefined && txReceipts !== null && txReceipts !== false)
     || (receiptStore !== undefined && receiptStore !== null)
-    || typeof receiptDir === 'string';
+    || typeof receiptDir === 'string' || conflictEnabled;
   const baselineTracker = givenTracker ?? (txEnabled ? createEditBaselineTracker({ now }) : null);
   const refreshCallback = [refresh, refreshProjection].find(fn => typeof fn === 'function') ?? null;
   let receipts = null;
@@ -142,6 +149,34 @@ export async function createShioriService({
       });
     }
   }
+  let conflicts = null;
+  if (conflictEnabled) {
+    if (conflictStore !== null && conflictStore !== undefined) {
+      if (typeof conflictStore !== 'object' || Array.isArray(conflictStore)) fail('INVALID_INPUT', 'conflictStore must be an object implementing the conflict store port');
+      for (const method of ['recordCandidate', 'recordPersonaConflictAndFreeze', 'isPersonaFrozen', 'listCandidateSummaries', 'readCandidateDetail', 'resolveCandidate']) {
+        if (typeof conflictStore[method] !== 'function') fail('INVALID_INPUT', `conflictStore must implement ${method}()`);
+      }
+      conflicts = conflictStore;
+    } else {
+      conflicts = createInMemoryConflictStore({ now });
+    }
+  }
+  // 冲突管线串行化：注入的 conflictStore（如 s1 文件库）自带同一 root 的非重入锁，
+  // 因此冲突编排自身不能用 store.withLock 包住 conflictStore 调用，否则 LOCK_BUSY 自锁；
+  // 旧 0.6/0.7-03 路径仍走原有 store.withLock。这里是 service 实例内的短临界区，
+  // 真正的正文写入仍由 store.commit / personaAdapter.commit 自己的锁与 CAS 把关。
+  let conflictPipelineTail = Promise.resolve();
+  function withConflictPipelineLock(fn) {
+    const previous = conflictPipelineTail;
+    let release;
+    conflictPipelineTail = new Promise(resolve => { release = resolve; });
+    return (async () => {
+      await previous;
+      try { return await fn(); }
+      finally { release(); }
+    })();
+  }
+  const conflictResolutionReplay = new Map();
   const rootId = hash(store.rootReal);
   function timestamp() {
     const value = now();
@@ -1100,6 +1135,7 @@ export async function createShioriService({
       if (!c.text.length || c.text.length > validated.persona.maxChars) fail('INVALID_INPUT', 'persona length outside configured limit');
       if (txEnabled) {
         const requestHash = hash(stable({ scopeId: activeScopeId, kind: 'persona', text: c.text, expectedRevision: c.expectedRevision }));
+        if (conflictEnabled) return mutatePersonaWithConflict({ input, beforeCommit, requestHash, personaChange: c });
         return mutatePersonaProtected({ input, beforeCommit, requestHash, personaChange: c });
       }
       // 0.7-02 工程债：即便未启用事务模式，锁内 beforeCommit（expectedEpoch / 授权复核）
@@ -1254,6 +1290,15 @@ export async function createShioriService({
         changes,
         ...(input.groups !== undefined ? { groups: input.groups } : {}),
       }));
+      if (conflictEnabled) {
+        if (changes.length === 1 && input.groups === undefined && changes[0].indexPatch === undefined) {
+          return mutateMemoryWithConflict({ input, rawChanges: input.changes, tokens, changes, beforeCommit, requestHash });
+        }
+        const legacyResult = await mutateMemoryProtected({ input, tokens, changes, beforeCommit, requestHash });
+        return legacyResult && legacyResult.committed === true && legacyResult.mergeAttempts === undefined
+          ? { ...legacyResult, mergeAttempts: 0, autoRetries: 0, conflictStatus: 'none' }
+          : legacyResult;
+      }
       return mutateMemoryProtected({ input, tokens, changes, beforeCommit, requestHash });
     }
     return store.withLock(async () => {
@@ -1297,6 +1342,865 @@ export async function createShioriService({
       Object.entries({ ...c, scope: activeScopeId }).filter(([, value]) => value !== undefined),
     )) };
   }
+  function isDirectResultRecord(record) {
+    return Boolean(record && record.committed === false && record.result && typeof record.result === 'object'
+      && typeof record.result.conflictStatus === 'string');
+  }
+  function directReplayView(record) {
+    const replayResult = { ...record.result, replayed: true };
+    return receiptView({ ...record, result: replayResult }, { status: record.result?.status ?? record.status, replayed: true });
+  }
+  async function persistDirectResult({ operationId, requestHash, receiptStatus, result, baseline = [], dependencies = [] }) {
+    // 与已提交回执共用根锁复核：绝不在另一提交写回执后盲目覆盖；读旧回执与落盘同锁。
+    return store.withLock(async () => {
+      const at = timestamp();
+      const existingRaw = await receipts.readRaw(operationId).catch(() => null);
+      if (existingRaw && isCommittedReceiptStatus(existingRaw.status) && existingRaw.committed === true) {
+        return receiptView(existingRaw, { replayed: true });
+      }
+      const record = {
+        version: 1, operationId, scopeId: activeScopeId, requestHash,
+        status: receiptStatus, committed: false, result, error: null,
+        refresh: { required: false, ok: true, attempts: 0, refreshedAt: null },
+        baseline: Array.isArray(baseline) ? baseline : [],
+        dependencies: Array.isArray(dependencies) ? dependencies : [],
+        createdAt: existingRaw?.createdAt ?? at, updatedAt: at,
+      };
+      const saved = await saveReceiptSafe(record);
+      return receiptView(saved.stored, saved.ok ? { status: result.status } : { status: result.status, receiptPersisted: false, receiptError: saved.error });
+    });
+  }
+  function findTrustedBaseText({ error, kind, key, target, editor, baselineList = [], depsList = [] }) {
+    if (!baselineTracker) return null;
+    const details = error?.details && typeof error.details === 'object' ? error.details : {};
+    const baselineRecord = details.baseline ?? error?.baseline ?? baselineList[baselineList.length - 1] ?? null;
+    const dep = Array.isArray(details.dependencies) && details.dependencies.length ? details.dependencies[0]
+      : (Array.isArray(depsList) && depsList.length ? depsList[0] : null);
+    let baseRaw;
+    if (dep && 'baseRevision' in dep) baseRaw = dep.baseRevision;
+    else if ('baseRevision' in details) baseRaw = details.baseRevision;
+    else if (baselineRecord && 'baseRevision' in baselineRecord && baselineRecord.baseRevision !== null && baselineRecord.baseRevision !== undefined) {
+      try { baseRaw = rawRevisionFromVisible(baselineRecord.baseRevision, kind, key); } catch { return null; }
+    } else return null;
+    if (typeof baseRaw !== 'string') return null;
+    const actor = baselineRecord?.actor ?? editor?.actor ?? null;
+    const sessionId = baselineRecord?.sessionId ?? editor?.sessionId ?? null;
+    const entry = baselineTracker.getEntry({ actor, sessionId, scopeId: activeScopeId, target });
+    if (!entry || typeof entry.content !== 'string') return null;
+    let entryRaw;
+    try { entryRaw = rawRevisionFromVisible(entry.meta.baseRevision, kind, key); } catch { return null; }
+    if (entryRaw !== baseRaw) return null;
+    return {
+      baseText: entry.content,
+      baseMeta: entry.meta.meta && typeof entry.meta.meta === 'object' ? entry.meta.meta : null,
+      baselineRecord, baseRaw,
+    };
+  }
+  function isMergeableRevisionConflict(error) {
+    const d = error?.details;
+    if (!d || typeof d !== 'object') return error?.reason === 'stale-edit-baseline';
+    if (d.reason === 'stale-edit-baseline') return true;
+    if (d.reason === 'baseline-revision-mismatch') return false;
+    if (d.reason === 'operation-id-payload-mismatch' || d.reason === 'same-operation-different-payload') return false;
+    if ('expectedRevision' in d || 'actualRevision' in d) return !('expectedGeneration' in d) && !('currentGeneration' in d);
+    return false;
+  }
+  async function enrichMemoryConflictError(error, changes, baselineList = [], depsList = []) {
+    if (error?.code !== 'REVISION_CONFLICT') return error;
+    const lastBaseline = baselineList[baselineList.length - 1] ?? null;
+    let currentRaw = error.details?.currentRevision ?? error.details?.actualRevision ?? error.currentRevision ?? null;
+    let deps = Array.isArray(error.details?.dependencies) ? error.details.dependencies.slice() : null;
+    try {
+      if (changes.length > 0) {
+        const ch = changes[changes.length - 1];
+        let item = null;
+        if (ch.kind === 'core') item = await store.readCore();
+        else { try { item = await store.readTopic(ch.key); } catch { item = null; } }
+        const latest = (item?.scopeId ?? activeScopeId) === activeScopeId ? (item?.revision ?? null) : null;
+        currentRaw = latest;
+        if (deps && deps.length > 0) deps = deps.map((dep, idx) => idx === deps.length - 1 ? { ...dep, currentRevision: latest, changed: dep.baseRevision !== latest } : dep);
+        else if (depsList.length > 0) deps = depsList.map((dep, idx) => idx === depsList.length - 1 ? { ...dep, currentRevision: latest, changed: dep.baseRevision !== latest } : dep);
+      }
+    } catch { /* diagnostics must not mask original conflict */ }
+    attachConflictInfo(error, {
+      baseline: error.details?.baseline ?? error.baseline ?? lastBaseline,
+      dependencies: deps ?? (depsList.length ? depsList.slice() : []),
+      currentRevision: currentRaw,
+      actualRevision: error.details?.actualRevision ?? error.actualRevision ?? currentRaw,
+    });
+    if (error.currentRevision === undefined) error.currentRevision = currentRaw;
+    if (error.actualRevision === undefined) error.actualRevision = currentRaw;
+    return error;
+  }
+  async function readLatestMemoryItem(kind, key) {
+    if (kind === 'core') return store.readCore();
+    try { return await store.readTopic(key); } catch (error) { if (error?.code === 'NOT_FOUND') return null; throw error; }
+  }
+  function buildMergedTopicChange({ item, merged, group, rawTopic, pendingTopic, expectedRevision, key }) {
+    const r = rawTopic && typeof rawTopic === 'object' ? rawTopic : {};
+    const p = pendingTopic && typeof pendingTopic === 'object' ? pendingTopic : {};
+    const extra = {};
+    for (const field of ['createdIn', 'createdOn', 'createdByHost', 'archiveRecord']) {
+      if (typeof item?.[field] === 'string' && item[field].length) extra[field] = item[field];
+    }
+    const title = r.title !== undefined ? p.title : (typeof item.title === 'string' ? item.title : (p.title ?? ''));
+    const summary = r.summary !== undefined ? p.summary : (typeof item.summary === 'string' ? item.summary : (p.summary ?? ''));
+    const updated = r.updated !== undefined ? p.updated : (typeof item.updated === 'string' ? item.updated : p.updated);
+    let archivedAt;
+    if (r.archivedAt !== undefined) archivedAt = r.archivedAt === null ? '' : r.archivedAt;
+    else if (typeof item.archivedAt === 'string') archivedAt = item.archivedAt;
+    const finalGroup = Array.isArray(group) ? group : (Array.isArray(item.group) ? item.group : []);
+    let pinned;
+    if (r.pinned !== undefined) pinned = r.pinned === null ? false : r.pinned;
+    else pinned = item.pinned === true;
+    let indexVisibility;
+    if (r.indexVisibility !== undefined) indexVisibility = p.indexVisibility;
+    else if (typeof item.indexVisibility === 'string') indexVisibility = item.indexVisibility;
+    let retention;
+    if (r.retention !== undefined) retention = r.retention === null ? '' : r.retention;
+    else if (typeof item.retention === 'string') retention = item.retention;
+    let archiveOrigin;
+    if (r.archiveOrigin !== undefined) archiveOrigin = r.archiveOrigin === null ? '' : r.archiveOrigin;
+    else if (typeof item.archiveOrigin === 'string') archiveOrigin = item.archiveOrigin;
+    return {
+      kind: 'topic', key, expectedRevision, topic: {
+        ...(Object.keys(extra).length ? { extra } : {}),
+        title, summary, updated, body: merged,
+        ...(archivedAt !== undefined ? { archivedAt } : {}),
+        group: finalGroup,
+        ...(item.groupLocked !== undefined ? { groupLocked: item.groupLocked } : {}),
+        ...(indexVisibility !== undefined ? { indexVisibility } : {}),
+        pinned,
+        ...(retention !== undefined ? { retention } : {}),
+        ...(archiveOrigin !== undefined ? { archiveOrigin } : {}),
+      },
+    };
+  }
+
+  async function mutateMemoryWithConflict({ input, rawChanges, tokens, changes, beforeCommit, requestHash }) {
+    const operationId = input.operationId;
+    const editor = normalizeTxEditor(input.editor);
+    const accessBase = { editor, actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null };
+    const existingEarly = await receipts.readRaw(operationId).catch(() => null);
+    if (existingEarly && existingEarly.requestHash === requestHash) {
+      if (isDirectResultRecord(existingEarly)) {
+        await store.withLock(async () => {
+          if (beforeCommit) await beforeCommit();
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+        });
+        return directReplayView(existingEarly);
+      }
+      if (isCommittedReceiptStatus(existingEarly.status) && existingEarly.committed === true) {
+        await store.withLock(async () => {
+          if (beforeCommit) await beforeCommit();
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+        });
+        const replayStatus = existingEarly.status === 'committed_refresh_failed' ? 'committed_refresh_failed' : 'unchanged';
+        return receiptView(existingEarly, { status: replayStatus, replayed: true });
+      }
+    }
+    const kind = changes[0].kind;
+    const key = kind === 'topic' ? changes[0].key : null;
+    const target = kind === 'core' ? 'core' : 'topic:' + key;
+    const proposed = kind === 'core' ? changes[0].text : changes[0].topic.body;
+    const rawChange = rawChanges[0] && typeof rawChanges[0] === 'object' ? rawChanges[0] : {};
+    const rawTopic = rawChange.topic && typeof rawChange.topic === 'object' ? rawChange.topic : {};
+    let baselineList = [];
+    let depsList = [];
+    let result = null;
+    let replayDetected = false;
+    let mergeAttempts = 0;
+    let autoRetries = 0;
+    try {
+      const outcome = await withConflictPipelineLock(async () => {
+        const existing = await receipts.readRaw(operationId).catch(() => null);
+        if (existing) {
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+          if (existing.requestHash !== requestHash) {
+            throw txError('REVISION_CONFLICT', 'operationId ' + JSON.stringify(operationId) + ' already exists with a different payload', { operationId, reason: 'operation-id-payload-mismatch', recordedStatus: existing.status ?? null });
+          }
+          if (isDirectResultRecord(existing)) return { direct: directReplayView(existing) };
+          if (isCommittedReceiptStatus(existing.status) && existing.committed === true) {
+            replayDetected = true;
+            return { result: existing.result };
+          }
+        }
+        let priorJournal = null;
+        try { priorJournal = await readJournal(store.rootReal, operationId); } catch { priorJournal = null; }
+        const priorCommitted = priorJournal && !priorJournal.corrupted && priorJournal.phase === 'committed';
+        const expectedGeneration = input.expectedGeneration ?? undefined;
+        const checkIndex = input.expectedIndexSignature === undefined ? undefined : snapshot => {
+          if (indexSignature(snapshot) !== input.expectedIndexSignature) fail('REVISION_CONFLICT', '目录已变更，请重新预览');
+        };
+        const commitArgs = {
+          operationId, expectedGeneration,
+          ...(input.approvalDigest !== undefined ? { approvalDigest: input.approvalDigest } : {}),
+          ...(input.approvedAt !== undefined ? { approvedAt: input.approvedAt } : {}),
+          changes,
+        };
+        if (priorCommitted) {
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+          const replayResult = await store.commit(commitArgs, checkIndex);
+          replayDetected = true;
+          return { result: { ...scopedReceipt(replayResult), mergeAttempts: 0, autoRetries: 0, conflictStatus: 'none' } };
+        }
+        let initialError = null;
+        try {
+          const committed = await store.withLock(async () => {
+            if (beforeCommit) await beforeCommit();
+            const validation = await validateProtectedBaseline({ input, rawChanges, changes, operationId });
+            baselineList = validation.baselines;
+            depsList = validation.dependencies;
+            return guards.run(async () => {}, () => store.commit(commitArgs, checkIndex));
+          });
+          return { result: { ...scopedReceipt(committed), mergeAttempts: 0, autoRetries: 0, conflictStatus: 'none' } };
+        } catch (error) {
+          initialError = error;
+          if (error?.code === 'BUDGET_REJECTED') {
+            const budget = error.details?.budget && typeof error.details.budget === 'object' ? error.details.budget : {};
+            const directResult = { operationId, scopeId: activeScopeId, status: 'budget-exceeded', committed: false,
+              conflictStatus: 'budget-exceeded', mergeAttempts: 0, autoRetries: 0, kind, target, key,
+              reason: typeof budget.reason === 'string' ? budget.reason : 'budget-exceeded',
+              actualChars: Number.isInteger(budget.candidateChars) ? budget.candidateChars : null,
+              maxChars: validated.core.hardCapChars, merged: null, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'rejected', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+          if (!isMergeableRevisionConflict(error)) throw error;
+        }
+        if (!baselineList.length && initialError?.details?.baseline) baselineList = [initialError.details.baseline];
+        if (!depsList.length && Array.isArray(initialError?.details?.dependencies)) depsList = initialError.details.dependencies.slice();
+        const mergeContext = findTrustedBaseText({ error: initialError, kind, key, target, editor, baselineList, depsList });
+        if (!mergeContext) throw await enrichMemoryConflictError(initialError, changes, baselineList, depsList);
+        let lastError = initialError;
+        for (;;) {
+          mergeAttempts += 1;
+          let item;
+          try { item = await readLatestMemoryItem(kind, key); } catch { throw await enrichMemoryConflictError(lastError, changes, baselineList, depsList); }
+          if (!item || (item.scopeId ?? activeScopeId) !== activeScopeId) throw await enrichMemoryConflictError(lastError, changes, baselineList, depsList);
+          const latestText = kind === 'core' ? (item.text ?? '') : (item.body ?? '');
+          const latestRevision = item.revision ?? null;
+          let groupInfo = null;
+          if (kind === 'topic') {
+            const baseGroup = Array.isArray(mergeContext.baseMeta?.group) ? mergeContext.baseMeta.group
+              : (Array.isArray(tokens[0]?.meta?.group) ? tokens[0].meta.group : []);
+            const proposedGroup = Array.isArray(changes[0].topic?.group) ? changes[0].topic.group : baseGroup;
+            const currentGroup = Array.isArray(item.group) ? item.group : [];
+            groupInfo = { base: baseGroup, current: currentGroup, proposed: proposedGroup };
+          }
+          const mode = chooseMergeMode(mergeContext.baseText, proposed);
+          const merge = mergeThreeWay({ kind, base: mergeContext.baseText, current: latestText, proposed, mode,
+            maxChars: kind === 'core' ? validated.core.hardCapChars : null,
+            group: kind === 'topic' ? groupInfo : null });
+          if (merge?.status === 'budget-exceeded') {
+            const directResult = { operationId, scopeId: activeScopeId, status: 'budget-exceeded', committed: false,
+              conflictStatus: 'budget-exceeded', mergeAttempts, autoRetries, kind, target, key,
+              reason: merge.reason ?? 'budget-exceeded', actualChars: merge.actualChars ?? null,
+              maxChars: merge.maxChars ?? validated.core.hardCapChars ?? null, merged: null, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'rejected', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+          if (merge?.status === 'conflict') {
+            const rec = await conflicts.recordCandidate({
+              scopeId: activeScopeId, kind, target, base: mergeContext.baseText, current: latestText, proposed,
+              baseRevision: mergeContext.baseRaw, currentRevision: latestRevision, hunks: merge.hunks ?? [],
+              group: kind === 'topic' ? groupInfo : null, reason: merge.reason ?? 'conflict', operationId,
+              actor: editor?.actor ?? null,
+            });
+            const candidateId = rec?.candidateId ?? null;
+            const directResult = { operationId, scopeId: activeScopeId, status: 'conflict', committed: false,
+              conflictStatus: 'candidate-saved', candidateId, kind, target, key,
+              reason: merge.reason ?? rec?.reason ?? 'conflict',
+              hint: typeof rec?.hint === 'string' ? rec.hint : conflictHint({ kind, target, candidateId, reason: merge.reason }),
+              hunks: merge.hunks ?? [], mergeAttempts, autoRetries, frozen: false, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'conflict', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+          if (merge?.status === 'unchanged') {
+            const directResult = { operationId, scopeId: activeScopeId, status: 'unchanged', committed: false,
+              conflictStatus: 'unchanged', kind, target, key, mergeAttempts, autoRetries, merged: latestText, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'unchanged', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+          if (merge?.status !== 'merged' && merge?.status !== 'fast-forward') throw await enrichMemoryConflictError(lastError, changes, baselineList, depsList);
+          const mergedText = typeof merge.merged === 'string' ? merge.merged : latestText;
+          const finalGroup = kind === 'topic' ? (Array.isArray(merge.group) ? merge.group : (Array.isArray(item.group) ? item.group : [])) : undefined;
+          const mergedChange = kind === 'core'
+            ? { kind: 'core', expectedRevision: latestRevision, text: mergedText }
+            : buildMergedTopicChange({ item, merged: mergedText, group: finalGroup, rawTopic, pendingTopic: changes[0].topic ?? {}, expectedRevision: latestRevision, key });
+          if (typeof beforeMergeResubmit === 'function') {
+            await beforeMergeResubmit({ attempt: mergeAttempts, autoRetries, kind, key, target, expectedRevision: latestRevision, merged: mergedText, operationId });
+          }
+          try {
+            const mergedCommitArgs = { operationId, expectedGeneration,
+              ...(input.approvalDigest !== undefined ? { approvalDigest: input.approvalDigest } : {}),
+              ...(input.approvedAt !== undefined ? { approvedAt: input.approvedAt } : {}), changes: [mergedChange] };
+            const committed = await store.withLock(async () => {
+              if (beforeCommit) await beforeCommit();
+              return guards.run(async () => {}, () => store.commit(mergedCommitArgs, checkIndex));
+            });
+            const scoped = scopedReceipt(committed);
+            baselineList = [{ source: 'explicit', actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null, scopeId: activeScopeId, target, kind, key, baseRevision: latestRevision, baseDigest: null, capturedAt: null }];
+            depsList = [{ target, kind, key, baseRevision: latestRevision, currentRevision: latestRevision, changed: false, baseDigest: null }];
+            return { result: { ...scoped, mergeAttempts, autoRetries, conflictStatus: 'merged' } };
+          } catch (retryError) {
+            if (retryError?.code === 'BUDGET_REJECTED') {
+              const budget = retryError.details?.budget && typeof retryError.details.budget === 'object' ? retryError.details.budget : {};
+              const directResult = { operationId, scopeId: activeScopeId, status: 'budget-exceeded', committed: false,
+                conflictStatus: 'budget-exceeded', mergeAttempts, autoRetries, kind, target, key,
+                reason: typeof budget.reason === 'string' ? budget.reason : 'budget-exceeded',
+                actualChars: Number.isInteger(budget.candidateChars) ? budget.candidateChars : null,
+                maxChars: validated.core.hardCapChars, merged: null, changes: [] };
+              const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'rejected', result: directResult, baseline: baselineList, dependencies: depsList });
+              return { direct: view };
+            }
+            if (!isMergeableRevisionConflict(retryError)) throw retryError;
+            lastError = retryError;
+            if (autoRetries < retryLimit) { autoRetries += 1; continue; }
+            let freshItem = item;
+            try { const maybe = await readLatestMemoryItem(kind, key); if (maybe) freshItem = maybe; } catch { /* use last read */ }
+            const freshCurrent = kind === 'core' ? (freshItem.text ?? '') : (freshItem.body ?? '');
+            const freshRevision = freshItem.revision ?? null;
+            let freshGroupInfo = groupInfo;
+            if (kind === 'topic') {
+              const baseGroup = groupInfo?.base ?? [];
+              const proposedGroup = Array.isArray(changes[0].topic?.group) ? changes[0].topic.group : baseGroup;
+              freshGroupInfo = { base: baseGroup, current: Array.isArray(freshItem.group) ? freshItem.group : [], proposed: proposedGroup };
+            }
+            const freshMerge = mergeThreeWay({ kind, base: mergeContext.baseText, current: freshCurrent, proposed, mode,
+              maxChars: kind === 'core' ? validated.core.hardCapChars : null, group: kind === 'topic' ? freshGroupInfo : null });
+            if (freshMerge?.status === 'budget-exceeded') {
+              const directResult = { operationId, scopeId: activeScopeId, status: 'budget-exceeded', committed: false,
+                conflictStatus: 'budget-exceeded', mergeAttempts, autoRetries, kind, target, key,
+                reason: freshMerge.reason ?? 'budget-exceeded', actualChars: freshMerge.actualChars ?? null,
+                maxChars: freshMerge.maxChars ?? validated.core.hardCapChars ?? null, merged: null, changes: [] };
+              const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'rejected', result: directResult, baseline: baselineList, dependencies: depsList });
+              return { direct: view };
+            }
+            if (freshMerge?.status === 'unchanged') {
+              const directResult = { operationId, scopeId: activeScopeId, status: 'unchanged', committed: false, conflictStatus: 'unchanged', kind, target, key, mergeAttempts, autoRetries, merged: freshCurrent, changes: [] };
+              const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'unchanged', result: directResult, baseline: baselineList, dependencies: depsList });
+              return { direct: view };
+            }
+            const freshConflict = freshMerge?.status === 'conflict';
+            const rec = await conflicts.recordCandidate({
+              scopeId: activeScopeId, kind, target, base: mergeContext.baseText, current: freshCurrent, proposed,
+              baseRevision: mergeContext.baseRaw, currentRevision: freshRevision,
+              hunks: Array.isArray(freshMerge?.hunks) ? freshMerge.hunks : [],
+              group: kind === 'topic' ? (freshMerge?.group ?? freshGroupInfo) : null,
+              reason: freshConflict ? (freshMerge.reason ?? 'conflict') : 'safe-merge-retry-exhausted', operationId,
+              actor: editor?.actor ?? null,
+            });
+            const candidateId = rec?.candidateId ?? null;
+            const reason = freshConflict ? (freshMerge.reason ?? 'conflict') : 'safe-merge-retry-exhausted';
+            const directResult = { operationId, scopeId: activeScopeId, status: 'conflict', committed: false,
+              conflictStatus: 'candidate-saved', candidateId, kind, target, key, reason,
+              hint: typeof rec?.hint === 'string' ? rec.hint : conflictHint({ kind, target, candidateId, reason }),
+              hunks: Array.isArray(freshMerge?.hunks) ? freshMerge.hunks : [], mergeAttempts, autoRetries, frozen: false, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'conflict', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+        }
+      });
+      if (outcome?.direct !== undefined) return outcome.direct;
+      result = outcome?.result ?? null;
+    } catch (error) {
+      const status = error?.code === 'REVISION_CONFLICT' ? 'conflict' : 'rejected';
+      await recordFailureReceipt({ operationId, requestHash, status, error,
+        baseline: error?.details?.baseline ? [error.details.baseline] : baselineList,
+        dependencies: error?.details?.dependencies ?? depsList,
+      });
+      throw error;
+    }
+    const existingAfter = existingEarly ?? await receipts.readRaw(operationId).catch(() => null);
+    return finalizeCommittedReceipt({ operationId, requestHash, result, baseline: baselineList, dependencies: depsList, existingRaw: existingAfter, replay: replayDetected, requestInput: input });
+  }
+
+  async function mutatePersonaWithConflict({ input, beforeCommit, requestHash, personaChange }) {
+    const operationId = input.operationId;
+    const editor = normalizeTxEditor(input.editor);
+    const accessBase = { editor, actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null };
+    const existingEarly = await receipts.readRaw(operationId).catch(() => null);
+    if (existingEarly && existingEarly.requestHash === requestHash) {
+      if (isDirectResultRecord(existingEarly) || (isCommittedReceiptStatus(existingEarly.status) && existingEarly.committed === true)) {
+        await store.withLock(async () => {
+          if (beforeCommit) await beforeCommit({ request: input, operationId, expectedRevision: personaChange.expectedRevision, mode: 'replay', replayed: true });
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+        });
+        if (isDirectResultRecord(existingEarly)) return directReplayView(existingEarly);
+        const replayStatus = existingEarly.status === 'committed_refresh_failed' ? 'committed_refresh_failed' : 'unchanged';
+        return receiptView(existingEarly, { status: replayStatus, replayed: true });
+      }
+    }
+    let baselineList = [];
+    let depsList = [];
+    let result = null;
+    let replayDetected = false;
+    let adapterMode = null;
+    let mergeAttempts = 0;
+    let autoRetries = 0;
+    const proposed = personaChange.text;
+    try {
+      const outcome = await withConflictPipelineLock(async () => {
+        const existing = await receipts.readRaw(operationId).catch(() => null);
+        if (existing) {
+          await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+          if (existing.requestHash !== requestHash) {
+            throw txError('REVISION_CONFLICT', 'operationId was already used with a different payload', { operationId, reason: 'operation-id-payload-mismatch', recordedStatus: existing.status ?? null });
+          }
+          if (isDirectResultRecord(existing)) return { direct: directReplayView(existing) };
+          if (isCommittedReceiptStatus(existing.status) && existing.committed === true) {
+            replayDetected = true;
+            return { result: existing.result };
+          }
+        }
+        if (await conflicts.isPersonaFrozen(activeScopeId)) {
+          let freeze = null;
+          try { freeze = typeof conflicts.getPersonaFreezeState === 'function' ? await conflicts.getPersonaFreezeState(activeScopeId) : null; } catch { freeze = null; }
+          throw txError('PERSONA_FROZEN', 'persona is frozen by unresolved conflict candidate' + (freeze?.candidateId ? ' ' + freeze.candidateId : '') + '; resolve it before writing persona again', {
+            operationId, scopeId: activeScopeId, target: 'persona', reason: 'persona-frozen',
+            ...(freeze?.candidateId ? { candidateId: freeze.candidateId } : {}),
+            ...(freeze?.frozenAt ? { frozenAt: freeze.frozenAt } : {}),
+          });
+        }
+        const attemptBaseline = async (event) => {
+          const rawMeta = input.editBaseline ?? null;
+          const meta = rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? rawMeta : null;
+          const source = meta?.source === 'session' || meta?.source === 'tracker' ? 'session' : 'explicit';
+          const expectedRaw = personaChange.expectedRevision;
+          let currentRaw;
+          if (event?.current && Object.hasOwn(event.current, 'hash')) currentRaw = event.current.hash ?? null;
+          else { try { currentRaw = (await personaAdapter.read())?.revision ?? null; } catch { currentRaw = expectedRaw; } }
+          let baselineRecord;
+          let baseRaw = expectedRaw;
+          if (source === 'session') {
+            const actor = meta?.actor ?? editor?.actor ?? null;
+            const sessionId = meta?.sessionId ?? editor?.sessionId ?? null;
+            const entry = baselineTracker ? baselineTracker.getEntry({ actor, sessionId, scopeId: activeScopeId, target: 'persona' }) : null;
+            if (!entry) {
+              throw txError('BASELINE_REQUIRED', 'missing edit baseline for persona: trusted read/injection snapshot is required before writing', {
+                operationId, target: 'persona', actor, sessionId, scopeId: activeScopeId, reason: 'missing-edit-baseline',
+              });
+            }
+            baselineRecord = { source: 'session', ...publicBaseline(entry.meta, 'persona') };
+            baseRaw = rawRevisionFromVisible(entry.meta.baseRevision, 'persona', null);
+            if (expectedRaw !== baseRaw) {
+              throw txError('REVISION_CONFLICT', 'persona change expectedRevision does not match captured edit baseline', {
+                operationId, target: 'persona', baseline: baselineRecord, dependencies: [], expectedRevision: expectedRaw,
+                baseRevision: baseRaw, reason: 'baseline-revision-mismatch',
+              });
+            }
+          } else if (meta && meta.source === 'explicit') {
+            const metaRaw = rawRevisionFromVisible(meta.baseRevision, 'persona', null);
+            if (metaRaw !== expectedRaw) {
+              throw txError('REVISION_CONFLICT', 'explicit persona baseline revision does not match change expectedRevision', {
+                operationId, target: 'persona', baseline: publicBaseline(meta, 'persona'), dependencies: [],
+                expectedRevision: expectedRaw, baseRevision: metaRaw, reason: 'baseline-revision-mismatch',
+              });
+            }
+            baselineRecord = { source: 'explicit', ...publicBaseline(meta, 'persona') };
+          } else {
+            baselineRecord = {
+              source: 'explicit', actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null,
+              scopeId: activeScopeId, target: 'persona', kind: 'persona', key: null,
+              baseRevision: expectedRaw, baseDigest: null, capturedAt: null,
+            };
+          }
+          const dependency = {
+            target: 'persona', kind: 'persona', key: null,
+            baseRevision: baseRaw, currentRevision: currentRaw,
+            changed: baseRaw !== currentRaw, baseDigest: baselineRecord.baseDigest ?? null,
+          };
+          baselineList = [baselineRecord];
+          depsList = [dependency];
+          if (baseRaw !== currentRaw) {
+            throw attachConflictInfo(txError('REVISION_CONFLICT',
+              'edit baseline for persona is stale: base revision differs from current card; refusing blind overwrite', {
+                operationId, target: 'persona', baseline: baselineRecord, dependencies: [dependency],
+                currentRevision: currentRaw, actualRevision: currentRaw,
+                expectedRevision: baseRaw, baseRevision: baseRaw, reason: 'stale-edit-baseline',
+              }), { baseline: baselineRecord, dependencies: [dependency], currentRevision: currentRaw });
+          }
+        };
+        let initialError = null;
+        try {
+          const committed = await personaAdapter.commit(input, { beforeCommit: async (ctx) => {
+            const event = ctx && typeof ctx === 'object' ? ctx : {};
+            const mode = event.mode === 'replay' ? 'replay' : 'commit';
+            adapterMode = mode;
+            if (mode === 'replay') {
+              if (beforeCommit) await beforeCommit({ ...event, request: input, operationId, expectedRevision: personaChange.expectedRevision, mode });
+              await authorizeReceiptAction('receipt.replay', operationId, accessBase);
+              return;
+            }
+            if (beforeCommit) await beforeCommit({ ...event, request: input, operationId, expectedRevision: personaChange.expectedRevision, mode: 'commit', priorPhase: null });
+            if (await conflicts.isPersonaFrozen(activeScopeId)) {
+              throw txError('PERSONA_FROZEN', 'persona is frozen by an unresolved conflict candidate; resolve it before writing persona again', {
+                operationId, scopeId: activeScopeId, target: 'persona', reason: 'persona-frozen',
+              });
+            }
+            await attemptBaseline(event);
+          } });
+          return { result: { ...scopedReceipt(committed), mergeAttempts: 0, autoRetries: 0, conflictStatus: 'none' } };
+        } catch (error) { initialError = error; }
+        if (!isMergeableRevisionConflict(initialError)) {
+          let failure = initialError;
+          if (failure?.code === 'INVALID_INPUT' && typeof failure.message === 'string' && /already used with a different persona payload/i.test(failure.message)) {
+            failure = txError('REVISION_CONFLICT', 'operationId was already used with a different persona payload', {
+              operationId, target: 'persona', reason: 'same-operation-different-payload', baseline: baselineList, dependencies: depsList,
+            });
+          }
+          throw failure;
+        }
+        const mergeContext = findTrustedBaseText({ error: initialError, kind: 'persona', key: null, target: 'persona', editor, baselineList, depsList });
+        if (!mergeContext) throw initialError;
+        let lastError = initialError;
+        const recordFrozenCandidate = async (freshMerge, currentText, currentRev, reasonOverride) => {
+          const reason = reasonOverride ?? freshMerge?.reason ?? 'persona-concurrent';
+          const rec = await conflicts.recordPersonaConflictAndFreeze({
+            scopeId: activeScopeId,
+            candidate: { kind: 'persona', target: 'persona', base: mergeContext.baseText, current: currentText, proposed,
+              baseRevision: mergeContext.baseRaw, currentRevision: currentRev,
+              hunks: Array.isArray(freshMerge?.hunks) ? freshMerge.hunks : [], group: null, reason },
+            operationId, actor: editor?.actor ?? null,
+          });
+          const candidateId = rec?.candidateId ?? null;
+          const directResult = { operationId, scopeId: activeScopeId, status: 'conflict', committed: false,
+            conflictStatus: 'frozen', frozen: true, candidateId, kind: 'persona', target: 'persona', reason,
+            hint: typeof rec?.hint === 'string' ? rec.hint : conflictHint({ kind: 'persona', target: 'persona', candidateId, reason }),
+            mergeAttempts, autoRetries, changes: [] };
+          const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'conflict', result: directResult, baseline: baselineList, dependencies: depsList });
+          return { direct: view };
+        };
+        for (;;) {
+          mergeAttempts += 1;
+          let latest = null;
+          try { latest = await personaAdapter.read(); } catch { latest = null; }
+          const latestText = typeof latest?.text === 'string' ? latest.text : '';
+          const latestRev = latest?.revision ?? null;
+          const merge = mergeThreeWay({ kind: 'persona', base: mergeContext.baseText, current: latestText, proposed, mode: 'rewrite', maxChars: validated.persona.maxChars, group: null });
+          if (merge?.status === 'budget-exceeded') {
+            const directResult = { operationId, scopeId: activeScopeId, status: 'budget-exceeded', committed: false,
+              conflictStatus: 'budget-exceeded', mergeAttempts, autoRetries, kind: 'persona', target: 'persona',
+              reason: merge.reason ?? 'budget-exceeded', actualChars: merge.actualChars ?? null,
+              maxChars: merge.maxChars ?? validated.persona.maxChars ?? null, merged: null, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'rejected', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+          if (merge?.status === 'conflict') return recordFrozenCandidate(merge, latestText, latestRev);
+          if (merge?.status === 'unchanged') {
+            const directResult = { operationId, scopeId: activeScopeId, status: 'unchanged', committed: false,
+              conflictStatus: 'unchanged', frozen: false, kind: 'persona', target: 'persona', mergeAttempts, autoRetries,
+              merged: latestText, changes: [] };
+            const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'unchanged', result: directResult, baseline: baselineList, dependencies: depsList });
+            return { direct: view };
+          }
+          if (merge?.status !== 'merged' && merge?.status !== 'fast-forward') throw lastError;
+          const mergedText = typeof merge.merged === 'string' ? merge.merged : latestText;
+          if (typeof beforeMergeResubmit === 'function') {
+            await beforeMergeResubmit({ attempt: mergeAttempts, autoRetries, kind: 'persona', key: null, target: 'persona', expectedRevision: latestRev, merged: mergedText, operationId });
+          }
+          try {
+            const committed = await personaAdapter.commit({ operationId, changes: [{ kind: 'persona', text: mergedText, expectedRevision: latestRev }] }, { beforeCommit: async (ctx) => {
+              const event = ctx && typeof ctx === 'object' ? ctx : {};
+              if (event.mode === 'replay') { if (beforeCommit) await beforeCommit({ ...event, request: input, operationId, expectedRevision: latestRev, mode: 'replay', replayed: true }); await authorizeReceiptAction('receipt.replay', operationId, accessBase); return; }
+              if (beforeCommit) await beforeCommit({ ...event, request: input, operationId, expectedRevision: latestRev, mode: 'commit', priorPhase: null });
+              if (await conflicts.isPersonaFrozen(activeScopeId)) {
+                throw txError('PERSONA_FROZEN', 'persona is frozen by an unresolved conflict candidate; resolve it before writing persona again', {
+                  operationId, scopeId: activeScopeId, target: 'persona', reason: 'persona-frozen',
+                });
+              }
+            } });
+            baselineList = [{ source: 'explicit', actor: editor?.actor ?? null, sessionId: editor?.sessionId ?? null, scopeId: activeScopeId, target: 'persona', kind: 'persona', key: null, baseRevision: latestRev, baseDigest: null, capturedAt: null }];
+            depsList = [{ target: 'persona', kind: 'persona', key: null, baseRevision: latestRev, currentRevision: latestRev, changed: false, baseDigest: null }];
+            return { result: { ...scopedReceipt(committed), mergeAttempts, autoRetries, conflictStatus: 'merged' } };
+          } catch (retryError) {
+            if (retryError?.code !== 'REVISION_CONFLICT') throw retryError;
+            lastError = retryError;
+            if (autoRetries < retryLimit) { autoRetries += 1; continue; }
+            let fresh = null;
+            try { fresh = await personaAdapter.read(); } catch { fresh = null; }
+            const freshText = typeof fresh?.text === 'string' ? fresh.text : latestText;
+            const freshRev = fresh?.revision ?? null;
+            const freshMerge = mergeThreeWay({ kind: 'persona', base: mergeContext.baseText, current: freshText, proposed, mode: 'rewrite', maxChars: validated.persona.maxChars, group: null });
+            if (freshMerge?.status === 'unchanged') {
+              const directResult = { operationId, scopeId: activeScopeId, status: 'unchanged', committed: false, conflictStatus: 'unchanged', frozen: false, kind: 'persona', target: 'persona', mergeAttempts, autoRetries, merged: freshText, changes: [] };
+              const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'unchanged', result: directResult, baseline: baselineList, dependencies: depsList });
+              return { direct: view };
+            }
+            if (freshMerge?.status === 'budget-exceeded') {
+              const directResult = { operationId, scopeId: activeScopeId, status: 'budget-exceeded', committed: false, conflictStatus: 'budget-exceeded', mergeAttempts, autoRetries, kind: 'persona', target: 'persona', reason: 'budget-exceeded', actualChars: freshMerge.actualChars ?? null, maxChars: freshMerge.maxChars ?? validated.persona.maxChars ?? null, merged: null, changes: [] };
+              const view = await persistDirectResult({ operationId, requestHash, receiptStatus: 'rejected', result: directResult, baseline: baselineList, dependencies: depsList });
+              return { direct: view };
+            }
+            return recordFrozenCandidate(freshMerge, freshText, freshRev, freshMerge?.status === 'conflict' ? (freshMerge.reason ?? 'persona-concurrent') : 'safe-merge-retry-exhausted');
+          }
+        }
+      });
+      if (outcome?.direct !== undefined) return outcome.direct;
+      result = outcome?.result ?? null;
+    } catch (error) {
+      let failure = error;
+      if (failure?.code === 'INVALID_INPUT' && typeof failure.message === 'string' && /already used with a different persona payload/i.test(failure.message)) {
+        failure = txError('REVISION_CONFLICT', 'operationId was already used with a different persona payload', {
+          operationId, target: 'persona', reason: 'same-operation-different-payload', baseline: baselineList, dependencies: depsList,
+        });
+      }
+      const status = failure?.code === 'REVISION_CONFLICT' ? 'conflict' : 'rejected';
+      await recordFailureReceipt({ operationId, requestHash, status, error: failure,
+        baseline: failure?.details?.baseline ? [failure.details.baseline] : baselineList,
+        dependencies: failure?.details?.dependencies ?? depsList,
+      });
+      throw failure;
+    }
+    const replay = adapterMode === 'replay' || replayDetected;
+    const existingAfter = existingEarly && existingEarly.requestHash === requestHash ? existingEarly : await receipts.readRaw(operationId).catch(() => null);
+    return finalizeCommittedReceipt({ operationId, requestHash, result, baseline: baselineList, dependencies: depsList, existingRaw: existingAfter, replay, requestInput: input });
+  }
+
+  async function listConflictCandidates(options = {}, access = undefined) {
+    const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const acc = access ?? opts.access ?? {};
+    await authorizeReceiptAction('conflict.list', null, acc && typeof acc === 'object' && !Array.isArray(acc) ? acc : {});
+    const { access: _ignoredAccess, ...storeOpts } = opts;
+    return conflicts.listCandidateSummaries({ ...storeOpts, scopeId: activeScopeId });
+  }
+  async function readConflictCandidate(candidateId, access = {}) {
+    let id = candidateId;
+    let acc = access;
+    if (candidateId && typeof candidateId === 'object' && !Array.isArray(candidateId)) {
+      id = candidateId.candidateId;
+      acc = candidateId.access !== undefined ? candidateId.access : candidateId;
+    }
+    if (typeof id !== 'string' || !id) fail('INVALID_INPUT', 'candidateId must be a non-empty string');
+    const accessObj = acc && typeof acc === 'object' && !Array.isArray(acc) ? acc : {};
+    await authorizeReceiptAction('conflict.detail', id, accessObj);
+    return conflicts.readCandidateDetail({ scopeId: activeScopeId, candidateId: id, access: accessObj });
+  }
+  async function listResolutionHistory(options = {}, access = undefined) {
+    const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const rawAcc = access ?? opts.access ?? {};
+    const acc = rawAcc && typeof rawAcc === 'object' && !Array.isArray(rawAcc) ? rawAcc : {};
+    await authorizeReceiptAction('conflict.history', opts.candidateId ?? null, acc);
+    return conflicts.listResolutionHistory({ ...opts, access: acc, scopeId: activeScopeId });
+  }
+  async function resolveConflictCandidate(request, beforeCommit) {
+    record(request, 'request'); noScope(request);
+    const candidateId = request.candidateId;
+    const operationId = request.operationId;
+    const resolution = request.resolution;
+    const manualBody = request.manualBody;
+    if (typeof candidateId !== 'string' || !candidateId) fail('INVALID_INPUT', 'candidateId must be a non-empty string');
+    if (typeof operationId !== 'string' || !operationId.length || !operationId.isWellFormed()) fail('INVALID_INPUT', 'operationId must be a non-empty string');
+    if (!['keep-current', 'accept-proposed', 'reject-both', 'manual', 'defer'].includes(resolution)) fail('INVALID_INPUT', 'invalid resolution: ' + String(resolution));
+    if (resolution === 'manual') text(manualBody, 'manualBody');
+    const baseAccess = request.access && typeof request.access === 'object' && !Array.isArray(request.access) ? request.access : {};
+    const authAccess = { ...baseAccess };
+    for (const field of ['actor', 'editor', 'sessionId', 'expectedEpoch', 'bindingPolicy', 'policyCtx', 'authorize', 'authorizeReceipt']) {
+      if (request[field] !== undefined) authAccess[field] = request[field];
+    }
+    const resolveActor = request.actor ?? normalizeTxEditor(request.editor)?.actor ?? null;
+    const fingerprint = JSON.stringify([candidateId, resolution, resolution === 'manual' ? manualBody : null, resolveActor]);
+    const outcome = await withConflictPipelineLock(async () => {
+      if (beforeCommit) await beforeCommit();
+      await authorizeReceiptAction('conflict.resolve', operationId, authAccess);
+      const cached = conflictResolutionReplay.get(operationId);
+      if (cached) {
+        if (cached.scopeId !== activeScopeId || cached.fingerprint !== fingerprint) {
+          throw txError('OPERATION_CONFLICT', 'operationId ' + JSON.stringify(operationId) + ' was already used with a different resolution payload', {
+            operationId, candidateId, reason: 'operation-conflict', recordedCandidateId: cached.args?.candidateId ?? null,
+          });
+        }
+        // 用首次调用时同一组 latestCurrent/latestRevision 重放，兼容外部文件库把这两个值纳入幂等指纹的口径。
+        const replayed = await conflicts.resolveCandidate({ ...cached.args, access: authAccess });
+        return replayed && replayed.mergedRevision === undefined && typeof replayed.resultRevision === 'string'
+          ? { ...replayed, replayed: true, mergedRevision: replayed.resultRevision }
+          : { ...replayed, replayed: true };
+      }
+      let summaries = [];
+      try { summaries = await conflicts.listCandidateSummaries({ scopeId: activeScopeId, includeResolved: true }); } catch { summaries = []; }
+      const summary = Array.isArray(summaries) ? summaries.find(row => row && row.candidateId === candidateId) : null;
+      const summaryKind = summary?.kind ?? null;
+      const summaryTarget = summary?.target ?? null;
+      const summaryKey = summary?.key ?? (summaryKind === 'topic' && typeof summaryTarget === 'string' && summaryTarget.startsWith('topic:') ? summaryTarget.slice(6) : null);
+      let detailItem = null;
+      if (!summaryKind) {
+        // 列表缺失时才回头取详情定位 kind；只透传调用方原始凭据（含 admin/trustedAdmin/isAdmin），绝不代填管理权限。
+        try {
+          detailItem = await conflicts.readCandidateDetail({ scopeId: activeScopeId, candidateId, access: authAccess });
+        } catch (error) {
+          if (error?.code === 'UNAUTHORIZED') throw error;
+          detailItem = null;
+        }
+      } else {
+        // 详情只用于补齐 group 等元数据；无权限时保持忽略，真正裁决由冲突库再做授权。
+        try { detailItem = await conflicts.readCandidateDetail({ scopeId: activeScopeId, candidateId, access: authAccess }); } catch { detailItem = null; }
+      }
+      const kind = summaryKind ?? detailItem?.kind ?? null;
+      if (kind === null) fail('CANDIDATE_NOT_FOUND', 'conflict candidate ' + JSON.stringify(candidateId) + ' was not found in scope ' + JSON.stringify(activeScopeId));
+      const detailTarget = detailItem?.target ?? null;
+      const candidateTarget = summaryTarget ?? detailTarget ?? (kind === 'persona' ? 'persona' : (kind === 'core' ? 'core' : null));
+      const candidateKey = summaryKey ?? detailItem?.key ?? (kind === 'topic' && typeof candidateTarget === 'string' && candidateTarget.startsWith('topic:') ? candidateTarget.slice(6) : null);
+      let latestCurrent = '';
+      let latestRevision = null;
+      if (kind === 'persona') {
+        if (!personaAdapter) fail('UNSUPPORTED', 'soul_update requires an explicit independent personaAdapter');
+        const p = await personaAdapter.read();
+        latestCurrent = typeof p?.text === 'string' ? p.text : '';
+        latestRevision = p?.revision ?? null;
+      } else if (kind === 'core') {
+        const c = await store.readCore();
+        latestCurrent = typeof c?.text === 'string' ? c.text : '';
+        latestRevision = c?.revision ?? null;
+      } else if (kind === 'topic') {
+        try {
+          const t = await store.readTopic(candidateKey);
+          latestCurrent = typeof t?.body === 'string' ? t.body : '';
+          latestRevision = t?.revision ?? null;
+        } catch (error) {
+          if (error?.code === 'NOT_FOUND') { latestCurrent = ''; latestRevision = null; } else throw error;
+        }
+      }
+      const maxChars = kind === 'core' ? validated.core.hardCapChars : (kind === 'persona' ? validated.persona.maxChars : null);
+      const candidateGroup = detailItem?.group && typeof detailItem.group === 'object' ? detailItem.group : null;
+      const applyWrite = async (mergedBody, meta = {}) => {
+        await authorizeReceiptAction('conflict.resolve', operationId, authAccess);
+        const ctx = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta : {};
+        const ckind = ctx.kind ?? kind;
+        const ctarget = ctx.target ?? candidateTarget;
+        const ckey = ctx.key ?? candidateKey ?? (ckind === 'topic' && typeof ctarget === 'string' && ctarget.startsWith('topic:') ? ctarget.slice(6) : null);
+        // 文件库端口口径：applyWrite(mergedBodyString, metaObject)。
+        const ctext = typeof mergedBody === 'string' ? mergedBody : null;
+        if (ctext === null) fail('INVALID_STATE', 'resolution applyWrite requires merged text');
+        const expectedRevision = ctx.latestRevision !== undefined && ctx.latestRevision !== null ? ctx.latestRevision : latestRevision;
+        if (ckind === 'persona') {
+          const commit = await personaAdapter.commit({ operationId, changes: [{ kind: 'persona', text: ctext, expectedRevision }] }, {
+            beforeCommit: async () => { await authorizeReceiptAction('conflict.resolve', operationId, authAccess); },
+          });
+          return scopedReceipt(commit);
+        }
+        if (ckind === 'core') {
+          const commit = await guards.run(async () => {}, () => store.commit({ operationId, changes: [{ kind: 'core', expectedRevision, text: ctext }] }, undefined));
+          return scopedReceipt(commit);
+        }
+        if (ckind === 'topic') {
+          const latestItem = await store.readTopic(ckey);
+          const suppliedGroup = ctx.group && typeof ctx.group === 'object' && !Array.isArray(ctx.group) ? ctx.group : (candidateGroup && typeof candidateGroup === 'object' && !Array.isArray(candidateGroup) ? candidateGroup : null);
+          let finalGroup = Array.isArray(latestItem.group) ? latestItem.group : [];
+          const sameGroup = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]);
+          const groupActuallyInConflict = detailItem?.reason === 'group-conflict'
+            && Array.isArray(suppliedGroup?.current) && sameGroup(finalGroup, suppliedGroup.current);
+          if (groupActuallyInConflict && resolution === 'accept-proposed' && Array.isArray(suppliedGroup?.proposed)) finalGroup = suppliedGroup.proposed;
+          else if (groupActuallyInConflict && resolution === 'reject-both' && Array.isArray(suppliedGroup?.base)) finalGroup = suppliedGroup.base;
+          // 非分组冲突的裁决绝不动现行分组；候选成形后若第三方已改组，现行分组同样优先保留。
+          const change = buildMergedTopicChange({ item: latestItem, merged: ctext, group: finalGroup, rawTopic: {}, pendingTopic: {}, expectedRevision, key: ckey });
+          const commit = await guards.run(async () => {}, () => store.commit({ operationId, changes: [change] }, undefined));
+          return scopedReceipt(commit);
+        }
+        fail('INVALID_INPUT', 'unsupported conflict candidate kind for resolution write');
+      };
+      const resolveArgs = {
+        scopeId: activeScopeId, candidateId, latestCurrent, latestRevision,
+        resolution, ...(resolution === 'manual' ? { manualBody } : {}),
+        maxChars, operationId, actor: resolveActor,
+      };
+      let resolved;
+      const builtInStore = conflicts && conflicts.kind === 'in-memory-conflict-store';
+      const alreadyResolved = detailItem && detailItem.status === 'resolved';
+      const canPrewrite = !builtInStore && !alreadyResolved && detailItem
+        && typeof detailItem.base === 'string' && typeof detailItem.current === 'string' && typeof detailItem.proposed === 'string';
+      let replayArgs = resolveArgs;
+      if (canPrewrite) {
+        // 外部文件库（如 s1）在自己的根锁内回调 applyWrite；回调里再进同一 root 的 FileStore.commit
+        // 会因两份 lockfile 模块各有独立 ALS 而自锁。因此先带一个「只探测、立即中止」的
+        // applyWrite 调库：授权、幂等重放、已裁决/候选状态、过期/预算/暂缓都由库先判定；
+        // 只有库真正走到 resolved 的 applyWrite 时才中止探测，随后在库锁外做带 CAS 写入，
+        // 再带真实写入回执调库记账。未授权/已决议/过期均不会在探测阶段落盘。
+        const localOutcome = (cur) => resolveConflict({
+          kind, base: detailItem.base, current: detailItem.current, proposed: detailItem.proposed,
+          latestCurrent: cur, resolution, ...(resolution === 'manual' ? { manualBody } : {}), maxChars,
+        });
+        let probeStopped = false;
+        const probeStop = new Error('conflict resolution probe: stop before external write');
+        let probeOut;
+        try {
+          probeOut = await conflicts.resolveCandidate({ ...resolveArgs, access: authAccess, applyWrite: async () => {
+            probeStopped = true;
+            throw probeStop;
+          } });
+        } catch (probeError) {
+          if (!probeStopped) throw probeError;
+        }
+        if (!probeStopped) {
+          resolved = probeOut;
+        } else {
+          let writeCurrent = latestCurrent;
+          let writeRevision = latestRevision;
+          let planned = localOutcome(writeCurrent);
+          let wroteReceipt = null;
+          let lastWriteError = null;
+          for (let attempt = 0; planned.status === 'resolved' && attempt < 3; attempt += 1) {
+            try {
+              wroteReceipt = await applyWrite(planned.merged, {
+                scopeId: activeScopeId, candidateId, kind, target: candidateTarget, key: candidateKey,
+                resolution, operationId, actor: resolveActor, latestRevision: writeRevision,
+                ...(resolution === 'manual' ? { manualBody } : {}),
+                baseRevision: detailItem.baseRevision ?? null, group: candidateGroup,
+              });
+              break;
+            } catch (writeError) {
+              lastWriteError = writeError;
+              if (writeError?.code !== 'REVISION_CONFLICT') throw writeError;
+              // 打开裁决页后磁盘又变了：重新读取最新正文/版本，重新计算是否 stale 或 hunk。
+              if (kind === 'persona') {
+                const p = await personaAdapter.read();
+                writeCurrent = typeof p?.text === 'string' ? p.text : '';
+                writeRevision = p?.revision ?? null;
+              } else if (kind === 'core') {
+                const c = await store.readCore();
+                writeCurrent = typeof c?.text === 'string' ? c.text : '';
+                writeRevision = c?.revision ?? null;
+              } else {
+                try {
+                  const t = await store.readTopic(candidateKey);
+                  writeCurrent = typeof t?.body === 'string' ? t.body : '';
+                  writeRevision = t?.revision ?? null;
+                } catch (readError) {
+                  if (readError?.code !== 'NOT_FOUND') throw readError;
+                  writeCurrent = ''; writeRevision = null;
+                }
+              }
+              planned = localOutcome(writeCurrent);
+            }
+          }
+          const finalArgs = { ...resolveArgs, latestCurrent: writeCurrent, latestRevision: writeRevision };
+          replayArgs = finalArgs;
+          if (planned.status === 'resolved' && wroteReceipt) {
+            const afterRevision = Array.isArray(wroteReceipt?.changes) ? wroteReceipt.changes[0]?.afterRevision : null;
+            const done = { ...(wroteReceipt && typeof wroteReceipt === 'object' ? wroteReceipt : {}) };
+            if (typeof afterRevision === 'string' && afterRevision) { done.resultRevision = afterRevision; done.revision = afterRevision; }
+            resolved = await conflicts.resolveCandidate({ ...finalArgs, access: authAccess, applyWrite: async () => done });
+          } else if (planned.status === 'resolved') {
+            // 三次 CAS 都被并发写入抢先：尚未触碰冲突库状态，抛出最后一次 CAS 冲突交给调用方。
+            throw lastWriteError ?? txError('REVISION_CONFLICT', 'resolution write kept conflicting with concurrent edits', { operationId, candidateId, reason: 'stale-edit-baseline' });
+          } else {
+            resolved = await conflicts.resolveCandidate({ ...finalArgs, access: authAccess });
+          }
+        }
+      } else {
+        resolved = await conflicts.resolveCandidate({ ...resolveArgs, access: authAccess, applyWrite });
+      }
+      if (resolved && (resolved.status === 'resolved' || resolved.status === 'deferred')) {
+        conflictResolutionReplay.set(operationId, { scopeId: activeScopeId, fingerprint, args: replayArgs });
+      }
+      if (resolved && resolved.mergedRevision === undefined && (resolved.status === 'resolved') && typeof resolved.resultRevision === 'string') {
+        return { ...resolved, mergedRevision: resolved.resultRevision };
+      }
+      return resolved;
+    });
+    return outcome;
+  }
+
   async function readApprovedCommit(operationId, approvalDigest) {
     const entry = await store.readApprovedCommit(operationId, approvalDigest);
     return entry && { approvedAt: entry.approvedAt, result: scopedReceipt(entry.result) };
@@ -1306,5 +2210,9 @@ export async function createShioriService({
     activeScopeId, editBaselineTracker: baselineTracker, txMode: txEnabled,
     captureEditBaseline,
     readReceipt, queryReceipt, listReceipts, retryRefresh, retryReceiptRefresh,
+    ...(conflictEnabled ? {
+      conflictMode: true, conflictStore: conflicts,
+      listConflictCandidates, readConflictCandidate, resolveConflictCandidate, listResolutionHistory,
+    } : {}),
   });
 }

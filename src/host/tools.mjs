@@ -127,6 +127,12 @@ function noteActivity(activity, event) {
   }
 }
 
+// 只有真正落盘（或有 legacy 未带 committed 字段的成功回执）才记 updated。
+function noteWriteActivity(activity, receipt, event) {
+  if (receipt && receipt.committed === false) return;
+  noteActivity(activity, event);
+}
+
 /**
  * 统一从 mutate 回执构造工具回执。
  * 投影状态恒为 written-pending-projection：已落盘、待投影，绝不提前声称已生效。
@@ -139,7 +145,8 @@ function writeReceipt(mutateResult, scopeFallback) {
     generation: mutateResult.generation,
     revision: first.afterRevision ?? null,
     scope: first.scope ?? scopeFallback ?? null,
-    projection: "written-pending-projection",
+    // 未提交的冲突/预算/无变化回执不能声称已落盘待投影。
+    projection: mutateResult.committed === false ? "not-written" : "written-pending-projection",
     changes,
   };
   // 0.7-03 事务回执字段只在受保护服务返回时透出；legacy 路径形状保持不变。
@@ -149,6 +156,15 @@ function writeReceipt(mutateResult, scopeFallback) {
   if (mutateResult.refresh !== undefined) receipt.refresh = mutateResult.refresh;
   if (mutateResult.baseline !== undefined) receipt.baseline = mutateResult.baseline;
   if (mutateResult.dependencies !== undefined) receipt.dependencies = mutateResult.dependencies;
+  // 0.7-04：冲突编排与安全合并的结构化观察字段，仅在服务返回时透出；
+  // 不改变工具名称、描述、输入 schema，也不改变未启用冲突模式时的回执形状。
+  for (const field of [
+    "mergeAttempts", "autoRetries", "conflictStatus", "candidateId", "kind", "target",
+    "key", "reason", "hint", "hunks", "frozen", "actualChars", "maxChars", "resolved",
+    "unfreeze", "merged", "audited",
+  ]) {
+    if (mutateResult[field] !== undefined) receipt[field] = mutateResult[field];
+  }
   return receipt;
 }
 
@@ -208,6 +224,46 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
   function serviceEditorArg() {
     const ed = sessionEditor();
     return { actor: ed.actor, sessionId: ed.sessionId };
+  }
+
+  // 0.7-04：只在显式 read/search 结果里附带未决冲突候选摘要与提示；
+  // 驻留提示（readCoreView/readIndexSnapshot/readPersona）绝不经过此通道，
+  // persona 候选属于管理面，绝不从普通记忆读/搜结果泄露正文。
+  async function activeConflictCandidates(targets) {
+    if (typeof service.listConflictCandidates !== "function") return [];
+    try {
+      const wanted = new Set(targets);
+      const rows = await service.listConflictCandidates();
+      return (Array.isArray(rows) ? rows : [])
+        .filter((row) => row && typeof row === "object"
+          && row.kind !== "persona"
+          && row.status !== "resolved"
+          && typeof row.candidateId === "string"
+          && wanted.has(row.target))
+        .map((row) => ({
+          marker: "conflict-candidate",
+          candidateId: row.candidateId,
+          kind: row.kind,
+          target: row.target,
+          key: row.key ?? null,
+          status: row.status,
+          reason: row.reason ?? null,
+          hint: row.hint ?? null,
+          createdAt: row.createdAt ?? null,
+          updatedAt: row.updatedAt ?? null,
+          frozen: row.frozen === true,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  function attachConflictCandidates(result, candidates) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return result;
+    result.candidates = candidates;
+    result.conflictHint = candidates[0].hint
+      ?? "相关位置存在未决冲突候选；请先经管理通道查看候选并裁决后再继续写入。";
+    return result;
   }
 
   function captureBaseline({ kind, key = null, revision = null, text = "", meta = null }) {
@@ -448,7 +504,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           // 0.5-2B R3：core 正文读取入账 read 事件（成功返回后 fire-and-forget）。
           // core 无 topicKey；scopeId 取 core 视图所属 scope（global 回落时是 global）。
           noteActivity(activity, { kind: "read", scopeId: view?.scopeId ?? sessionScope });
-          return {
+          const result = {
             exists: text.length > 0,
             bytes: byteLen(text),
             truncated: false,
@@ -460,6 +516,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
             group: [],
             pinned: false,
           };
+          return attachConflictCandidates(result, await activeConflictCandidates(["core"]));
         }
         let t = null;
         try {
@@ -530,7 +587,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         // R3：topic 正文读取入账 read 事件（scopeId=targetScopeId；global 回落的
         // topic 归属 global，绝不记成当前活跃 scope）。
         noteActivity(activity, { kind: "read", scopeId: t.scopeId ?? sessionScope, topicKey: t.key });
-        return {
+        const result = {
           exists: true,
           bytes: byteLen(t.body ?? ""),
           truncated: false,
@@ -548,6 +605,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
               + `可用 group_manage action=list 查看组清单`,
           } : {}),
         };
+        return attachConflictCandidates(result, await activeConflictCandidates([`topic:${t.key}`]));
       },
     },
 
@@ -606,7 +664,14 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
             topicKey: match?.key,
           });
         }
-        return result;
+        const relatedTargets = [];
+        for (const match of result.matches) {
+          if (typeof match?.key === "string" && match.key.length > 0) {
+            relatedTargets.push(`topic:${match.key}`);
+          }
+        }
+        if (/(?:^|[^a-z])(?:core|核心)(?:[^a-z]|$)|主记忆/i.test(query)) relatedTargets.push("core");
+        return attachConflictCandidates(result, await activeConflictCandidates(relatedTargets));
       },
     },
 
@@ -642,7 +707,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
               changes: [{ kind: "core", text: candidate, expectedRevision: resolved.baseRevision }],
             });
             const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
-            noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null });
+            noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null });
             return receipt;
           }
           const current = await readDiskCore();
@@ -654,7 +719,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           const receipt = writeReceipt(result, current.scopeId);
           // 0.5-2B R3：成功提交后入账 updated（core 分支无 topicKey；scopeId 取
           // 提交回执的实际落点 scope——global 回落的写会落在活跃 scope）。
-          noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? current.scopeId });
+          noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? current.scopeId });
           return receipt;
         }
         if (baselineEnabled) {
@@ -673,7 +738,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
             }],
           });
           const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
-          noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null, topicKey: topic });
+          noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null, topicKey: topic });
           return receipt;
         }
         const current = await service.readTopic(topic);
@@ -690,7 +755,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         });
         const receipt = writeReceipt(result, current.scopeId);
         // 0.5-2B R3：成功提交后入账 updated（scopeId 同上，取提交回执实际落点）。
-        noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? current.scopeId, topicKey: current.key });
+        noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? current.scopeId, topicKey: current.key });
         return receipt;
       },
     },
@@ -722,7 +787,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
               changes: [{ kind: "core", text: content, expectedRevision: resolved.baseRevision }],
             });
             const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
-            noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null });
+            noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null });
             return receipt;
           }
           const current = await readDiskCore();
@@ -732,7 +797,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
           });
           const receipt = writeReceipt(result, current.scopeId);
           // 0.5-2B R3：成功提交后入账 updated（core 分支无 topicKey）。
-          noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? current.scopeId });
+          noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? current.scopeId });
           return receipt;
         }
         if (baselineEnabled) {
@@ -750,7 +815,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
             }],
           });
           const receipt = writeReceipt(result, resolved.baselineMeta.scopeId ?? null);
-          noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null, topicKey: topic });
+          noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? resolved.baselineMeta.scopeId ?? null, topicKey: topic });
           return receipt;
         }
         const current = await service.readTopic(topic);
@@ -766,7 +831,7 @@ export function createCompatTools({ service, getSessionInfo, config, now, readon
         });
         const receipt = writeReceipt(result, current.scopeId);
         // 0.5-2B R3：成功提交后入账 updated（scopeId 取提交回执实际落点 scope）。
-        noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? current.scopeId, topicKey: current.key });
+        noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? current.scopeId, topicKey: current.key });
         return receipt;
       },
     },
@@ -1026,7 +1091,7 @@ export function createTopicCreateTool({ service, getSessionInfo, now, readonlyGu
     const receipt = writeReceipt(result, await scopeIdOf());
     const warning = groupSoftLimitWarning({ key: topicArg, group: Array.isArray(group) ? group : [] });
     // 0.5-2B R3：成功创建后入账 updated（scopeId 取提交回执实际落点 scope）。
-    noteActivity(activity, { kind: "updated", scopeId: receipt.scope ?? (await scopeIdOf()), topicKey: topicArg });
+    noteWriteActivity(activity, receipt, { kind: "updated", scopeId: receipt.scope ?? (await scopeIdOf()), topicKey: topicArg });
     return {
       ...receipt,
       created: true,

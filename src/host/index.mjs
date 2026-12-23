@@ -34,6 +34,7 @@ import { createCompressProbe } from "./compress-probe.mjs";
 import { INVALID_INPUT, INVALID_STATE, UNSUPPORTED, isCodedError } from "./errors.mjs";
 import { createSeatGuard } from "./seat.mjs";
 import { SECTION_CORE, SECTION_PERSONA, createCompatTools } from "./tools.mjs";
+import { createVisibleRefreshTracker } from "./visible-refresh.mjs";
 
 export { SECTION_CORE, SECTION_PERSONA };
 export { COMPRESS_TOOL, normalizeCompletionEvent } from "./compress-probe.mjs";
@@ -119,6 +120,8 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
   let snapshotReady = false;
   /** 刷新尝试序号：同代并发刷新时，较早的读取迟到不得覆盖较新的快照（S1）。 */
   let snapshotSeq = 0;
+  /** 最终可见文本刷新追踪（0.7-04）：文本未变时跳过无意义重建并记诊断。 */
+  const visibleRefresh = createVisibleRefreshTracker();
 
   const state = {
     started: false,
@@ -175,6 +178,7 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
       state.started = false;
       snapshotReady = false;
       snapshot = { persona: "", core: "" };
+      visibleRefresh.reset();
     }
   }
 
@@ -201,6 +205,7 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
     state.started = false;
     snapshotReady = false;
     snapshot = { persona: "", core: "" };
+    visibleRefresh.reset();
   }
 
   /**
@@ -223,14 +228,19 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
   }
 
   /**
-   * 刷新同步快照（S1/S3 的修复）。
+   * 刷新同步快照（S1/S3 的修复 + 0.7-04 最终可见文本判定）。
    * @param {number} gen 发起调用所属的启动代际。
    * 提交纪律：
    * - 已失效代的刷新在改变任何共享刷新状态（包括序号）或发起读取之前就退出（S3）：
    *   否则旧代的迟到刷新会抢占最新序号，使新代的初始快照提交被序号屏障跳过；
    * - 读取结果先作为候选值，提交共享状态之前核对代际与序号：发起代已不是当前代 →
    *   丢弃候选；读取期间发起了更新的刷新（snapshotSeq 已前进）→ 较早读取丢弃（S1）。
-   * @returns {boolean} 是否提交了候选快照（asyncSectionText 模式恒 true：无共享快照）
+   * - 最终可见文本判定（0.7-04）：读到的新一轮 persona/core 最终可见文本（core 含
+   *   最终可见目录）与当前快照摘要完全相同 → 跳过无意义重建（不重写 snapshot），
+   *   skippedNoopRefreshes 计数；仍返回 true 表示本轮读取已确认/提交了投影状态
+   *   （快照与真实可见文本一致，runtime.refresh 不得被误判为 superseded）。
+   *   只有最终可见文本实际变化（或首次建立快照）才更新 snapshot 并计 actualRefreshes。
+   * @returns {boolean} 是否提交/确认了本轮快照（asyncSectionText 模式恒 true：无共享快照）
    */
   async function refreshSnapshot(gen) {
     if (asyncSectionText) return true;
@@ -242,10 +252,24 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
     ]);
     if (gen !== state.generation) return false; // 旧代的迟到读取不得覆盖新代快照
     if (mySeq !== snapshotSeq) return false; // 已有更新的刷新在途/已提交：较早读取让位
-    snapshot = {
+    const nextSnapshot = {
       persona: persona?.text ?? "",
       core: view?.text ?? "",
     };
+    if (!snapshotReady) {
+      // 首次建立快照：清空可能残留的基线，再按初始快照计入 actualRefreshes。
+      visibleRefresh.reset();
+      visibleRefresh.observe(nextSnapshot);
+      snapshot = nextSnapshot;
+      snapshotReady = true;
+      return true;
+    }
+    const verdict = visibleRefresh.observe(nextSnapshot);
+    if (!verdict.shouldRefresh) {
+      // 最终可见文本未变（例如只改了普通 Topic 正文/候选）：跳过无意义重建。
+      return true;
+    }
+    snapshot = nextSnapshot;
     snapshotReady = true;
     return true;
   }
@@ -475,6 +499,7 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
     state.started = false;
     snapshotReady = false;
     snapshot = { persona: "", core: "" };
+    visibleRefresh.reset();
     return { disposed };
   }
 
@@ -509,6 +534,7 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
   }
 
   function diagnostics() {
+    const visibleRefreshDiag = visibleRefresh.diagnostics();
     return {
       mode,
       started: state.started,
@@ -528,6 +554,11 @@ export function createHostBridge({ host, service, mode = "shadow", config, now, 
       recentEvents: state.eventObservations.map(({ event, ...rest }) => ({ eventId: event?.eventId, ...rest })),
       l2Delivery: "unsupported-in-P0",
       projection: "host-owned",
+      /** 0.7-04：最终可见文本刷新诊断（与 turnSnapshot 同名计数口径一致）。 */
+      visibleDigest: visibleRefreshDiag.visibleDigest,
+      refreshSkipped: visibleRefreshDiag.skippedNoopRefreshes,
+      skippedNoopRefreshes: visibleRefreshDiag.skippedNoopRefreshes,
+      actualRefreshes: visibleRefreshDiag.actualRefreshes,
     };
   }
 
