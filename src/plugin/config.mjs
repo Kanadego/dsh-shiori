@@ -111,9 +111,10 @@ const personaChoice = () => nullableString().default(null);
 const DEFAULT_SEMANTIC = deepFreeze({
   provider: "none",
   // 语义召回置信度下限（余弦）。F1b 校准值 0.45 偏宽：24 条夹具实测 0.45 命中 21/24
-  // 但额外捞进 17 张卡，0.55 是 17/24 命中 / 仅多 6 张卡的折中；0.70 起等价于纯字面。
-  // 想更严或更松改这里即可（无需改代码），0.01–1 之间的小数。
-  minSimilarity: 0.55,
+  // 但额外捞进 17 张卡；0.7-06 起产品默认取 0.60（0.55 仍为可选显式值，0.70 起等价于纯字面）。
+  // 这里只定义未配置时的默认值；用户显式保存的合法值（含 0.55）原样保留，不迁移不覆盖。
+  // 底层召回函数的独立回退常量 SEMANTIC_SIMILARITY_THRESHOLD=0.45 不受本默认值影响。
+  minSimilarity: 0.60,
   local: {
     model: "Xenova/bge-small-zh-v1.5",
     dims: 512,
@@ -265,8 +266,8 @@ export const Config = z.object({
       cacheDir: z.string().default("").description("模型缓存目录；空字符串表示用 <dataRoot>/models（0.4-S5 起模型跟业务数据走，升级插件、重装包都不用重下；宿主热提交，不重载插件）"),
       mirror: z.string().default("https://hf-mirror.com/").description("HuggingFace 镜像地址（国内直连 huggingface.co 一般不可达）"),
     }).default({ model: "Xenova/bge-small-zh-v1.5", dims: 512, dtype: "fp32", cacheDir: "", mirror: "https://hf-mirror.com/" }),
-    minSimilarity: z.number().default(0.55)
-      .description("语义召回置信度下限（余弦相似度，0.01–1）：越大越严。实测 0.45 命中多但噪声大、0.70 起等价纯字面"),
+    minSimilarity: z.number().default(DEFAULT_SEMANTIC.minSimilarity)
+      .description("语义召回置信度下限（余弦相似度，0.01–1）：越大越严。未配置默认 0.60；显式值（含 0.55）原样保留，底层函数独立回退 0.45"),
     api: z.object({
       endpoint: nullableString().default(null).description("外部 embedding 接口地址；null=未配置"),
       keyRef: nullableString().default(null).description("密钥引用名（不存明文密钥）；null=未配置"),

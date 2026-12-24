@@ -1581,7 +1581,7 @@ test("0.4 收尾：下载后自动 rebuild 走 force 全量路径——注入计
   }).scopeId;
   const seed = await openSemanticVectorStore({
     stateRoot: roots.stateRoot, scopeId,
-    model: settings.semantic.local.model, dims,
+    model: settings.semantic.local.model, dims, dtype: settings.semantic.local.dtype,
   });
   seed.upsert(saved.id, saved.revision, new Array(dims).fill(0));
   await seed.save();
@@ -1684,7 +1684,7 @@ const scopeIdForPanel = (settings) => pinScope({
 async function readIndexEntry(roots, scopeId, settings, sparkId) {
   const store = await openSemanticVectorStore({
     stateRoot: roots.stateRoot, scopeId,
-    model: settings.semantic.local.model, dims: settings.semantic.local.dims,
+    model: settings.semantic.local.model, dims: settings.semantic.local.dims, dtype: settings.semantic.local.dtype,
   });
   try {
     return store.get(sparkId);
@@ -1697,7 +1697,7 @@ async function readIndexEntry(roots, scopeId, settings, sparkId) {
 async function readIndexSize(roots, scopeId, settings) {
   const store = await openSemanticVectorStore({
     stateRoot: roots.stateRoot, scopeId,
-    model: settings.semantic.local.model, dims: settings.semantic.local.dims,
+    model: settings.semantic.local.model, dims: settings.semantic.local.dims, dtype: settings.semantic.local.dtype,
   });
   try {
     return store.size();
@@ -1718,7 +1718,7 @@ async function recallAgainst(roots, scopeId, settings, provider, query) {
   }
   const vectorStore = await openSemanticVectorStore({
     stateRoot: roots.stateRoot, scopeId,
-    model: settings.semantic.local.model, dims: settings.semantic.local.dims,
+    model: settings.semantic.local.model, dims: settings.semantic.local.dims, dtype: settings.semantic.local.dtype,
   });
   try {
     return await mergeSemanticRecall({
@@ -2025,7 +2025,7 @@ test("0.5 启动差集兜底：重启后索引与卡片漂移（过期 revision 
   }
   const drift = await openSemanticVectorStore({
     stateRoot: roots.stateRoot, scopeId,
-    model: settings.semantic.local.model, dims,
+    model: settings.semantic.local.model, dims, dtype: settings.semantic.local.dtype,
   });
   try {
     drift.upsert("sp-ghost", 1, new Float32Array(dims).fill(0.5));
@@ -2076,7 +2076,7 @@ test("0.5 启动差集兜底：重启后索引与卡片漂移（过期 revision 
   assert.ok(await waitFor(async () => {
     const store = await openSemanticVectorStore({
       stateRoot: roots.stateRoot, scopeId,
-      model: settings.semantic.local.model, dims,
+      model: settings.semantic.local.model, dims, dtype: settings.semantic.local.dtype,
     });
     try {
       const drifted = store.get(saved.id);

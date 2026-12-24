@@ -187,3 +187,305 @@ test("close 后拒绝读写（幂等）", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// ── 0.7-06 追加：签名化索引、历史无签名兼容、归档/撤权 fail-closed ─────────
+
+test("0.7-06 签名落盘：dtype/pooling/normalize 变更作废旧索引，同签名可读", async () => {
+  const { modelSignature } = await import("../../src/semantic/daemon/protocol.mjs");
+  const root = await mkdtemp(join(tmpdir(), "shiori-0706-store-"));
+  try {
+    const baseConfig = { model: "m/x", dims: 4, dtype: "fp32", pooling: "mean", normalize: true };
+    const store = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...baseConfig });
+    const expectedSig = modelSignature(baseConfig);
+    assert.equal(store.signature, expectedSig);
+    assert.equal(store.dtype, "fp32");
+    assert.equal(store.pooling, "mean");
+    assert.equal(store.normalize, true);
+    store.upsert("spark-a", 7, [1, 0, 0, 0]);
+    await store.save();
+    const onDisk = JSON.parse(readFileSync(join(root, "semantic", "amber.json"), "utf8"));
+    assert.equal(onDisk.version, 1);
+    assert.equal(onDisk.model, "m/x");
+    assert.equal(onDisk.dims, 4);
+    assert.equal(onDisk.dtype, "fp32");
+    assert.equal(onDisk.pooling, "mean");
+    assert.equal(onDisk.normalize, true);
+    assert.equal(onDisk.signature, expectedSig);
+    assert.deepEqual(onDisk.entries["spark-a"], { revision: 7, vec: [1, 0, 0, 0] });
+
+    const same = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...baseConfig });
+    assert.equal(same.size(), 1);
+    assert.equal(same.lastLoadError, "");
+    const read = same.getCompatible("spark-a", {
+      expectedConfig: baseConfig, authorized: true, archived: false, state: "active", revision: 7,
+    });
+    assert.ok(read !== null, "same signature must remain readable");
+    assert.equal(read.revision, 7);
+    assert.ok(read.vec instanceof Float32Array);
+    assert.deepEqual([...read.vec], [1, 0, 0, 0]);
+
+    const variants = [
+      ["dtype=q8", { ...baseConfig, dtype: "q8" }],
+      ["dtype=fp16", { ...baseConfig, dtype: "fp16" }],
+      ["pooling=cls", { ...baseConfig, pooling: "cls" }],
+      ["normalize=false", { ...baseConfig, normalize: false }],
+      ["model change", { ...baseConfig, model: "m/other" }],
+    ];
+    for (const [label, config] of variants) {
+      const reopened = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...config });
+      assert.equal(reopened.signature, modelSignature(config), label);
+      assert.equal(reopened.size(), 0, `${label}: old index must be invalidated`);
+      assert.ok(reopened.lastLoadError.length > 0, `${label}: must record lastLoadError`);
+      assert.equal(
+        reopened.getCompatible("spark-a", { expectedConfig: config, authorized: true, archived: false }),
+        null,
+        `${label}: must never hit old vector`,
+      );
+      assert.equal(reopened.isCompatible({ expectedConfig: config, authorized: true, archived: false }), false, label);
+    }
+
+    // 反向：q8 落盘后，默认 fp32 也不能误读 q8 索引。
+    const q8Config = { ...baseConfig, dtype: "q8" };
+    const q8 = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...q8Config });
+    q8.upsert("spark-q", 2, [0, 1, 0, 0]);
+    await q8.save();
+    const fp32 = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...baseConfig });
+    assert.equal(fp32.size(), 0, "fp32 must not load q8 index");
+    assert.ok(fp32.lastLoadError.length > 0);
+    assert.equal(fp32.getCompatible("spark-q", { expectedConfig: baseConfig, authorized: true, archived: false }), null);
+    const q8Again = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...q8Config });
+    assert.equal(q8Again.size(), 1);
+    assert.equal(q8Again.lastLoadError, "");
+    assert.ok(q8Again.getCompatible("spark-q", { expectedConfig: q8Config, authorized: true, archived: false }) !== null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("0.7-06 历史无签名 v1：默认解释空间兼容，切 q8/pooling/normalize/模型/维度即作废", async () => {
+  const { modelSignature } = await import("../../src/semantic/daemon/protocol.mjs");
+  const root = await mkdtemp(join(tmpdir(), "shiori-0706-store-"));
+  const file = join(root, "semantic", "amber.json");
+  try {
+    await mkdir(join(root, "semantic"), { recursive: true });
+    await writeFile(file, JSON.stringify({
+      version: 1, model: "m/x", dims: 4,
+      entries: { keep: { revision: 3, vec: [1, 0, 0, 0] }, bad: { revision: 1, vec: [0, 1] } },
+    }));
+    const compatible = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", model: "m/x", dims: 4 });
+    assert.equal(compatible.size(), 1, "legacy default config stays compatible");
+    assert.equal(compatible.lastLoadError, "");
+    assert.equal(compatible.signature, modelSignature({ model: "m/x", dims: 4 }));
+    const read = compatible.getCompatible("keep", { authorized: true, archived: false });
+    assert.ok(read !== null);
+    assert.equal(read.revision, 3);
+    assert.deepEqual([...read.vec], [1, 0, 0, 0]);
+
+    const variants = [
+      ["dtype=q8", { dtype: "q8" }],
+      ["dtype=fp16", { dtype: "fp16" }],
+      ["pooling=cls", { pooling: "cls" }],
+      ["normalize=false", { normalize: false }],
+      ["model change", { model: "m/other" }],
+      ["dims change", { dims: 8 }],
+    ];
+    for (const [label, args] of variants) {
+      const expectedConfig = { model: "m/x", dims: 4, ...args };
+      const invalidated = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...expectedConfig });
+      assert.equal(invalidated.size(), 0, `${label}: legacy index must be invalidated`);
+      assert.ok(invalidated.lastLoadError.length > 0, `${label}: must record lastLoadError`);
+      if (label === "model change") {
+        assert.ok(invalidated.lastLoadError.includes("m/x"), "error must name the old model");
+      }
+      assert.equal(
+        invalidated.getCompatible("keep", { expectedConfig, authorized: true, archived: false }),
+        null,
+        `${label}: no safe hit`,
+      );
+      assert.equal(invalidated.isCompatible({ expectedConfig, authorized: true, archived: false }), false, label);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("0.7-06 归档/撤权：磁盘元数据 archived/state/authorized 与打开参数 authorized:false 均作废", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shiori-0706-store-"));
+  const file = join(root, "semantic", "amber.json");
+  try {
+    const config = { model: "m/x", dims: 4, dtype: "fp32", pooling: "mean", normalize: true };
+    const store = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...config });
+    store.upsert("spark-a", 1, [1, 0, 0, 0]);
+    store.upsert("spark-b", 1, [0, 1, 0, 0]);
+    await store.save();
+    const original = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(typeof original.signature, "string");
+    assert.equal(Object.keys(original.entries).length, 2);
+
+    const metadataCases = [
+      ["archived:true", { archived: true }],
+      ["state:archived", { state: "archived" }],
+      ["authorized:false", { authorized: false }],
+    ];
+    for (const [label, patch] of metadataCases) {
+      await writeFile(file, JSON.stringify({ ...original, ...patch }));
+      const s = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...config });
+      assert.equal(s.size(), 0, `${label}: archived/revoked index must load empty`);
+      assert.ok(s.lastLoadError.length > 0, `${label}: must record lastLoadError`);
+      assert.equal(s.get("spark-a"), null, `${label}: raw get sees empty`);
+      assert.equal(
+        s.getCompatible("spark-a", { expectedConfig: config, authorized: true, archived: false }),
+        null,
+        `${label}: safe read must be null`,
+      );
+      assert.equal(s.isCompatible({ expectedConfig: config, authorized: true, archived: false }), false, label);
+    }
+
+    await writeFile(file, JSON.stringify(original));
+    const revoked = await openSemanticVectorStore({
+      stateRoot: root, scopeId: "amber", ...config, authorized: false,
+    });
+    assert.equal(revoked.size(), 0, "authorized:false open must not load vectors");
+    assert.ok(revoked.lastLoadError.length > 0);
+    assert.equal(revoked.getCompatible("spark-a", { expectedConfig: config, authorized: true, archived: false }), null);
+    assert.equal(revoked.isCompatible({ expectedConfig: config, authorized: true, archived: false }), false);
+
+    // 恢复原文件并用默认授权重开：证明文件本身未损坏。
+    const healthy = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...config });
+    assert.equal(healthy.size(), 2);
+    assert.equal(healthy.lastLoadError, "");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("0.7-06 getCompatible/isCompatible fail-closed 矩阵：授权、归档、state、revision 与配置", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shiori-0706-store-"));
+  try {
+    const config = { model: "m/x", dims: 4 };
+    const store = await openSemanticVectorStore({ stateRoot: root, scopeId: "amber", ...config });
+    store.upsert("spark-a", 5, [1, 0, 0, 0]);
+    store.upsert("spark-b", 2, [0, 1, 0, 0]);
+    await store.save();
+    const good = { expectedConfig: config, authorized: true, archived: false };
+
+    assert.equal(store.isCompatible(good), true);
+    assert.equal(store.isCompatible(), false, "missing flags must fail closed");
+    assert.equal(store.isCompatible({ ...good, authorized: false }), false);
+    assert.equal(store.isCompatible({ ...good, archived: true }), false);
+    assert.equal(store.isCompatible({ ...good, archived: undefined }), false);
+    assert.equal(store.isCompatible({ ...good, expectedConfig: { ...config, dtype: "q8" } }), false);
+
+    const hit = store.getCompatible("spark-a", { ...good, state: "active", revision: 5 });
+    assert.ok(hit !== null);
+    assert.equal(hit.revision, 5);
+    assert.ok(hit.vec instanceof Float32Array);
+    assert.deepEqual([...hit.vec], [1, 0, 0, 0]);
+    assert.ok(store.getCompatible("spark-a", good) !== null, "revision omitted = no revision check");
+    assert.equal(store.getCompatible("spark-a"), null, "missing flags must return null");
+    assert.equal(store.getCompatible("spark-a", { ...good, authorized: false }), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, authorized: undefined }), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, archived: true }), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, archived: undefined }), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, state: "archived" }), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, revision: 4 }), null);
+    assert.equal(store.getCompatible("spark-missing", good), null);
+    assert.equal(store.getCompatible(42, good), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, expectedConfig: { ...config, dtype: "q8" } }), null);
+    assert.equal(store.getCompatible("spark-a", { ...good, expectedConfig: { ...config, pooling: "cls" } }), null);
+
+    const snap = store.snapshot();
+    assert.deepEqual(Object.keys(snap).sort(), ["dims", "entries", "model"], "snapshot shape stays unchanged");
+    store.close();
+    assert.throws(() => store.getCompatible("spark-a", good), (e) => e.code === "INVALID_STATE");
+    assert.throws(() => store.isCompatible(good), (e) => e.code === "INVALID_STATE");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("0.7-06 复核：历史无签名 v1 的显式元数据须与默认 fp32/mean/true 一致", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shiori-0706-legacy-meta-"));
+  try {
+    const base = { stateRoot: root, scopeId: "legacy-meta", model: "m/legacy", dims: 4 };
+    const dir = join(root, "semantic");
+    const file = join(dir, "legacy-meta.json");
+    const entry = { revision: 2, vec: [1, 0, 0, 0] };
+    const good = { expectedConfig: { model: "m/legacy", dims: 4 }, authorized: true, archived: false };
+    const writeLegacy = async (extra = {}) => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(file, JSON.stringify({ version: 1, model: "m/legacy", dims: 4, entries: { "spark-legacy": entry }, ...extra }));
+    };
+
+    await writeLegacy();
+    let store = await openSemanticVectorStore(base);
+    assert.equal(store.size(), 1, "legacy v1 without explicit metadata fields still loads under defaults");
+    assert.equal(store.lastLoadError, "");
+    assert.ok(store.getCompatible("spark-legacy", good) !== null);
+    store.close();
+
+    await writeLegacy({ dtype: "fp32", pooling: "mean", normalize: true });
+    store = await openSemanticVectorStore(base);
+    assert.equal(store.size(), 1, "legacy v1 with matching explicit metadata loads");
+    assert.equal(store.lastLoadError, "");
+    assert.ok(store.getCompatible("spark-legacy", good) !== null);
+
+    const mismatches = [
+      { dtype: "q8" }, { dtype: "fp16" }, { dtype: "bogus" }, { dtype: null },
+      { pooling: "cls" }, { pooling: "max" }, { pooling: "bogus" }, { pooling: 1 },
+      { normalize: false }, { normalize: "yes" }, { normalize: 0 }, { normalize: null },
+    ];
+    for (const extra of mismatches) {
+      store.close();
+      await writeLegacy(extra);
+      store = await openSemanticVectorStore(base);
+      assert.equal(store.size(), 0, `legacy v1 with ${JSON.stringify(extra)} must be invalidated`);
+      assert.ok(store.lastLoadError.length > 0, `lastLoadError for ${JSON.stringify(extra)}`);
+      assert.equal(store.getCompatible("spark-legacy", good), null, `getCompatible for ${JSON.stringify(extra)}`);
+      assert.equal(store.isCompatible(good), false, `isCompatible for ${JSON.stringify(extra)}`);
+    }
+    store.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("0.7-06 复核：版本不符/缺 entries/坏 JSON 未恢复时 isCompatible fail-closed，save 后恢复", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shiori-0706-corrupt-"));
+  try {
+    const base = { stateRoot: root, scopeId: "broken", model: "m/keep", dims: 4 };
+    const good = { expectedConfig: { model: "m/keep", dims: 4 }, authorized: true, archived: false };
+    const dir = join(root, "semantic");
+    const file = join(dir, "broken.json");
+    const variants = [
+      ["version mismatch", JSON.stringify({ version: 2, model: "m/keep", dims: 4, entries: { spark: { revision: 1, vec: [1, 0, 0, 0] } } })],
+      ["missing entries", JSON.stringify({ version: 1, model: "m/keep", dims: 4 })],
+      ["entries array", JSON.stringify({ version: 1, model: "m/keep", dims: 4, entries: [] })],
+      ["corrupt json", "{not-json"],
+      ["non-object root", "[]"],
+    ];
+    for (const [label, body] of variants) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(file, body);
+      const store = await openSemanticVectorStore(base);
+      assert.equal(store.size(), 0, label);
+      assert.ok(store.lastLoadError.length > 0, label);
+      assert.equal(store.isCompatible(good), false, `${label}: isCompatible before recovery`);
+      assert.equal(store.getCompatible("spark", good), null, `${label}: getCompatible before recovery`);
+      store.upsert("spark", 1, [1, 0, 0, 0]);
+      await store.save();
+      assert.equal(store.isCompatible(good), true, `${label}: save restores metadata`);
+      const hit = store.getCompatible("spark", { ...good, revision: 1 });
+      assert.ok(hit !== null, `${label}: recovered entry readable`);
+      assert.deepEqual([...hit.vec], [1, 0, 0, 0]);
+      store.close();
+    }
+
+    const clean = await openSemanticVectorStore({ ...base, scopeId: "clean" });
+    assert.equal(clean.lastLoadError, "");
+    assert.equal(clean.isCompatible(good), true, "fresh empty index stays compatible");
+    clean.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

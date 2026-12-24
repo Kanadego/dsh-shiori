@@ -197,7 +197,7 @@ test("semantic 段默认值正确（provider=none，零依赖零网络）", () =
   const settings = normalizePluginConfig({});
   assert.deepEqual(settings.semantic, {
     provider: "none",
-    minSimilarity: 0.55,
+    minSimilarity: 0.60,
     local: {
       model: "Xenova/bge-small-zh-v1.5",
       dims: 512,
@@ -214,6 +214,7 @@ test("semantic 段默认值正确（provider=none，零依赖零网络）", () =
   // Config 解析产物是 cosmokit 引用对象，先解包再断言形状。
   const parsedSemantic = typeof parsed.semantic.get === "function" ? parsed.semantic.get() : parsed.semantic;
   assert.equal(parsedSemantic.provider, "none");
+  assert.equal(parsedSemantic.minSimilarity, 0.60);
   assert.equal(parsedSemantic.local.model, "Xenova/bge-small-zh-v1.5");
   assert.equal(parsedSemantic.local.dims, 512);
   assert.equal(parsedSemantic.local.dtype, "fp32");
@@ -228,7 +229,7 @@ test("semantic 段：合法值通过、未知键与非法 provider 拒绝", () =
   const local = normalizePluginConfig({ semantic: { provider: "local", local: { dims: 768 } } });
   assert.deepEqual(local.semantic, {
     provider: "local",
-    minSimilarity: 0.55,
+    minSimilarity: 0.60,
     local: {
       model: "Xenova/bge-small-zh-v1.5",
       dims: 768,
@@ -252,4 +253,36 @@ test("semantic 段：合法值通过、未知键与非法 provider 拒绝", () =
   assert.equal(normalizePluginConfig({ semantic: { minSimilarity: 0.8 } }).semantic.minSimilarity, 0.8);
   rejects(() => normalizePluginConfig({ semantic: { local: { model: "" } } }), "model must be non-empty");
   rejects(() => normalizePluginConfig({ semantic: { api: { endpoint: "" } } }), "endpoint must be string or null");
+});
+
+test("semantic.minSimilarity：未配置默认 0.60；显式 0.55 与其他合法自定义值原样保留", () => {
+  const keys = ["api", "local", "minSimilarity", "provider"];
+  const semanticOfConfig = (input) => {
+    const parsed = Config(input);
+    return typeof parsed.semantic.get === "function" ? parsed.semantic.get() : parsed.semantic;
+  };
+
+  // 未配置 → 0.60（normalize 与宿主 schema 同源），既有键集合不增不减。
+  const fromNormalize = normalizePluginConfig({});
+  assert.equal(fromNormalize.semantic.minSimilarity, 0.60);
+  assert.deepEqual(Object.keys(fromNormalize.semantic).sort(), keys);
+  const fromSchema = semanticOfConfig({});
+  assert.equal(fromSchema.minSimilarity, 0.60);
+  assert.deepEqual(Object.keys(fromSchema).sort(), keys);
+
+  // 用户显式保存的合法值（包括旧的 0.55，以及更低/更高自定义值）一律不迁移、不覆盖。
+  for (const value of [0.01, 0.48, 0.55, 0.599, 0.6, 0.72, 1]) {
+    const normalized = normalizePluginConfig({ semantic: { minSimilarity: value } }).semantic;
+    assert.equal(normalized.minSimilarity, value, `normalize keeps explicit ${value}`);
+    assert.deepEqual(Object.keys(normalized).sort(), keys);
+    const schema = semanticOfConfig({ semantic: { minSimilarity: value } });
+    assert.equal(schema.minSimilarity, value, `Config keeps explicit ${value}`);
+    assert.deepEqual(Object.keys(schema).sort(), keys);
+  }
+  // 0.60 的默认不改变局部配置里的其他显式字段。
+  const partial = normalizePluginConfig({ semantic: { provider: "local", minSimilarity: 0.55, local: { dims: 768 } } }).semantic;
+  assert.equal(partial.provider, "local");
+  assert.equal(partial.minSimilarity, 0.55);
+  assert.equal(partial.local.dims, 768);
+  assert.equal(partial.local.dtype, "fp32");
 });

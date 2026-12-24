@@ -314,12 +314,14 @@ writeFileSync(join(TMP_ROOT, "controller.stub.mjs"), STUB_CONTROLLER);
 // data-URL 加载钩子：仅当导入方位于本槽 work/Q 树内时，把对 protocol.mjs /
 // controller.mjs 的相对导入重定向到系统 temp 的合成 stub；其余解析原样放行。
 const WORKQ_URL = pathToFileURL(WORKQ).href;
+const PLUGIN_DIR_URL = pathToFileURL(join(WORKQ, "src", "plugin")).href + "/";
 const loaderSource = `
 export async function resolve(specifier, context, nextResolve) {
   const parent = String(context.parentURL || "");
   const inWorkQ = parent.startsWith(${JSON.stringify(WORKQ_URL)});
-  if (inWorkQ && specifier.startsWith(".") && (specifier === "./protocol.mjs" || specifier.endsWith("plugin/protocol.mjs"))) return { url: ${JSON.stringify(stubProtocolUrl)}, shortCircuit: true };
-  if (inWorkQ && specifier.startsWith(".") && (specifier === "./controller.mjs" || specifier.endsWith("plugin/controller.mjs"))) return { url: ${JSON.stringify(stubControllerUrl)}, shortCircuit: true };
+  const inPlugin = parent.startsWith(${JSON.stringify(PLUGIN_DIR_URL)});
+  if (inWorkQ && specifier.startsWith(".") && ((inPlugin && specifier === "./protocol.mjs") || specifier.endsWith("plugin/protocol.mjs"))) return { url: ${JSON.stringify(stubProtocolUrl)}, shortCircuit: true };
+  if (inWorkQ && specifier.startsWith(".") && ((inPlugin && specifier === "./controller.mjs") || specifier.endsWith("plugin/controller.mjs"))) return { url: ${JSON.stringify(stubControllerUrl)}, shortCircuit: true };
   return nextResolve(specifier, context);
 }
 `;

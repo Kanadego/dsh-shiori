@@ -23,7 +23,10 @@
 // 记录诊断」处理，不许让单次召回失败外溢——这与 api 的创建期抛错口径不同，
 // 是 F1b 的显式拍板（见任务书 d 条：provider 不可用时行为与纯字面逐字节等价）。
 
+import { fileURLToPath } from "node:url";
 import { createLocalEmbeddingProvider } from "./local.mjs";
+import { createDaemonEmbeddingProvider } from "./daemon/index.mjs";
+import { compareModelConfigs } from "./daemon/protocol.mjs";
 
 // semanticConfig.provider 的合法取值。
 const PROVIDERS = new Set(["none", "local", "api"]);
@@ -60,6 +63,82 @@ function resolveProviderKind(semanticConfig) {
   return raw;
 }
 
+const DAEMON_PRIORITIES = new Set(["foreground", "background"]);
+const DEFAULT_DAEMON_RUNNER = fileURLToPath(new URL("./daemon/local-runner.mjs", import.meta.url));
+
+function requireDaemonPriority(value, label) {
+  if (value === undefined) return "foreground";
+  if (typeof value !== "string" || !DAEMON_PRIORITIES.has(value)) {
+    fail("INVALID_INPUT", `${label} must be "foreground" or "background", got ${describe(value)}`, { priority: value });
+  }
+  return value;
+}
+
+/** 第二参数 options.daemon：把 local provider 接到共享守护进程（进程内零模型加载）。 */
+function createDaemonProvider(local, daemon) {
+  if (daemon === null || typeof daemon !== "object" || Array.isArray(daemon)) {
+    fail("INVALID_INPUT", `options.daemon must be an object, got ${describe(daemon)}`, {});
+  }
+  const defaultPriority = requireDaemonPriority(daemon.priority, "options.daemon.priority");
+  const input = {
+    config: {
+      model: local.model,
+      dims: local.dims,
+      dtype: local.dtype,
+      pooling: local.pooling,
+      normalize: local.normalize,
+    },
+    runtimeDir: daemon.runtimeDir,
+    runnerPath: daemon.runnerPath === undefined ? DEFAULT_DAEMON_RUNNER : daemon.runnerPath,
+  };
+  const startupMs = daemon.startupTimeoutMs !== undefined ? daemon.startupTimeoutMs : daemon.startupMs;
+  if (startupMs !== undefined) input.startupMs = startupMs;
+  if (daemon.timeoutMs !== undefined) input.timeoutMs = daemon.timeoutMs;
+  if (daemon.idleGraceMs !== undefined) input.idleGraceMs = daemon.idleGraceMs;
+  const maxBackgroundQueue = daemon.maxQueueSize !== undefined ? daemon.maxQueueSize : daemon.maxBackgroundQueue;
+  if (maxBackgroundQueue !== undefined) input.maxBackgroundQueue = maxBackgroundQueue;
+  if (daemon.concurrency !== undefined) input.concurrency = daemon.concurrency;
+  if (daemon.autoRestart !== undefined) input.autoRestart = daemon.autoRestart;
+
+  const provider = createDaemonEmbeddingProvider(input);
+  return {
+    kind: provider.kind,
+    dims: provider.dims,
+    signature: provider.signature,
+    embed(text, embedOptions = {}) {
+      const opts = embedOptions ?? {};
+      const priority = requireDaemonPriority(
+        opts.priority === undefined ? defaultPriority : opts.priority,
+        "embed options.priority",
+      );
+      return provider.embed(text, { ...opts, priority });
+    },
+    stats(statsOptions) {
+      return provider.stats(statsOptions);
+    },
+    close() {
+      provider.close();
+    },
+  };
+}
+
+/**
+ * 模型切换预检：用 modelSignature 比对当前与下一份配置。
+ * 签名不同（模型/精度/维度/池化/归一化任一变化）意味着需额外启动推理实例，
+ * 明确提示额外内存开销；相同则 additionalInstance=false 且 notice=null。
+ */
+export function evaluateModelSwitch(currentConfig, nextConfig) {
+  const compared = compareModelConfigs(currentConfig, nextConfig);
+  if (!compared.additionalInstance) {
+    return { from: compared.from, to: compared.to, additionalInstance: false, notice: null };
+  }
+  return {
+    from: compared.from,
+    to: compared.to,
+    additionalInstance: true,
+    notice: "切换模型、精度、维度、池化或归一化配置会启动额外推理实例并增加内存开销；新旧索引空间不兼容，旧向量需重建。",
+  };
+}
 /**
  * 创建 embedding provider（F1a 契约工厂；F1b 起 local 分支返回真实 provider）。
  *
@@ -73,7 +152,7 @@ function resolveProviderKind(semanticConfig) {
  * @throws {Error} code="INVALID_INPUT"：provider 字段是非法字符串；或 local/api 分支
  *   的必填子字段缺失（先校验形状，让配置错误在创建期可诊断）。
  */
-export function createEmbeddingProvider(semanticConfig) {
+export function createEmbeddingProvider(semanticConfig, options = {}) {
   const kind = resolveProviderKind(semanticConfig);
   if (kind === "none") return null;
 
@@ -94,6 +173,10 @@ export function createEmbeddingProvider(semanticConfig) {
     }
     // F1b：dtype / cacheDir / mirror 为可选透传字段（配置线 normalizeSemantic
     // 已做白名单校验；这里不重复校验类型，local.mjs 工厂会再校验必填形状）。
+    const daemon = options?.daemon;
+    if (daemon !== undefined) {
+      return createDaemonProvider(local, daemon);
+    }
     return createLocalEmbeddingProvider({
       model: local.model,
       dims: local.dims,

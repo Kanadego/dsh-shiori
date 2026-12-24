@@ -94,7 +94,11 @@ import {
   wrapSparkStoreWithIncrementalHooks,
   SEMANTIC_INCREMENTAL_DEBOUNCE_MS,
 } from "../semantic/incremental.mjs";
-import { mergeSemanticRecall } from "../sparks/semantic-recall.mjs";
+// 0.7-06：前台语义召回统一走 150ms 总预算包装（内部默认仍调用 mergeSemanticRecall）。
+// 超时/断连/异常只保留字面关键词；迟到向量由包装层丢弃并观察，不补投。
+import { recallWithBudget, DEFAULT_SEMANTIC_BUDGET_MS } from "../sparks/budget-recall.mjs";
+// 0.7-06：进程内四态投递账（纯状态机，commitFn 仅做纯计算，真实落盘仍由 finalizeDelivery 唯一负责）。
+import { createDeliveryLedger, DELIVERY_STATES } from "../sparks/delivery-ledger.mjs";
 import { createPersonaAdapter } from "./persona.mjs";
 import { coreBudgetsOf, probeRootsWritable } from "./config.mjs";
 import { createStateStore } from "./state.mjs";
@@ -410,6 +414,11 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 保留既有主会话行为，但子代理与伪造身份硬边界仍强制生效）。
     bindingPolicy = null,
     storeId = null,
+    // 0.7-06：语义 150ms 总预算与确定性测试缝（缺省 150ms + 真实时钟，生产行为不变）。
+    semanticBudgetMs = DEFAULT_SEMANTIC_BUDGET_MS,
+    semanticClock,
+    semanticTimers,
+    onSemanticLateSettlement = null,
   } = dependencies;
 
   // inert 判定（0.4-S1 起，reviewer P2① 口径）：仅由 mode 与根校验共同决定——
@@ -643,6 +652,12 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       ready: false,
       lastError: null,
       lastRecallAt: null,
+      /** 0.7-06：最近一次 recallWithBudget 的时序快照（不含卡片正文）。 */
+      lastTiming: null,
+      /** 0.7-06：发生过语义预算超时的次数（含超时后降级返回字面）。 */
+      timeoutCount: 0,
+      /** 0.7-06：超时/过期后迟到决议被丢弃的观察次数（迟到向量绝不补投）。 */
+      lateDiscardedCount: 0,
       rebuild: { running: false, phase: "idle", total: 0, done: 0, error: null },
       download: {
         running: false,
@@ -663,6 +678,23 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       },
     },
   };
+
+  // 0.7-06：同轮四态投递账（matched → handed_to_host → confirmed / unknown）。
+  // 纯进程内状态机：commitFn 只调用纯函数 commitDelivery 计算 seen/hits，不写
+  // state.l2Store / sparkStore；真正持久化仍只由 finalizeDelivery 唯一落盘。
+  // 账本不长期保留附件正文（view 仅含 turnKey/cardIds/state/at/reason）。
+  /** 0.7-06：provider 关闭只执行一次（重复 stop 幂等；关闭异常仍由 cleanup 吞掉）。 */
+  let semanticProviderClosed = false;
+  const deliveryLedger = createDeliveryLedger({
+    now: () => {
+      const value = now();
+      if (value instanceof Date) return value.getTime();
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : Date.now();
+    },
+    commitFn: ({ delivery, accepted }) => commitDelivery({ delivery, accepted }),
+  });
 
   // M3：工具执行期间的真实会话证据（getSessionInfo 经此取 sessionId）。
   const toolSessionContext = new AsyncLocalStorage();
@@ -953,6 +985,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           scopeId,
           model: settings.semantic.local.model,
           dims: settings.semantic.local.dims,
+          dtype: settings.semantic.local.dtype,
         }).then(
           (store) => {
             resources.vectorStore = store;
@@ -2510,7 +2543,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           const hit = await state.l2Store.recordAccepted(scopeId, { messageId: message.id });
           if (hit === null) return;
           ctrl.diag.acceptedReceipts += 1;
-          await finalizeDelivery(scopeId, hit.deliveryId);
+          const finalized = await finalizeDelivery(scopeId, hit.deliveryId);
+          // 0.7-06：只有 accepted receipt 已持久且 finalize 收尾成功才推进 confirmed；
+          // 重复回调由账本与 finalizeDelivery 双重幂等，不重投、不重复记账。
+          if (finalized) await confirmLedgerDelivery(scopeId, hit);
         }
       })();
       return trackInFlight(promise.catch((error) => {
@@ -2549,8 +2585,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
   async function finalizeDelivery(scopeId, deliveryId) {
     const diag = await state.l2Store.diagnostics(scopeId);
     const entry = diag.pending[deliveryId];
-    if (entry === undefined || entry.delivery === undefined) return;
-    if (diag.committed[deliveryId] !== undefined) return;
+    if (entry === undefined || entry.delivery === undefined) return false;
+    if (diag.committed[deliveryId] !== undefined) return true;
     const resources = ctrl.scopes.get(scopeId);
     if (resources === undefined) return;
     const delivery = entry.delivery;
@@ -2578,6 +2614,97 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       await state.l2Store.addSeenKeys(scopeId, delivery.sessionId, delivery.contextEpoch, seenWrites.map((w) => w.key));
     }
     await state.l2Store.recordCommitted(scopeId, deliveryId);
+    return true;
+  }
+
+  // ── 0.7-06：四态投递账接线辅助（仅元数据；不保存卡片正文）─────────────────
+  function ledgerTurnKey(scopeId, sessionId, contextEpoch, turnId) {
+    return { scopeId, sessionId, contextEpoch, turnId };
+  }
+
+  /** pending/recordAccepted 命中信息 → 四态账键（turnId 用稳定的来源消息 ID）。 */
+  function ledgerKeyFromPending(scopeId, info) {
+    return ledgerTurnKey(
+      scopeId,
+      info.session ?? info.sessionId,
+      info.epoch ?? info.contextEpoch,
+      info.sourceMessageId,
+    );
+  }
+
+  /**
+   * 确保 pending 对应的轮次在账本中已入账并推进到 handed_to_host（仅当仍为
+   * matched）；已有 confirmed/unknown 终态不倒退。账本故障不打断投递/恢复。
+   */
+  function ensureLedgerHandoff(scopeId, info, delivery = null) {
+    try {
+      const key = ledgerKeyFromPending(scopeId, info);
+      let record = deliveryLedger.get(key);
+      if (record === null) {
+        if (delivery === null || delivery === undefined) return null;
+        record = deliveryLedger.match(key, delivery);
+      }
+      if (record.state === DELIVERY_STATES.MATCHED) record = deliveryLedger.handOff(key);
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 仅在 handed_to_host 且尚无回执证据时记 unknown；终态保持幂等。 */
+  function markLedgerUnknownIfHanded(scopeId, info, reason) {
+    try {
+      const key = ledgerKeyFromPending(scopeId, info);
+      const record = deliveryLedger.get(key);
+      if (record === null || record.state !== DELIVERY_STATES.HANDED_TO_HOST) return false;
+      deliveryLedger.markUnknown(key, reason);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 真实 accepted receipt / finalizeDelivery 成功后才推进到 confirmed。
+   * 重启后进程内账本为空时用 l2 pending 快照重建 matched→handed_to_host→confirmed；
+   * 已 confirmed 的重复回调由账本幂等返回 duplicate，不重复计 confirmed/seen/hits。
+   */
+  async function confirmLedgerDelivery(scopeId, info, deliveryHint = null) {
+    try {
+      const key = ledgerKeyFromPending(scopeId, info);
+      let record = deliveryLedger.get(key);
+      if (record === null) {
+        let delivery = deliveryHint;
+        if (delivery === null || delivery === undefined) {
+          const diag = await state.l2Store.diagnostics(scopeId);
+          delivery = diag.pending?.[info.deliveryId]?.delivery ?? null;
+        }
+        if (delivery === null || delivery === undefined) return false;
+        record = deliveryLedger.match(key, delivery);
+      }
+      if (record.state === DELIVERY_STATES.MATCHED) record = deliveryLedger.handOff(key);
+      if (record.state === DELIVERY_STATES.HANDED_TO_HOST) deliveryLedger.confirm(key);
+      return deliveryLedger.get(key)?.state === DELIVERY_STATES.CONFIRMED;
+    } catch {
+      return false;
+    }
+  }
+
+  /** getStatus 诊断用脱敏摘要：四态计数 + 最近条目元数据（绝不含正文/标题）。 */
+  function deliveryLedgerDiagnostics() {
+    const records = deliveryLedger.list();
+    const counts = { matched: 0, handed_to_host: 0, confirmed: 0, unknown: 0 };
+    for (const record of records) {
+      if (Object.hasOwn(counts, record.state)) counts[record.state] += 1;
+    }
+    const recent = records.slice(-20).map((record) => ({
+      turnKey: { ...record.turnKey },
+      cardIds: [...record.cardIds],
+      state: record.state,
+      at: record.at,
+      reason: record.reason,
+    }));
+    return { total: records.length, counts: { ...counts }, ...counts, recent };
   }
 
   /**
@@ -2604,10 +2731,18 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     if (resources === undefined || resources.l2Recovered) return;
     resources.l2Recovered = true;
     const pendings = await state.l2Store.pendingUnfinalized(scopeId);
+    if (pendings.length === 0) return;
+    // 重启后进程内四态账为空：用 l2 pending 快照把旧轮次重建为 handed_to_host，
+    // 再按 receipt / 会话日志证据收敛到 confirmed 或（无证据时）unknown。
+    const pendingDiag = await state.l2Store.diagnostics(scopeId);
     for (const p of pendings) {
+      const pendingEntry = pendingDiag.pending?.[p.deliveryId];
+      const delivery = pendingEntry?.delivery ?? null;
+      ensureLedgerHandoff(scopeId, p, delivery);
       if (p.accepted) {
         ctrl.diag.l2Recoveries += 1;
-        await finalizeDelivery(scopeId, p.deliveryId);
+        const finalized = await finalizeDelivery(scopeId, p.deliveryId);
+        if (finalized) await confirmLedgerDelivery(scopeId, p, delivery);
         continue;
       }
       // 无 event receipt：回查真实会话日志（B6）。append 已入历史 → 补 accepted。
@@ -2619,11 +2754,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         if (hit !== null) {
           ctrl.diag.l2RecoveredFromSessionLog += 1;
           ctrl.diag.l2Recoveries += 1;
-          await finalizeDelivery(scopeId, p.deliveryId);
+          const finalized = await finalizeDelivery(scopeId, p.deliveryId);
+          if (finalized) await confirmLedgerDelivery(scopeId, { ...p, ...hit }, delivery);
           continue;
         }
       }
-      // 无历史 receipt 且会话日志无证据：保持 pending 且禁重发（不盲目重发原 event）。
+      // 无历史 receipt 且会话日志无证据：保持 pending 且禁重发（不盲目重发原 event）；
+      // 四态账如实记为 unknown（绝不冒记 confirmed）。
+      markLedgerUnknownIfHanded(scopeId, p, "receipt-unconfirmed");
     }
   }
 
@@ -2745,16 +2883,26 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       sparks: allActiveRecords,
       keyOf: (s) => s.id,
     });
-    // F1b：字面优先 + 向量补位合并召回。semanticProvider 为 null 时
-    // mergeSemanticRecall 内部就是一次原样 matchSparks 调用——行为与 0.1
-    // 逐字节等价，且不触碰向量索引（不产生任何向量文件）。provider 不可用
-    // （embed 抛错）同样在合并层收敛为纯字面，错误进 ctrl.semantic 诊断。
+    // 0.7-06：字面优先 + 150ms 总预算内的语义补位（recallWithBudget 内部默认调
+    // mergeSemanticRecall）。预算从调用入口开始计时，覆盖字面扫描、排队与推理通信；
+    // 超时/断连/异常/索引缺失或不兼容时只保留字面关键词结果，不阻塞 pre-step。
+    // 迟到决议由预算包装丢弃并触发 onLateSettlement（仅计数/观察，绝不补投）。
     let vectorsFor = null;
     if (semanticProvider !== null) {
       const store = await vectorStoreFor(scope.scopeId);
       if (store !== null) vectorsFor = (sparkId) => store.get(sparkId);
     }
-    const recall = await mergeSemanticRecall({
+    const observeLateSettlement = (event) => {
+      ctrl.semantic.lateDiscardedCount += 1;
+      if (typeof onSemanticLateSettlement !== "function") return undefined;
+      try {
+        // 返回给预算包装的 Promise 链：观察者 reject 也由其 catch 收敛，不外溢。
+        return onSemanticLateSettlement(event);
+      } catch {
+        return undefined;
+      }
+    };
+    const recall = await recallWithBudget({
       scopeId: scope.scopeId,
       userText,
       sparks: records,
@@ -2765,11 +2913,27 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       maxRelated: settings.budgets.spark.linkCount,
       provider: semanticProvider,
       vectorsFor,
-      // 置信度下限走配置（semantic.minSimilarity，默认 0.55）：改配置即可调松紧，
-      // 不需要改代码重新打包。
+      // 置信度下限走配置（semantic.minSimilarity，未配置默认 0.60；显式值保留）。
       threshold: settings.semantic.minSimilarity,
+      budgetMs: semanticBudgetMs,
+      clock: semanticClock,
+      timers: semanticTimers,
+      onLateSettlement: observeLateSettlement,
     });
     const match = recall.match;
+    // 0.7-06：保存最近一次时序（不含正文），超时单独计数；无论是否超时都留快照。
+    ctrl.semantic.lastTiming = recall.timing === undefined
+      ? null
+      : {
+          startedAt: recall.timing.startedAt,
+          budgetMs: recall.timing.budgetMs,
+          elapsedMs: recall.timing.elapsedMs,
+          timedOut: recall.timing.timedOut,
+          lateResolved: recall.timing.lateResolved,
+          aborted: recall.timing.aborted,
+          degradedReason: recall.timing.degradedReason,
+        };
+    if (recall.timing?.timedOut === true) ctrl.semantic.timeoutCount += 1;
     // 语义诊断转存（getStatus.diagnostics.semantic 消费）：embed 成功即视为
     // provider 就绪；失败记 lastError（面板「上次错误」），绝不外溢打断投递。
     if (recall.semantic.enabled) {
@@ -2903,10 +3067,12 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     const existing = await state.l2Store.pendingById(scope.scopeId, deliveryId);
     if (existing !== null) {
       if (!existing.committed) {
+        ensureLedgerHandoff(scope.scopeId, existing);
         if (existing.accepted) {
-          // receipt 已持久、收尾被崩溃打断：补收尾。
+          // receipt 已持久、收尾被崩溃打断：补收尾并确认真实收尾成功后才 confirmed。
           ctrl.diag.l2Recoveries += 1;
-          await finalizeDelivery(scope.scopeId, deliveryId);
+          const finalized = await finalizeDelivery(scope.scopeId, deliveryId);
+          if (finalized) await confirmLedgerDelivery(scope.scopeId, existing);
         } else if (
           typeof existing.messageId === "string"
           && sessionLogHasMessage(evidence.agent, scope.sessionId, existing.messageId)
@@ -2915,9 +3081,13 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           const hit = await state.l2Store.recordAccepted(scope.scopeId, { messageId: existing.messageId });
           if (hit !== null) {
             ctrl.diag.l2RecoveredFromSessionLog += 1;
-            await finalizeDelivery(scope.scopeId, hit.deliveryId);
+            const finalized = await finalizeDelivery(scope.scopeId, hit.deliveryId);
+            if (finalized) await confirmLedgerDelivery(scope.scopeId, { ...existing, ...hit });
           }
         }
+        // 仍为 handed_to_host（回执与日志均无证据）→ 记 unknown，保留 pending 禁重发；
+        // 已 confirmed 的终态由账本幂等保护，不会被此处改写。
+        markLedgerUnknownIfHanded(scope.scopeId, existing, "receipt-unconfirmed");
       }
       await markAllScanned();
       const decision = await next();
@@ -2925,6 +3095,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       writeDiagnosticsRecord([]);
       return decision;
     }
+    // 0.7-06：四态投递账。非空 delivery 且通过 committed/pending 去重后记 matched；
+    // turnId 取稳定来源消息 ID（崩溃恢复时可从 l2 pending 的 sourceMessageId 复原）。
+    const turnLedgerKey = ledgerTurnKey(scope.scopeId, scope.sessionId, epoch, fresh[0].id);
+    deliveryLedger.match(turnLedgerKey, delivery);
     // 独立 text context message（source.kind=shiori-sparks/form=recall）；不使用
     // blob API、不修改原文、不冒充 human。稳定 id 由冻结 message 承载并持久 pending。
     const message = ctrl.createUserMessage({
@@ -2956,10 +3130,24 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       keyOf: (d) => d.id,
     });
     ctrl.diag.preStepDeliveries += 1;
-    const decision = await next();
+    // 即将交给宿主：matched → handed_to_host（宿主仍可能拒绝放行）。
+    deliveryLedger.handOff(turnLedgerKey);
+    let decision;
+    try {
+      decision = await next();
+    } catch (error) {
+      // 宿主回调抛错：无法证明送达，记 unknown（保留 pending，禁冒记 confirmed）。
+      markLedgerUnknownIfHanded(scope.scopeId, {
+        session: scope.sessionId, epoch, sourceMessageId: fresh[0].id,
+      }, "host-enter-failed");
+      throw error;
+    }
     if (decision?.kind !== "enter") {
-      // R4：宿主未放行本轮（非 enter）→ 包没有真正附加，deliveredIds 恒空；
-      // 已构建的候选落 slot_full（命中/达标但没投出）。
+      // 宿主未放行本轮（非 enter）：无送达证据，四态账记 unknown。
+      markLedgerUnknownIfHanded(scope.scopeId, {
+        session: scope.sessionId, epoch, sourceMessageId: fresh[0].id,
+      }, "host-not-entered");
+      // R4：已有构建但没投出，deliveredIds 恒空；候选落 slot_full。
       writeDiagnosticsRecord([]);
       return decision;
     }
@@ -3252,6 +3440,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       vectors: null,
       lastError: ctrl.semantic.lastError,
       lastRecallAt: ctrl.semantic.lastRecallAt,
+      /** 0.7-06：语义预算时序观测（开始时间/预算/耗时/降级原因；无正文）。 */
+      lastTiming: ctrl.semantic.lastTiming === null ? null : { ...ctrl.semantic.lastTiming },
+      timeoutCount: ctrl.semantic.timeoutCount,
+      lateDiscardedCount: ctrl.semantic.lateDiscardedCount,
       rebuild: { ...rebuild },
       /** S5：模型缓存目录（cacheDir 显式配置优先，空串兑现为 <dataRoot>/models；
        *  inert（dataRoot null）时为 null）。 */
@@ -3398,13 +3590,18 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 0.5-4D：diagnostics.delivery 注入（纯增量，同上口径）。体检聚合带磁盘读，
     // 失败折叠为 { available:false, error }，绝不打断 getStatus。
     try {
+      const deliveryCheckup = await deliveryCheckupFor(status.scope);
+      const ledgerSummary = deliveryLedgerDiagnostics();
       status.diagnostics = {
         ...(status.diagnostics ?? {}),
-        delivery: await deliveryCheckupFor(status.scope),
+        // 0.7-06：脱敏四态投递账摘要（计数 + 最近条目元数据；不含正文/标题）。
+        deliveryLedger: ledgerSummary,
+        delivery: { ...deliveryCheckup, ledger: ledgerSummary },
       };
     } catch (error) {
       status.diagnostics = {
         ...(status.diagnostics ?? {}),
+        deliveryLedger: deliveryLedgerDiagnostics(),
         delivery: { available: false, error: `投递体检注入失败: ${error instanceof Error ? error.message : String(error)}` },
       };
     }
@@ -3820,6 +4017,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     ctrl.typertRpc = { codec: "src", reason: "controller stopped", disposer: null };
     // 6) 关闭 spark stores、清缓存。
     errors.push(...(await closeAllScopes()));
+    // 0.7-06：stop 清理阶段安全关闭语义 provider（关闭异常只忽略，不影响停机）。
+    if (phase === "stop" && !semanticProviderClosed) {
+      semanticProviderClosed = true;
+      try {
+        await semanticProvider?.close?.();
+      } catch {
+        /* 关闭异常忽略：stop 必须完成其余资源清理 */
+      }
+    }
     ctrl.sectionCache.clear();
     ctrl.indexAssembly.clear();
     ctrl.toolSurface = null;
@@ -3921,6 +4127,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
             ? "unknown"
             : true)
         : false,
+      /** 0.7-06：脱敏四态投递账摘要（与 getStatus.diagnostics.deliveryLedger 同源）。 */
+      deliveryLedger: deliveryLedgerDiagnostics(),
       workspaceRouting: {
         // B1：宿主 workingDirectory 服务是否可用（决定 workspacePersonas 选卡）。
         workingDirectoryAvailable: (() => {
