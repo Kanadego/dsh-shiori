@@ -36,6 +36,8 @@
 // - close() 后一切静默：停防抖 timer、markDirty 变 no-op。stop 场景下未处理的
 //   pending 由下一次 start 的启动差集兜底补齐（索引是派生数据，允许滞后）。
 
+import { createLeaseGuardChecker, isLeaseGuardError, leaseError } from "../service/background-runner.mjs";
+
 /** 生产缺省防抖（任务书 ~300ms）；测试经 controller 的依赖 seam 注入更短值。 */
 export const SEMANTIC_INCREMENTAL_DEBOUNCE_MS = 300;
 
@@ -48,6 +50,13 @@ function invalidInput(message, details) {
   error.code = "INVALID_INPUT";
   if (details !== undefined) error.details = details;
   throw error;
+}
+
+/** 0.7-05：护栏失败诊断归类（仅用于 lastSkipReason；lastError 另记原文）。 */
+function classifyGuardCode(error) {
+  const code = error !== null && typeof error === "object" ? error.code : null;
+  if (code === "STALE_TERM" || code === "LEASE_LOST" || code === "LEASE_UNAVAILABLE") return "lease-lost";
+  return "unauthorized";
 }
 
 /**
@@ -164,6 +173,8 @@ export function createSemanticIncrementalQueue({
   listActive,
   embedText,
   gate,
+  leaseGuard,
+  authorize,
   canEmbed = () => true,
   canWrite = () => true,
   shouldAbort = () => false,
@@ -191,6 +202,41 @@ export function createSemanticIncrementalQueue({
   }
   if (!Number.isInteger(batchSize) || batchSize <= 0) {
     invalidInput(`createSemanticIncrementalQueue: batchSize must be a positive integer, got ${String(batchSize)}`, {});
+  }
+
+  // 0.7-05 可选任期/权限护栏（未传时 guardConfigured=false，legacy 行为逐字不变）。
+  const guardConfigured = (leaseGuard !== undefined && leaseGuard !== null)
+    || (authorize !== undefined && authorize !== null);
+  const leaseGuardChecker = createLeaseGuardChecker({ leaseGuard });
+
+  /**
+   * 每次批写索引（upsert/remove/retainOnly/save）前复核任期与权限。
+   * 失租/撤权抛结构化错误（STALE_TERM/LEASE_LOST/LEASE_UNAVAILABLE/UNAUTHORIZED），
+   * 由 flush / startupSync 外层 catch 收敛进诊断并保留 pending，绝不外抛。
+   */
+  async function checkWriteGuard(op, info = {}) {
+    if (!guardConfigured) return;
+    if (leaseGuard !== undefined && leaseGuard !== null) {
+      // onGuard("commit", { op: "save" }) 与旧 processCards 的 {"save"} 两种调用写法都必须走 commit 级（含 beforeCommit）。
+      const commitStage = op === "commit" || op === "save" || info?.op === "save";
+      await leaseGuardChecker.check(commitStage ? "commit" : "write", { op, ...info });
+    }
+    if (authorize !== undefined && authorize !== null) {
+      let granted;
+      try {
+        if (typeof authorize !== "function") {
+          throw leaseError("UNAUTHORIZED", "authorize 非函数（权限状态不明，fail-closed）", { op });
+        }
+        granted = await authorize({ kind: "semantic-incremental", scopeId, op, ...info });
+      } catch (error) {
+        if (isLeaseGuardError(error)) throw error;
+        const cause = error instanceof Error ? error.message : String(error);
+        throw leaseError("UNAUTHORIZED", `authorize 抛出错误（权限状态不明，fail-closed）：${cause}`, { op, cause });
+      }
+      if (granted !== true) {
+        throw leaseError("UNAUTHORIZED", "authorize 未严格返回 true（fail-closed）", { op });
+      }
+    }
   }
 
   /** 待处理卡 id（Set 语义用 Map 承载，保插入序 → embed 顺序确定）。 */
@@ -300,7 +346,7 @@ export function createSemanticIncrementalQueue({
    * 单卡失败（读卡 / embed）记入 failedOut 并记诊断，不牵连其余卡；批间落盘。
    * 中止检查点：每卡前后（stop 后立即收场，不再消耗嵌入调用）。
    */
-  async function processCards(store, ids, failedOut) {
+  async function processCards(store, ids, failedOut, onGuard = null) {
     let embedded = 0;
     for (const id of ids) {
       if (closed || shouldAbort()) return; // 中止：剩余 id 不再处理（stop 场景派生数据允许滞后）
@@ -314,6 +360,7 @@ export function createSemanticIncrementalQueue({
       }
       if (card === null || card.state !== "active") {
         // forget / 物理消失：索引剔除（remove 只在真删了时置 dirty，零残留零误写）。
+        if (onGuard) await onGuard("write", { op: "remove", id });
         if (store.remove(id)) stats.removed += 1;
         continue;
       }
@@ -327,18 +374,65 @@ export function createSemanticIncrementalQueue({
       try {
         const vec = await provider.embed(embedText(card));
         if (closed || shouldAbort()) return;
+        if (onGuard) await onGuard("write", { op: "upsert", id, revision: card.revision });
         store.upsert(id, card.revision, vec);
         stats.embedded += 1;
         embedded += 1;
       } catch (error) {
+        if (isLeaseGuardError(error)) throw error;
         failedOut.push(id);
         recordError(`增量 嵌入 ${id}`, error);
         continue;
       }
       if (batchSize > 0 && embedded % batchSize === 0) {
+        if (onGuard) await onGuard("commit", { op: "save", stage: "batch" });
         await store.saveIfDirty(); // 批间原子落盘：中断/失败后进度可续
       }
     }
+  }
+
+  /**
+   * 0.7-05 R4：护栏开启时的暂存阶段——只读卡/核对差集/embed，绝不触碰共享内存 store。
+   * 返回待写操作列表（upsert/remove），真正写入与落盘由调用方在「所有 op 与最终
+   * commit 护栏统一通过后」一次性同步应用并 saveIfDirty，避免批内失租残留半批脏写。
+   */
+  async function stageCardOps(store, ids, failedOut) {
+    const staged = [];
+    for (const id of ids) {
+      if (closed || shouldAbort()) return staged;
+      let card = null;
+      try {
+        card = await readCard(id);
+      } catch (error) {
+        if (isLeaseGuardError(error)) throw error;
+        failedOut.push(id);
+        recordError(`增量 读卡 ${id}`, error);
+        continue;
+      }
+      if (card === null || card.state !== "active") {
+        staged.push({ kind: "remove", id });
+        continue;
+      }
+      if (!Number.isInteger(card.revision) || card.revision < 0) {
+        continue;
+      }
+      const have = store.get(id);
+      if (have !== null && have.revision === card.revision) {
+        continue;
+      }
+      let vec;
+      try {
+        vec = await provider.embed(embedText(card));
+      } catch (error) {
+        if (isLeaseGuardError(error)) throw error;
+        failedOut.push(id);
+        recordError(`增量 嵌入 ${id}`, error);
+        continue;
+      }
+      if (closed || shouldAbort()) return staged;
+      staged.push({ kind: "upsert", id, revision: card.revision, vec });
+    }
+    return staged;
   }
 
   /** flush 轮主体（绝不 reject；错误进 stats.lastError）。 */
@@ -346,6 +440,7 @@ export function createSemanticIncrementalQueue({
     if (dirty.size === 0) return; // 合并去重后的空轮：直接收场
     if (closed || shouldAbort()) return;
     stats.running = true;
+    let taken = null;
     try {
       await gate.run(async () => {
         if (closed || shouldAbort()) return;
@@ -362,32 +457,91 @@ export function createSemanticIncrementalQueue({
           stats.lastSkipReason = "vector-store-unavailable";
           return;
         }
+        // 0.7-05：周期开始先复核任期与权限（失租/撤权不进入批处理，pending 保留）。
+        if (guardConfigured) await checkWriteGuard("write", { op: "flush-cycle" });
+        const onGuard = guardConfigured ? (op, info) => checkWriteGuard(op, info) : null;
         // 原子取走当前待处理集合：处理期间新到的 markDirty 落在 live dirty 里，
         // 由下一轮处理——「取走」与「新标记」互不竞态，同卡重标最多多嵌一次
         // （embed 读的是取走后的卡真值，写回仍是 upsert 覆盖，方向安全）。
         const batch = [...dirty.keys()];
         dirty.clear();
         stats.pending = 0;
-        const failed = [];
-        await processCards(store, batch, failed);
-        if (failed.length > 0 && !closed && !shouldAbort()) {
-          // 硬要求 1：失败静默重试一次（仅失败子集；成功者不重嵌）。
-          const failedAgain = [];
-          await processCards(store, failed, failedAgain);
-          if (failedAgain.length > 0) {
-            for (const id of failedAgain) dirty.set(id, true);
-            stats.pending = dirty.size; // 仍失败：保留 pending 等下次触发，lastError 已留痕
+        taken = batch;
+        if (guardConfigured) {
+          // 0.7-05 R4：整批先嵌入并暂存待写操作，再统一通过全部写/提交护栏；
+          // 全部通过前不触共享内存 store，stats.embedded/removed 只在落盘后累加。
+          const failed = [];
+          let staged = await stageCardOps(store, batch, failed);
+          if (failed.length > 0 && !closed && !shouldAbort()) {
+            // 硬要求 1：失败静默重试一次（仅失败子集；成功者不重嵌）。
+            const failedAgain = [];
+            const retryOps = await stageCardOps(store, failed, failedAgain);
+            staged = staged.concat(retryOps);
+            if (failedAgain.length > 0) {
+              for (const id of failedAgain) dirty.set(id, true);
+              stats.pending = dirty.size; // 仍失败：保留 pending 等下次触发，lastError 已留痕
+            }
           }
+          if (staged.length > 0) {
+            for (const op of staged) {
+              if (op.kind === "remove") await onGuard("write", { op: "remove", id: op.id });
+              else await onGuard("write", { op: "upsert", id: op.id, revision: op.revision });
+            }
+            await onGuard("commit", { op: "save", stage: "flush-final" });
+            let embedded = 0;
+            let removed = 0;
+            for (const op of staged) {
+              if (op.kind === "remove") {
+                if (store.remove(op.id)) removed += 1;
+              } else {
+                store.upsert(op.id, op.revision, op.vec);
+                embedded += 1;
+              }
+            }
+            await store.saveIfDirty();
+            stats.embedded += embedded;
+            stats.removed += removed;
+          } else {
+            await onGuard("commit", { op: "save", stage: "flush-final" });
+            await store.saveIfDirty(); // 无待写 op：与 legacy 一致做一次轮末兜底（无变更时 no-op）
+          }
+          if (dirty.size === 0 && !closed && !shouldAbort()) {
+            stats.lastError = null; // 本轮全部收敛：清掉旧失败（面板只见当前故障）
+          }
+          taken = null;
+        } else {
+          const failed = [];
+          await processCards(store, batch, failed, null);
+          if (failed.length > 0 && !closed && !shouldAbort()) {
+            // 硬要求 1：失败静默重试一次（仅失败子集；成功者不重嵌）。
+            const failedAgain = [];
+            await processCards(store, failed, failedAgain, null);
+            if (failedAgain.length > 0) {
+              for (const id of failedAgain) dirty.set(id, true);
+              stats.pending = dirty.size;
+            }
+          }
+          if (dirty.size === 0 && !closed && !shouldAbort()) {
+            stats.lastError = null;
+          }
+          await store.saveIfDirty();
+          taken = null;
         }
-        if (dirty.size === 0 && !closed && !shouldAbort()) {
-          stats.lastError = null; // 本轮全部收敛：清掉旧失败（面板只见当前故障）
-        }
-        await store.saveIfDirty(); // 轮末兜底落盘（无变更时 no-op，零 IO）
       });
       stats.flushes += 1;
     } catch (error) {
-      // openVectorStore / saveIfDirty 等基础设施错误：记诊断，绝不外溢打断写工具。
-      recordError("增量 flush", error);
+      if (isLeaseGuardError(error)) {
+        // 0.7-05：失租/撤权 → 本轮取走的待处理集全部回到 dirty（仅内存，不落盘），记诊断。
+        if (taken !== null) {
+          for (const id of taken) dirty.set(id, true);
+          stats.pending = dirty.size;
+        }
+        stats.lastSkipReason = classifyGuardCode(error);
+        recordError("增量 flush 复核", error);
+      } else {
+        // openVectorStore / saveIfDirty 等基础设施错误：记诊断，绝不外溢打断写工具。
+        recordError("增量 flush", error);
+      }
     } finally {
       stats.running = false;
       stats.lastFlushAt = nowIso();
@@ -398,6 +552,7 @@ export function createSemanticIncrementalQueue({
   async function runStartupSync() {
     if (closed || shouldAbort()) return;
     stats.running = true;
+    let guardIds = null;
     try {
       await gate.run(async () => {
         if (closed || shouldAbort()) return;
@@ -414,12 +569,20 @@ export function createSemanticIncrementalQueue({
           stats.lastSkipReason = "vector-store-unavailable";
           return;
         }
+        if (guardConfigured) await checkWriteGuard("write", { op: "startup-preflight" });
+        const onGuard = guardConfigured ? (op, info) => checkWriteGuard(op, info) : null;
         const cards = await listActive();
         const keepIds = new Set();
         for (const card of cards) {
           if (card !== null && typeof card === "object" && typeof card.id === "string" && card.id.length > 0) {
             keepIds.add(card.id);
           }
+        }
+        if (onGuard) {
+          guardIds = cards
+            .filter((card) => card !== null && typeof card === "object" && typeof card.id === "string" && card.id.length > 0
+              && Number.isInteger(card.revision) && card.revision >= 0)
+            .map((card) => card.id);
         }
         // 残留剔除：仅当确有残留才 retainOnly——store.retainOnly 无条件置 dirty，
         // 空剔除也会引发一次无谓落盘（甚至新建空索引文件），先用快照核对避免。
@@ -428,47 +591,111 @@ export function createSemanticIncrementalQueue({
         for (const id of Object.keys(snapshot.entries)) {
           if (!keepIds.has(id)) residuals += 1;
         }
-        if (residuals > 0) {
-          store.retainOnly(keepIds);
-          stats.removed += residuals;
-        }
-        // 差集补齐：active 卡 revision 与索引不一致的后台增量重建。
-        let embedded = 0;
-        let failed = 0;
-        for (const card of cards) {
-          if (closed || shouldAbort()) return;
-          if (card === null || typeof card !== "object") continue;
-          if (typeof card.id !== "string" || card.id.length === 0) continue;
-          if (!Number.isInteger(card.revision) || card.revision < 0) continue;
-          const have = store.get(card.id);
-          if (have !== null && have.revision === card.revision) continue;
-          try {
-            const vec = await provider.embed(embedText(card));
+        if (guardConfigured) {
+          // 0.7-05 R4：retainOnly 与差集 upsert 一并先暂存，全部 op 与 commit 护栏
+          // 统一通过后才写共享内存 store 并落盘；失租时零脏写、stats 只在落盘后累加。
+          const staged = [];
+          let failed = 0;
+          if (residuals > 0) staged.push({ kind: "retainOnly", keepIds, residuals });
+          for (const card of cards) {
             if (closed || shouldAbort()) return;
-            store.upsert(card.id, card.revision, vec);
-            stats.embedded += 1;
-            embedded += 1;
-          } catch (error) {
-            // 单卡失败：转入 dirty 队列交给下一轮 flush 重试；继续其余卡。
-            failed += 1;
-            dirty.set(card.id, true);
-            stats.pending = dirty.size;
-            recordError(`启动差集 嵌入 ${card.id}`, error);
+            if (card === null || typeof card !== "object") continue;
+            if (typeof card.id !== "string" || card.id.length === 0) continue;
+            if (!Number.isInteger(card.revision) || card.revision < 0) continue;
+            const have = store.get(card.id);
+            if (have !== null && have.revision === card.revision) continue;
+            let vec;
+            try {
+              vec = await provider.embed(embedText(card));
+            } catch (error) {
+              if (isLeaseGuardError(error)) throw error;
+              // 单卡失败：转入 dirty 队列交给下一轮 flush 重试；继续其余卡。
+              failed += 1;
+              dirty.set(card.id, true);
+              stats.pending = dirty.size;
+              recordError(`启动差集 嵌入 ${card.id}`, error);
+              continue;
+            }
+            if (closed || shouldAbort()) return;
+            staged.push({ kind: "upsert", id: card.id, revision: card.revision, vec });
           }
-          if (batchSize > 0 && embedded % batchSize === 0) {
+          if (staged.length > 0) {
+            for (const op of staged) {
+              if (op.kind === "retainOnly") await onGuard("write", { op: "retainOnly", residuals: op.residuals });
+              else await onGuard("write", { op: "upsert", id: op.id, revision: op.revision });
+            }
+            await onGuard("commit", { op: "save", stage: "startup-final" });
+            let removed = 0;
+            let embedded = 0;
+            for (const op of staged) {
+              if (op.kind === "retainOnly") {
+                store.retainOnly(op.keepIds);
+                removed += op.residuals;
+              } else {
+                store.upsert(op.id, op.revision, op.vec);
+                embedded += 1;
+              }
+            }
+            await store.saveIfDirty();
+            stats.removed += removed;
+            stats.embedded += embedded;
+          }
+          if (failed > 0 && !closed && !shouldAbort()) {
+            scheduleDebounce(); // 失败卡交给 flush 重试（flush 内还有一次静默重试）
+          }
+        } else {
+          if (residuals > 0) {
+            store.retainOnly(keepIds);
+            stats.removed += residuals;
+          }
+          // 差集补齐：active 卡 revision 与索引不一致的后台增量重建。
+          let embedded = 0;
+          let failed = 0;
+          for (const card of cards) {
+            if (closed || shouldAbort()) return;
+            if (card === null || typeof card !== "object") continue;
+            if (typeof card.id !== "string" || card.id.length === 0) continue;
+            if (!Number.isInteger(card.revision) || card.revision < 0) continue;
+            const have = store.get(card.id);
+            if (have !== null && have.revision === card.revision) continue;
+            try {
+              const vec = await provider.embed(embedText(card));
+              if (closed || shouldAbort()) return;
+              store.upsert(card.id, card.revision, vec);
+              stats.embedded += 1;
+              embedded += 1;
+            } catch (error) {
+              // 单卡失败：转入 dirty 队列交给下一轮 flush 重试；继续其余卡。
+              failed += 1;
+              dirty.set(card.id, true);
+              stats.pending = dirty.size;
+              recordError(`启动差集 嵌入 ${card.id}`, error);
+            }
+            if (batchSize > 0 && embedded % batchSize === 0) {
+              await store.saveIfDirty();
+            }
+          }
+          if (residuals > 0 || embedded > 0) {
             await store.saveIfDirty();
           }
-        }
-        if (residuals > 0 || embedded > 0) {
-          await store.saveIfDirty();
-        }
-        if (failed > 0 && !closed && !shouldAbort()) {
-          scheduleDebounce(); // 失败卡交给 flush 重试（flush 内还有一次静默重试）
+          if (failed > 0 && !closed && !shouldAbort()) {
+            scheduleDebounce(); // 失败卡交给 flush 重试（flush 内还有一次静默重试）
+          }
         }
         stats.startupSyncs += 1;
       });
     } catch (error) {
-      recordError("启动差集", error);
+      if (isLeaseGuardError(error)) {
+        // 0.7-05：失租/撤权 → 本次涉及的合法卡 id 回填 dirty 保留 pending（仅内存），记诊断。
+        if (guardIds !== null && guardIds.length > 0) {
+          for (const id of guardIds) dirty.set(id, true);
+          stats.pending = dirty.size;
+        }
+        stats.lastSkipReason = classifyGuardCode(error);
+        recordError("启动差集 复核", error);
+      } else {
+        recordError("启动差集", error);
+      }
     } finally {
       stats.running = false;
       stats.lastSyncAt = nowIso();

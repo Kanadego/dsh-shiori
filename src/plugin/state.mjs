@@ -70,25 +70,72 @@ export async function readWaterline(stateRoot, scopeId, { sinceDays } = {}) {
  * 单文件 JSON 账本：load() 读盘（缺失→empty），mutate(fn) 在锁内读-改-原子写。
  * mutate 的 fn 收到当前数据，返回新数据；写失败抛错不改内存态。
  */
+// 0.7-05（T19）：L2 账本的存储来源维度与逻辑轮次领取辅助。
+// 缺省 storageSourceId 时所有键/哈希与旧版逐字节一致，旧账本无需迁移。
+function normalizeStorageSourceId(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.length === 0 || value.includes("\u0000")) {
+    fail("INVALID_INPUT", "storageSourceId must be a non-empty string", {});
+  }
+  return value;
+}
+
+// 可选 storage 维度参数：接受 storageSourceId 字符串或 { storageSourceId } 选项对象；
+// 缺省（undefined/null）返回 null，调用方走旧键，保持兼容。
+function storageSourceOption(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") return normalizeStorageSourceId(value);
+  if (typeof value === "object" && Object.hasOwn(value, "storageSourceId")) {
+    return normalizeStorageSourceId(value.storageSourceId);
+  }
+  fail("INVALID_INPUT", "storage option must be a storageSourceId string or a { storageSourceId } object", {});
+}
+
+function seenLedgerKey(sessionId, contextEpoch, storageSourceId) {
+  return storageSourceId === null
+    ? `${sessionId}\u0000${contextEpoch}`
+    : `${storageSourceId}\u0000${sessionId}\u0000${contextEpoch}`;
+}
+
+function sessionEpochLedgerKey(sessionId, storageSourceId) {
+  return storageSourceId === null ? sessionId : `${storageSourceId}\u0000${sessionId}`;
+}
+
+function logicalTurnLedgerKey({ scopeId, storageSourceId, sessionId, contextEpoch, turnId }) {
+  return sha256Buffer(Buffer.from(stableStringify({
+    v: 1, scopeId, storageSourceId, sessionId, contextEpoch, turnId,
+  }), "utf8"));
+}
+
 function createLedger({ file, empty, lockRoot }) {
-  let cache = null; // 已加载的最新内存态；写入成功才更新
-  async function load() {
-    if (cache !== null) return cache;
-    const bytes = await readFileOrNull(file);
-    if (bytes === null) {
-      cache = structuredClone(empty());
-      return cache;
-    }
+  let cache = null; // { state, stamp }：stamp 为磁盘文件 stat 签名；文件缺失为 null
+  async function statStamp() {
     try {
-      cache = JSON.parse(bytes.toString("utf8"));
+      const st = await fsp.stat(file, { bigint: true });
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+    } catch (error) {
+      if (error && error.code === "ENOENT") return null;
+      throw error;
+    }
+  }
+  function parseBytes(bytes) {
+    if (bytes === null) return structuredClone(empty());
+    try {
+      return JSON.parse(bytes.toString("utf8"));
     } catch (error) {
       fail("INVALID_STATE", `state ledger ${path.basename(file)} is unreadable: ${error instanceof Error ? error.message : String(error)}`, { file });
     }
-    return cache;
+  }
+  // 兼容旧内部函数名：读盘真值，不盲信进程内缓存。
+  async function load() {
+    return parseBytes(await readFileOrNull(file));
   }
   async function mutate(fn) {
     return withLock(lockRoot, { timeoutMs: 10_000, retryMs: 50 }, async () => {
-      const current = await load();
+      // 0.7-05（T19）：锁内绝不把进程内 cache 当作 current。其他进程/宿主可能在
+      // 上次释放锁后改写了同一账本；按磁盘当前字节读-改-写，避免旧 cache 覆盖新真值。
+      const bytes = await readFileOrNull(file);
+      const current = parseBytes(bytes);
       const next = fn(structuredClone(current));
       if (next === undefined || next === null) {
         fail("INVALID_STATE", "state ledger mutate must return the next state", { file });
@@ -99,17 +146,34 @@ function createLedger({ file, empty, lockRoot }) {
       const before = JSON.stringify(current);
       const after = JSON.stringify(next);
       if (before === after) {
-        cache = current;
+        cache = { state: current, stamp: await statStamp().catch(() => null) };
         return structuredClone(next);
       }
       await fsp.mkdir(path.dirname(file), { recursive: true });
       await atomicReplace(file, Buffer.from(JSON.stringify(next, null, 2), "utf8"));
-      cache = next;
+      cache = { state: next, stamp: await statStamp().catch(() => null) };
       return structuredClone(next);
     });
   }
   async function read() {
-    return structuredClone(await load());
+    // 0.7-05（T19）：跨进程一致性。磁盘 stat 签名与缓存签名一致才命中进程内缓存，
+    // 否则重读磁盘；读取期间文件被替换则重试，绝不返回已被覆盖的旧账。
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const stampBefore = await statStamp();
+      if (cache !== null && cache.stamp === stampBefore) {
+        return structuredClone(cache.state);
+      }
+      const bytes = await readFileOrNull(file);
+      const stampAfter = await statStamp();
+      if (stampBefore !== stampAfter) continue;
+      const state = parseBytes(bytes);
+      cache = { state, stamp: stampAfter };
+      return structuredClone(state);
+    }
+    // 文件在持续变化：以最后一次实际读取为准，但不缓存不可信的结果。
+    const state = parseBytes(await readFileOrNull(file));
+    cache = null;
+    return structuredClone(state);
   }
   function resetMemoryCache() {
     cache = null;
@@ -163,7 +227,7 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
 
   const l2Ledger = (scopeId) => createLedger({
     file: path.join(stateRoot, "l2", `${safeSegment(scopeId)}.json`),
-    empty: () => ({ scanned: {}, pending: {}, accepted: {}, committed: {}, seen: {}, hits: {}, sessionEpochs: {} }),
+    empty: () => ({ scanned: {}, pending: {}, accepted: {}, committed: {}, seen: {}, hits: {}, sessionEpochs: {}, logicalTurns: {}, logicalTurnSlots: {} }),
     lockRoot: stateRoot,
   });
 
@@ -561,16 +625,19 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
         return state;
       });
     },
-    /** 已 seen 键集合（scope+session+epoch → 键数组）。 */
-    async seenKeys(scopeId, sessionId, contextEpoch) {
+    /** 已 seen 键集合（scope+session+epoch[+storageSourceId] → 键数组）。 */
+    async seenKeys(scopeId, sessionId, contextEpoch, storageOption = null) {
       const state = await l2Ledger(scopeId).read();
-      const key = `${sessionId}\u0000${contextEpoch}`;
+      const storageSourceId = storageSourceOption(storageOption);
+      const key = seenLedgerKey(sessionId, contextEpoch, storageSourceId);
       return Object.hasOwn(state.seen, key) ? state.seen[key] : [];
     },
-    /** 追加 seen 键（幂等）。 */
-    async addSeenKeys(scopeId, sessionId, contextEpoch, keys) {
+    /** 追加 seen 键（幂等）。提供 storageSourceId 时写入带来源的独立键。 */
+    async addSeenKeys(scopeId, sessionId, contextEpoch, keys, storageOption = null) {
+      const storageSourceId = storageSourceOption(storageOption);
       await l2Ledger(scopeId).mutate((state) => {
-        const key = `${sessionId}\u0000${contextEpoch}`;
+        state.seen ??= {};
+        const key = seenLedgerKey(sessionId, contextEpoch, storageSourceId);
         const current = Object.hasOwn(state.seen, key) ? state.seen[key] : [];
         const set = new Set(current);
         for (const k of keys) set.add(k);
@@ -591,24 +658,107 @@ export function createStateStore({ stateRoot, now = () => new Date(), autoRunKee
       const state = await l2Ledger(scopeId).read();
       return Object.hasOwn(state.committed, deliveryId);
     },
-    /** 压缩 epoch 按 session 隔离（A 成功压缩不清 B 冷却）。 */
-    async sessionEpoch(scopeId, sessionId) {
+    /** 压缩 epoch 按 session（可选再按存储来源）隔离（A 成功压缩不清 B 冷却）。 */
+    async sessionEpoch(scopeId, sessionId, storageOption = null) {
       const state = await l2Ledger(scopeId).read();
-      return Object.hasOwn(state.sessionEpochs, sessionId) ? state.sessionEpochs[sessionId] : 0;
+      const storageSourceId = storageSourceOption(storageOption);
+      const key = sessionEpochLedgerKey(sessionId, storageSourceId);
+      return Object.hasOwn(state.sessionEpochs, key) ? state.sessionEpochs[key] : 0;
     },
-    /** 仅推进该 session 的 epoch（其他会话不动）。 */
-    async bumpSessionEpoch(scopeId, sessionId) {
+    /** 仅推进该 session 的 epoch（其他会话/其他存储来源不动）。 */
+    async bumpSessionEpoch(scopeId, sessionId, storageOption = null) {
+      const storageSourceId = storageSourceOption(storageOption);
       await l2Ledger(scopeId).mutate((state) => {
-        const current = Object.hasOwn(state.sessionEpochs, sessionId) ? state.sessionEpochs[sessionId] : 0;
-        state.sessionEpochs[sessionId] = current + 1;
+        state.sessionEpochs ??= {};
+        const key = sessionEpochLedgerKey(sessionId, storageSourceId);
+        const current = Object.hasOwn(state.sessionEpochs, key) ? state.sessionEpochs[key] : 0;
+        state.sessionEpochs[key] = current + 1;
         return state;
       });
     },
-    /** deliveryId：scope+session+sourceMessage+epoch 的稳定哈希（重试不变）。 */
-    deliveryIdFor({ scopeId, sessionId, sourceMessageId, contextEpoch }) {
-      return sha256Buffer(Buffer.from(stableStringify({
+    /**
+     * deliveryId：scope+session+sourceMessage+epoch[+storageSourceId] 的稳定哈希（重试不变）。
+     * 未提供 storageSourceId 时与旧版完全同值；提供时用独立域 v:2，避免跨存储同名会话同 ID。
+     */
+    deliveryIdFor({ scopeId, sessionId, sourceMessageId, contextEpoch, storageSourceId }) {
+      const sourceId = normalizeStorageSourceId(storageSourceId);
+      return sha256Buffer(Buffer.from(stableStringify(sourceId === null ? {
         v: 1, scopeId, sessionId, sourceMessageId, contextEpoch,
+      } : {
+        v: 2, scopeId, sessionId, sourceMessageId, contextEpoch, storageSourceId: sourceId,
       }), "utf8"));
+    },
+    /**
+     * 0.7-05（T19）：逻辑轮次唯一领取。withLock 内以磁盘真值原子判定；
+     * 首次领取写 record，并给该存储来源累计 1 个已消耗名额；重复领取不改状态、不落盘。
+     */
+    async claimLogicalTurn({
+      scopeId,
+      storageSourceId,
+      sessionId,
+      contextEpoch,
+      turnId,
+      logicalTurnKey: logicalKey = null,
+      instanceId = null,
+      channelId = null,
+    } = {}) {
+      const sourceId = normalizeStorageSourceId(storageSourceId);
+      if (sourceId === null) fail("INVALID_INPUT", "claimLogicalTurn requires a non-empty storageSourceId", {});
+      for (const [name, value] of [["scopeId", scopeId], ["sessionId", sessionId], ["turnId", turnId]]) {
+        if (typeof value !== "string" || value.length === 0) {
+          fail("INVALID_INPUT", `claimLogicalTurn requires a non-empty ${name}`, {});
+        }
+      }
+      if (!Number.isSafeInteger(contextEpoch) || contextEpoch < 0) {
+        fail("INVALID_INPUT", "claimLogicalTurn requires contextEpoch as a non-negative safe integer", {});
+      }
+      if (logicalKey !== null && (typeof logicalKey !== "string" || logicalKey.length === 0)) {
+        fail("INVALID_INPUT", "logicalTurnKey must be a non-empty string when provided", {});
+      }
+      const dedupKey = logicalTurnLedgerKey({ scopeId, storageSourceId: sourceId, sessionId, contextEpoch, turnId });
+      let result = null;
+      await l2Ledger(scopeId).mutate((state) => {
+        state.logicalTurns ??= {};
+        state.logicalTurnSlots ??= {};
+        const existing = Object.hasOwn(state.logicalTurns, dedupKey) ? state.logicalTurns[dedupKey] : null;
+        if (existing !== null) {
+          result = { claimed: false, deduplicated: true, slotsConsumed: 0, totalSlots: state.logicalTurnSlots[sourceId] ?? 0, record: structuredClone(existing) };
+          return state;
+        }
+        const record = {
+          logicalTurnKey: logicalKey,
+          storageSourceId: sourceId,
+          instanceId,
+          channelId,
+          claimedAt: new Date().toISOString(),
+        };
+        state.logicalTurns[dedupKey] = record;
+        state.logicalTurnSlots[sourceId] = (Object.hasOwn(state.logicalTurnSlots, sourceId) ? state.logicalTurnSlots[sourceId] : 0) + 1;
+        result = { claimed: true, deduplicated: false, slotsConsumed: 1, totalSlots: state.logicalTurnSlots[sourceId], record: structuredClone(record) };
+        return state;
+      });
+      return result;
+    },
+    /** 只读查询某逻辑轮次是否已被领取（跨进程按磁盘真值）。 */
+    async getLogicalTurn({ scopeId, storageSourceId, sessionId, contextEpoch, turnId } = {}) {
+      const sourceId = normalizeStorageSourceId(storageSourceId);
+      if (sourceId === null) fail("INVALID_INPUT", "getLogicalTurn requires a non-empty storageSourceId", {});
+      for (const [name, value] of [["scopeId", scopeId], ["sessionId", sessionId], ["turnId", turnId]]) {
+        if (typeof value !== "string" || value.length === 0) fail("INVALID_INPUT", `getLogicalTurn requires a non-empty ${name}`, {});
+      }
+      if (!Number.isSafeInteger(contextEpoch) || contextEpoch < 0) {
+        fail("INVALID_INPUT", "getLogicalTurn requires contextEpoch as a non-negative safe integer", {});
+      }
+      const state = await l2Ledger(scopeId).read();
+      const key = logicalTurnLedgerKey({ scopeId, storageSourceId: sourceId, sessionId, contextEpoch, turnId });
+      return state.logicalTurns && Object.hasOwn(state.logicalTurns, key) ? structuredClone(state.logicalTurns[key]) : null;
+    },
+    /** 该存储来源已消耗的逻辑轮次名额（跨进程真值；独立存储互不累计）。 */
+    async logicalTurnSlots(scopeId, storageSourceId) {
+      const sourceId = normalizeStorageSourceId(storageSourceId);
+      if (sourceId === null) fail("INVALID_INPUT", "logicalTurnSlots requires a non-empty storageSourceId", {});
+      const state = await l2Ledger(scopeId).read();
+      return state.logicalTurnSlots && Object.hasOwn(state.logicalTurnSlots, sourceId) ? state.logicalTurnSlots[sourceId] : 0;
     },
     diagnostics(scopeId) {
       return l2Ledger(scopeId).read();

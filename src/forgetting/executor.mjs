@@ -13,6 +13,7 @@
 
 import { validateScopeId, validateOperationId } from '../storage/paths.mjs';
 import { SparkStoreError } from '../sparks/errors.mjs';
+import { createLeaseGuardChecker } from '../service/background-runner.mjs';
 
 function err(code, message, details) {
   const e = new SparkStoreError(code, message, details);
@@ -267,7 +268,7 @@ export function createForgetExecutor(options) {
   if (!isPlainObject(options)) {
     throw err('INVALID_INPUT', 'createForgetExecutor options 必须是普通对象');
   }
-  assertKeySet(options, new Set(['store', 'scopeId', 'authorize', 'now', 'policy']), new Set(['store', 'scopeId', 'authorize']), 'createForgetExecutor options');
+  assertKeySet(options, new Set(['store', 'scopeId', 'authorize', 'now', 'policy', 'leaseGuard', 'verifyTerm']), new Set(['store', 'scopeId', 'authorize']), 'createForgetExecutor options');
   const { store, scopeId, authorize } = options;
   if (store === null || typeof store !== 'object' || typeof store.archiveEphemeral !== 'function') {
     throw err('INVALID_INPUT', 'createForgetExecutor 需要可信 store，且 store.archiveEphemeral 必须是函数');
@@ -292,6 +293,11 @@ export function createForgetExecutor(options) {
     ? normalizeTrustedPolicy(options.policy, 'options.policy')
     : normalizeTrustedPolicy(DEFAULT_FORGET_POLICY, 'DEFAULT_FORGET_POLICY');
   const sampleNow = Object.hasOwn(options, 'now') ? options.now : () => new Date().toISOString();
+  // 0.7-05 可选任期/授权护栏（未传时 checker.configured=false，legacy 行为逐字不变）。
+  const leaseGuardChecker = createLeaseGuardChecker({
+    leaseGuard: options.leaseGuard,
+    verifyTerm: options.verifyTerm,
+  });
 
   /**
    * 执行一次遗忘归档：完整验证 → 首个 await 前独立 clone → 每次尝试
@@ -338,6 +344,8 @@ export function createForgetExecutor(options) {
         operationId, planNow: planClone.now, executedAt,
       });
     }
+    // ---- 0.7-05：写盘前复核任期与授权（可选护栏；旧任期 STALE_TERM 零触盘）----
+    await leaseGuardChecker.check('commit', { phase: 'forget-execute', operationId, scopeId });
     // ---- 只调用一次 store；传独立 clone，回调/调用方篡改不影响执行内容 ----
     const receipt = await store.archiveEphemeral(structuredClone(planClone), { operationId, executedAt });
     return structuredClone(receipt);

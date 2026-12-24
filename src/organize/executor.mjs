@@ -41,6 +41,7 @@ import { createFileStore } from '../storage/index.mjs';
 import { validateScopeId, validateOperationId } from '../storage/paths.mjs';
 import { assertEncodableUtf8, sha256Buffer } from '../storage/fsutil.mjs';
 import { openSparkStore } from '../sparks/store.mjs';
+import { createLeaseGuardChecker } from '../service/background-runner.mjs';
 
 const APPROVAL_ACTORS = new Set(['main-session', 'authorized-idle-heartbeat']);
 const SOURCES_BLOCK_OPEN = '\n<!-- shiori-p3-sources -->\n';
@@ -382,11 +383,11 @@ export async function createOrganizerExecutor(params) {
   const keys = Object.keys(params);
   const baseKeys = ['root', 'scopeId', 'authorize'];
   const hasBudgets = keys.includes('budgets');
-  const optionalKeys = hasBudgets ? 1 : 0;
-  if (keys.length !== baseKeys.length + optionalKeys
+  const extraKeys = keys.filter((k) => k === 'budgets' || k === 'leaseGuard' || k === 'verifyTerm');
+  if (keys.length !== baseKeys.length + extraKeys.length
     || !baseKeys.every((k) => keys.includes(k))
     || (hasBudgets && params.budgets !== undefined && !isPlainObject(params.budgets))) {
-    throw err('INVALID_INPUT', 'createOrganizerExecutor 只接受恰好 root/scopeId/authorize（可选 budgets）参数');
+    throw err('INVALID_INPUT', 'createOrganizerExecutor 只接受恰好 root/scopeId/authorize（可选 budgets/leaseGuard/verifyTerm）参数');
   }
   const { root, scopeId, authorize } = params;
   if (typeof root !== 'string' || root.trim() === '' || !path.isAbsolute(root)) {
@@ -396,6 +397,11 @@ export async function createOrganizerExecutor(params) {
   if (typeof authorize !== 'function') {
     throw err('INVALID_INPUT', 'authorize 必须是函数（宿主授权判定；缺失即拒绝创建）');
   }
+  // 0.7-05 可选任期/授权护栏（未传时 configured=false，legacy 行为逐字不变）。
+  const leaseGuardChecker = createLeaseGuardChecker({
+    leaseGuard: params.leaseGuard,
+    verifyTerm: params.verifyTerm,
+  });
 
   let config;
   try {
@@ -449,6 +455,7 @@ export async function createOrganizerExecutor(params) {
   async function executeLinkRound({ plan, planDigest, operationId }) {
     // bind 已在 executeRound 主流程完成（同 round 身份账）；
     // applyOrganizeLinks 内部原子校验全部 sources/before 边/target 约束。
+    await leaseGuardChecker.check('commit', { phase: 'link-apply', operationId });
     const receipt = await sparkStore.applyOrganizeLinks(plan, {
       operationId: deriveStageOperationId(scopeId, operationId, 'ln'),
     });
@@ -477,6 +484,7 @@ export async function createOrganizerExecutor(params) {
     //      metadata-only 外部改动同样在 token CAS 处失败。
     //    mutate 抛错 ⟹ 本 round 的 mt 从未持久提交（提交过的同 payload 只会
     //    幂等早退成功，不可能再抛 CAS 错），topicCommitted 如实记 false。
+    await leaseGuardChecker.check('write', { phase: 'merge-topic-write', operationId, topicKey: plan.topic.key });
     try {
       await service.mutate({
         operationId: topicSubOperationId,
@@ -515,6 +523,7 @@ export async function createOrganizerExecutor(params) {
 
     // 2) 退休前二次授权（锁外判定；每次重试——含完成收据重放——仍重新
     //    authorize，随后锁内核验）
+    await leaseGuardChecker.check('write', { phase: 'merge-topic-before-retire', operationId, topicKey: plan.topic.key });
     try {
       await demandApproval({ approval, planDigest, plan, operationId, stage: 'before-retire' });
     } catch (e) {
@@ -559,6 +568,7 @@ export async function createOrganizerExecutor(params) {
               phase: 'sources-retire', topicCommitted: true, key: plan.topic.key,
             });
           }
+          await leaseGuardChecker.check('commit', { phase: 'merge-topic-retire', operationId, topicKey: plan.topic.key });
           return sparkStore.retireMerged(plan.sources, {
             topic: {
               key: plan.topic.key,
@@ -599,6 +609,7 @@ export async function createOrganizerExecutor(params) {
             states: cards.map((c) => ({ id: c.id, state: c.state, revision: c.revision })),
           });
         }
+        await leaseGuardChecker.check('commit', { phase: 'merge-topic-retire', operationId, topicKey: plan.topic.key });
         return sparkStore.retireMerged(plan.sources, {
           topic: {
             key: reference.key,
@@ -659,6 +670,7 @@ export async function createOrganizerExecutor(params) {
     }
 
     // 2) topic 提交（journal 幂等重放见上）；正文原样回写，归档不改正文。
+    await leaseGuardChecker.check('commit', { phase: 'archive-topic-write', operationId, topicKey: plan.topic.key });
     try {
       await service.mutate({
         operationId: arSubOperationId,
@@ -732,6 +744,7 @@ export async function createOrganizerExecutor(params) {
       const planDigest = digestPlan(plan);
 
       await demandApproval({ approval, planDigest, plan, operationId, stage: 'round' });
+      await leaseGuardChecker.check('write', { phase: 'organize-round', operationId, kind: plan.kind });
 
       // bind 只针对动卡的 kind（link / merge-topic）；archive-topic 不动任何
       // spark 卡（sources 恒为空数组），bind 跳过（见

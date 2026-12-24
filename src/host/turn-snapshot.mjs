@@ -16,6 +16,12 @@ function makeSessionKey(storeId, sessionId) {
   return `${s}\u0000${sessionId}`;
 }
 
+// 0.7-05（T19）：显式 storageSourceId 优先于旧 storeId；无 storageSourceId 时行为与旧版完全一致。
+function pickNamespace(storageSourceId, storeId) {
+  if (typeof storageSourceId === 'string' && storageSourceId.length > 0) return storageSourceId;
+  return storeId;
+}
+
 function getOrCreateSessionState(sessions, sessionKey) {
   let state = sessions.get(sessionKey);
   if (!state) {
@@ -114,10 +120,14 @@ export function createTurnSnapshotStore() {
    * 消费 DSH 会话事件，追踪用户轮边界。
    * 支持：turn/start、turn/end、user/message、compaction/end。
    */
-  function onSessionEvent(event, { storeId = null } = {}) {
+  function onSessionEvent(event, { storeId = null, storageSourceId = null } = {}) {
     if (event === null || event === undefined || typeof event !== 'object') return null;
     const sessionId = event.sessionId ?? event.session?.id ?? null;
-    const resolvedStoreId = storeId ?? event.storeId ?? event.session?.storeId ?? null;
+    const eventStorageSource = (typeof event.storageSourceId === 'string' && event.storageSourceId.length > 0)
+      ? event.storageSourceId
+      : (typeof event.session?.storageSourceId === 'string' && event.session.storageSourceId.length > 0 ? event.session.storageSourceId : null);
+    const explicitStorageSource = typeof storageSourceId === 'string' && storageSourceId.length > 0 ? storageSourceId : eventStorageSource;
+    const resolvedStoreId = pickNamespace(explicitStorageSource, storeId ?? event.storeId ?? event.session?.storeId ?? null);
     const sessionKey = makeSessionKey(resolvedStoreId, sessionId);
     if (sessionKey === null) return null;
 
@@ -176,11 +186,12 @@ export function createTurnSnapshotStore() {
   function resolveTurnEvidence({
     sessionId,
     storeId = null,
+    storageSourceId = null,
     payload = null,
     context = null,
     recordMissing = true,
   } = {}) {
-    const sessionKey = makeSessionKey(storeId, sessionId);
+    const sessionKey = makeSessionKey(pickNamespace(storageSourceId, storeId), sessionId);
     const state = sessionKey ? sessions.get(sessionKey) ?? null : null;
 
     const explicitId = extractExplicitTurnId(context) ?? extractExplicitTurnId(payload);
@@ -214,8 +225,8 @@ export function createTurnSnapshotStore() {
   /**
    * 撤权、降级或绑定变更时立即清空该会话的当轮快照与 Spark 投递记忆。
    */
-  function invalidateSession({ sessionId, storeId = null } = {}) {
-    const sessionKey = makeSessionKey(storeId, sessionId);
+  function invalidateSession({ sessionId, storeId = null, storageSourceId = null } = {}) {
+    const sessionKey = makeSessionKey(pickNamespace(storageSourceId, storeId), sessionId);
     if (sessionKey === null) return false;
     const state = sessions.get(sessionKey);
     if (!state) return false;
@@ -247,12 +258,13 @@ export function createTurnSnapshotStore() {
   async function getOrFreezePromptView({
     sessionId,
     storeId = null,
+    storageSourceId = null,
     turnEvidence,
     scopeId = null,
     authEpoch = null,
     compute,
   }) {
-    const sessionKey = makeSessionKey(storeId, sessionId);
+    const sessionKey = makeSessionKey(pickNamespace(storageSourceId, storeId), sessionId);
     if (sessionKey !== null && turnEvidence?.freezeEligible === true && typeof turnEvidence.turnId === 'string') {
       const state = getOrCreateSessionState(sessions, sessionKey);
       if (state.activeTurnId !== turnEvidence.turnId) {
@@ -319,13 +331,14 @@ export function createTurnSnapshotStore() {
   function filterUndeliveredSparks({
     sessionId,
     storeId = null,
+    storageSourceId = null,
     turnEvidence,
     sparks,
     keyOf = (s) => `${s?.scopeId ?? ''}:${s?.key ?? s?.id ?? ''}:${s?.revision ?? ''}`,
   }) {
     const list = Array.isArray(sparks) ? sparks : [];
     if (list.length === 0) return [];
-    const sessionKey = makeSessionKey(storeId, sessionId);
+    const sessionKey = makeSessionKey(pickNamespace(storageSourceId, storeId), sessionId);
     if (sessionKey === null || turnEvidence?.freezeEligible !== true || !turnEvidence.turnId) {
       return list;
     }
@@ -349,13 +362,14 @@ export function createTurnSnapshotStore() {
   function markSparksDelivered({
     sessionId,
     storeId = null,
+    storageSourceId = null,
     turnEvidence,
     sparks,
     keyOf = (s) => `${s?.scopeId ?? ''}:${s?.key ?? s?.id ?? ''}:${s?.revision ?? ''}`,
   }) {
     const list = Array.isArray(sparks) ? sparks : [];
     if (list.length === 0) return 0;
-    const sessionKey = makeSessionKey(storeId, sessionId);
+    const sessionKey = makeSessionKey(pickNamespace(storageSourceId, storeId), sessionId);
     if (sessionKey === null || turnEvidence?.freezeEligible !== true || !turnEvidence.turnId) {
       return 0;
     }

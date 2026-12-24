@@ -44,6 +44,7 @@ import * as fsp from "node:fs/promises";
 import path from "node:path";
 
 import { SparkStoreError } from "../sparks/errors.mjs";
+import { createLeaseGuardChecker, isLeaseGuardError } from "../service/background-runner.mjs";
 import { evaluateTopics } from "./topic-temperature.mjs";
 import {
   normalizeTemperatureParams,
@@ -65,8 +66,11 @@ import { assertNoEscapeViaSymlink } from "../storage/paths.mjs";
  * 子操作身份（与 organize/executor.mjs 的 deriveStageOperationId 同一模式）：
  * operationId 兼作 journal 文件名，字符集受限（storage/paths.mjs
  * validateOperationId：字母/数字/点/下划线/连字符且字母数字开头），因此子操作
- * 不拼「:序号」，改用「前缀-sh256(父 operationId + 序号).slice(40)」——确定性
+ * 不拼「:序号」，改用「前缀-sha256(父 operationId + 业务键).slice(40)」——确定性
  * （同 run 重试得到同一批子操作身份，journal 幂等重放照常生效）且字符集合法。
+ * 0.7-05 R5：业务键必须是 op.key/scopeId/operationKind，绝不能是列表下标——
+ * 中途崩溃后重算时计划中的剩余候选顺序/数量可能变化，按下标会把未完成候选
+ * 位移到已完成候选的 operationId 上并撞出 REVISION_CONFLICT。
  */
 function deriveSubOperationId(prefix, ...parts) {
   const derived = `${prefix}-${sha256Buffer(Buffer.from(parts.join("\u0000"), "utf8")).toString("hex").slice(0, 40)}`;
@@ -875,7 +879,11 @@ export function createAutoEngine(deps = {}) {
     readonlyGuard = null,
     watermark = null,
     onDiagnostics = null,
+    leaseGuard,
+    verifyTerm,
   } = deps;
+  // 0.7-05 可选任期/授权护栏（未传时 checker.configured=false，legacy 行为逐字不变）。
+  const leaseGuardChecker = createLeaseGuardChecker({ leaseGuard, verifyTerm });
   for (const [name, value] of Object.entries({ mode, params, replaySource, serviceFor })) {
     if (value === undefined || value === null) {
       throw invalidInput(`createAutoEngine requires deps.${name}`, {});
@@ -1064,7 +1072,7 @@ export function createAutoEngine(deps = {}) {
   }
 
   /** 单条执行：fresh 重读 → 前置复核 → mutate（CAS + journal operationId）。 */
-  async function executeOp(op, { operationIdBase, index }) {
+  async function executeOp(op, { operationIdBase }) {
     const entry = {
       operationKind: op.operationKind,
       key: op.key,
@@ -1072,7 +1080,11 @@ export function createAutoEngine(deps = {}) {
       title: op.title ?? null,
       before: { ...op.before },
       after: { ...op.after },
-      operationId: deriveSubOperationId(op.operationKind === "archive-topic" ? "autoar" : "autoun", operationIdBase, index),
+      // 0.7-05 R5：按业务身份派生，中途崩溃重算不受候选列表位移影响。
+      operationId: deriveSubOperationId(
+        op.operationKind === "archive-topic" ? "autoar" : "autoun",
+        operationIdBase, op.scopeId, op.operationKind, op.key,
+      ),
       status: "skipped",
       reason: op.reason,
     };
@@ -1088,6 +1100,9 @@ export function createAutoEngine(deps = {}) {
         entry.detail = "state-changed-since-eval";
         return entry;
       }
+      await leaseGuardChecker.check("write", {
+        phase: "auto-op-write", operationKind: op.operationKind, key: op.key, scopeId: op.scopeId,
+      });
       await service.mutate({
         operationId: entry.operationId,
         changes: [{
@@ -1104,6 +1119,8 @@ export function createAutoEngine(deps = {}) {
       entry.status = "applied";
       return entry;
     } catch (error) {
+      // 0.7-05：护栏错误必须冒泡（绝不伪装成业务 failed 被吞掉）。
+      if (isLeaseGuardError(error)) throw error;
       entry.status = "failed";
       entry.error = `${error?.code ?? "INTERNAL"}: ${error instanceof Error ? error.message : String(error)}`;
       return entry;
@@ -1138,6 +1155,7 @@ export function createAutoEngine(deps = {}) {
         });
         return { ...view, fused: true };
       }
+      await leaseGuardChecker.check("write", { phase: "auto-eval-ledger" });
       await ledgerStore.markEvaluated(scopeId, pure.now, trigger);
       diag({
         kind: "auto-eval",
@@ -1238,11 +1256,13 @@ export function createAutoEngine(deps = {}) {
         undoneAt: null,
         ops: [],
       };
-      for (let index = 0; index < opsToExecute.length; index += 1) {
-        run.ops.push(await executeOp(opsToExecute[index], { operationIdBase: operationId, index }));
+      for (const op of opsToExecute) {
+        run.ops.push(await executeOp(op, { operationIdBase: operationId }));
       }
       for (const entry of missingEntries) run.ops.push(entry);
+      await leaseGuardChecker.check("commit", { phase: "auto-run-ledger", runId: run.runId });
       await ledgerStore.recordRun(run);
+      await leaseGuardChecker.check("write", { phase: "auto-run-anchor", runId: run.runId });
       await ledgerStore.markEvaluated(scopeId, pure.now, trigger);
       diag({
         kind: "auto-run",
@@ -1303,8 +1323,10 @@ export function createAutoEngine(deps = {}) {
       const undoOps = buildUndoOps(run);
       const result = { reverted: 0, alreadyUndone: 0, skipped: 0, failed: 0, ops: [] };
       let hardFailure = false;
-      for (let index = 0; index < undoOps.length; index += 1) {
-        const op = undoOps[index];
+      let undoIndex = 0;
+      for (const op of undoOps) {
+        const index = undoIndex;
+        undoIndex += 1;
         // 撤销操作的 before/after 语义与 buildUndoOps 对齐：before = run 后状态
         // （撤销执行前的现状），after = run 前状态（撤销执行后的目标）。
         const entry = {
@@ -1322,10 +1344,11 @@ export function createAutoEngine(deps = {}) {
           const current = archiveStateOf(fresh);
           if (archiveStateEquals(current, op.before)) {
             // 现状仍是 run 后状态（撤销尚未执行）→ 执行逆操作（写回 run 前状态；
-            // CAS）。子操作身份由 runId + 序号确定性派生（重试同一撤销得到同一
-            // 身份，journal 幂等）。
+            // CAS）。0.7-05 R5：子操作身份由 runId + 业务键确定性派生（重试同一
+            // 撤销得到同一身份，journal 幂等；不随列表位移碰撞）。
+            await leaseGuardChecker.check("write", { phase: "auto-undo-op-write", runId, index, key: op.key, scopeId: op.scopeId });
             await service.mutate({
-              operationId: deriveSubOperationId("autounundo", runId, index),
+              operationId: deriveSubOperationId("autounundo", runId, op.scopeId, op.operationKind, op.key),
               changes: [{
                 kind: "topic",
                 key: op.key,
@@ -1350,6 +1373,7 @@ export function createAutoEngine(deps = {}) {
             result.skipped += 1;
           }
         } catch (error) {
+          if (isLeaseGuardError(error)) throw error;
           entry.status = "failed";
           entry.error = `${error?.code ?? "INTERNAL"}: ${error instanceof Error ? error.message : String(error)}`;
           result.failed += 1;
@@ -1359,6 +1383,7 @@ export function createAutoEngine(deps = {}) {
       }
       const undoneAt = hardFailure ? null : nowIso();
       if (!hardFailure) {
+        await leaseGuardChecker.check("commit", { phase: "auto-undo-ledger", runId });
         await ledgerStore.markRunUndone(runId, undoneAt);
       }
       diag({ kind: "auto-undo", scopeId, runId, reverted: result.reverted, skipped: result.skipped, failed: result.failed });
