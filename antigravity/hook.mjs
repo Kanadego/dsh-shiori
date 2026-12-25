@@ -6,19 +6,84 @@
 // - 缺策略（SHIORI_POLICY_MODULE 未配置）或缺宿主凭据时默认拒绝私有注入（输出 {}）；
 // - 绝不创建写席位、绝不写 Shiori 业务库、同轮不重复注入。
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_FILE_NAME = "shiori-antigravity.json";
+const DEFAULT_AG_STORE_ID = "antigravity-local";
 
-function resolveHostModule(relPath) {
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * 读取可选的 Antigravity 插件本地配置文件（环境变量始终优先于配置文件）。
+ * 查找顺序：SHIORI_AG_CONFIG -> <PLUGIN_DATA>/shiori-antigravity.json -> <插件目录>/shiori-antigravity.json。
+ */
+export function readAntigravityConfig(env = process.env) {
+  const candidates = [
+    nonEmptyString(env.SHIORI_AG_CONFIG),
+    nonEmptyString(env.PLUGIN_DATA) ? path.join(env.PLUGIN_DATA.trim(), CONFIG_FILE_NAME) : null,
+    path.join(HERE, CONFIG_FILE_NAME),
+  ].filter(Boolean);
+  for (const filePath of candidates) {
+    if (!existsSync(filePath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+export function resolveRuntimeSettings(env = process.env) {
+  const cfg = readAntigravityConfig(env);
+  const dataRoot = nonEmptyString(env.SHIORI_DATA_ROOT) ?? nonEmptyString(cfg.dataRoot);
+  const libraryId = nonEmptyString(env.SHIORI_LIBRARY_ID) ?? nonEmptyString(cfg.libraryId);
+  const storeId = nonEmptyString(env.SHIORI_STORE_ID) ?? nonEmptyString(cfg.storeId);
+  const stateDir = nonEmptyString(env.SHIORI_AG_STATE_DIR)
+    ?? nonEmptyString(cfg.stateDir)
+    ?? nonEmptyString(env.PLUGIN_DATA);
+  const bindingRoot = nonEmptyString(env.SHIORI_BINDING_ROOT) ?? nonEmptyString(cfg.bindingRoot);
+  const toolMode = nonEmptyString(env.SHIORI_TOOL_MODE) ?? nonEmptyString(cfg.toolMode) ?? "standard";
+  const l2Enabled = env.SHIORI_L2_ENABLED !== undefined
+    ? (env.SHIORI_L2_ENABLED === "true" || env.SHIORI_L2_ENABLED === "1")
+    : cfg.l2Enabled === true;
+  const repoRoot = nonEmptyString(env.SHIORI_REPO_ROOT) ?? nonEmptyString(cfg.repoRoot);
+  const writeMode = nonEmptyString(env.SHIORI_WRITE_MODE)
+    ?? nonEmptyString(env.SHIORI_AG_WRITE_MODE)
+    ?? nonEmptyString(cfg.writeMode)
+    ?? "";
+  const writeEnabled = nonEmptyString(env.SHIORI_WRITE_ENABLED)
+    ?? (cfg.writeEnabled === true ? "true" : "");
+  return {
+    cfg,
+    dataRoot,
+    libraryId,
+    storeId,
+    stateDir,
+    bindingRoot,
+    toolMode,
+    l2Enabled,
+    repoRoot,
+    writeMode,
+    writeEnabled,
+  };
+}
+
+export function resolveHostModule(relPath, env = process.env, cfg = null) {
   const localCandidate = path.resolve(HERE, "..", relPath);
   if (existsSync(localCandidate)) {
     return pathToFileURL(localCandidate).href;
   }
-  const repoRoot = process.env.SHIORI_REPO_ROOT;
-  if (typeof repoRoot === "string" && repoRoot.length > 0) {
+  const repoRoot = nonEmptyString(env?.SHIORI_REPO_ROOT) ?? nonEmptyString(cfg?.repoRoot);
+  if (repoRoot !== null) {
     const envCandidate = path.resolve(repoRoot, relPath);
     if (existsSync(envCandidate)) {
       return pathToFileURL(envCandidate).href;
@@ -27,38 +92,59 @@ function resolveHostModule(relPath) {
   return pathToFileURL(localCandidate).href;
 }
 
-export async function loadPolicyFromEnv(env = process.env) {
-  const modPath = env.SHIORI_POLICY_MODULE;
-  if (typeof modPath !== "string" || modPath.trim().length === 0) {
+export async function loadPolicyFromEnv(env = process.env, { dataRoot = null, libraryId = null, bindingRoot = null, cfg = null } = {}) {
+  const modPath = nonEmptyString(env.SHIORI_POLICY_MODULE);
+  if (modPath !== null) {
+    const href = modPath.startsWith("file://") ? modPath : pathToFileURL(path.resolve(modPath)).href;
+    const mod = await import(href);
+    const rawCfg = typeof env.SHIORI_POLICY_CONFIG === "string" && env.SHIORI_POLICY_CONFIG.trim().length > 0
+      ? JSON.parse(env.SHIORI_POLICY_CONFIG)
+      : {};
+    if (typeof mod.createBindingPolicy === "function") {
+      return await mod.createBindingPolicy(rawCfg);
+    }
+    if (mod.bindingPolicy && typeof mod.bindingPolicy === "object") {
+      return mod.bindingPolicy;
+    }
     return null;
   }
-  const href = modPath.startsWith("file://") ? modPath : pathToFileURL(path.resolve(modPath)).href;
-  const mod = await import(href);
-  const rawCfg = typeof env.SHIORI_POLICY_CONFIG === "string" && env.SHIORI_POLICY_CONFIG.trim().length > 0
-    ? JSON.parse(env.SHIORI_POLICY_CONFIG)
-    : {};
-  if (typeof mod.createBindingPolicy === "function") {
-    return await mod.createBindingPolicy(rawCfg);
+  if (env.SHIORI_POLICY_DISABLED === "1" || env.SHIORI_POLICY_DISABLED === "true") {
+    return null;
   }
-  if (mod.bindingPolicy && typeof mod.bindingPolicy === "object") {
-    return mod.bindingPolicy;
+  const effDataRoot = nonEmptyString(dataRoot);
+  const effLibraryId = nonEmptyString(libraryId);
+  const effBindingRoot = nonEmptyString(bindingRoot) ?? nonEmptyString(env.SHIORI_BINDING_ROOT) ?? nonEmptyString(cfg?.bindingRoot);
+  // 真实部署自动挂载：当 dataRoot 下已有 DSH 面板写出的 .shiori-binding 授权目录
+  // （或显式配置了 SHIORI_BINDING_ROOT）时，自动创建真实 bindingStore + bindingPolicy；
+  // 否则保持 null（fail-closed，兼容无策略单测）。
+  const hasBindingStore = effBindingRoot !== null
+    ? existsSync(effBindingRoot)
+    : (effDataRoot !== null && existsSync(path.join(effDataRoot, ".shiori-binding")));
+  if (effDataRoot !== null && effLibraryId !== null && hasBindingStore) {
+    const [{ createBindingStore }, { createBindingPolicy }] = await Promise.all([
+      import(resolveHostModule("src/storage/binding-store.mjs", env, cfg)),
+      import(resolveHostModule("src/host/binding.mjs", env, cfg)),
+    ]);
+    const store = createBindingStore({
+      libraryId: effLibraryId,
+      dataRoot: effDataRoot,
+      ...(effBindingRoot !== null ? { bindingRoot: effBindingRoot } : {}),
+    });
+    return createBindingPolicy({ store });
   }
   return null;
 }
 
 export async function createHookRuntimeFromEnv(env = process.env) {
+  const settings = resolveRuntimeSettings(env);
   const [{ createAntigravityAdapter }, { createAntigravityReader }] = await Promise.all([
-    import(resolveHostModule("src/host/antigravity-adapter.mjs")),
-    import(resolveHostModule("src/host/antigravity-reader.mjs")),
+    import(resolveHostModule("src/host/antigravity-adapter.mjs", env, settings.cfg)),
+    import(resolveHostModule("src/host/antigravity-reader.mjs", env, settings.cfg)),
   ]);
 
-  const dataRoot = typeof env.SHIORI_DATA_ROOT === "string" && env.SHIORI_DATA_ROOT.trim().length > 0
-    ? env.SHIORI_DATA_ROOT.trim()
-    : null;
+  const dataRoot = settings.dataRoot;
   const reader = dataRoot ? createAntigravityReader({ dataRoot }) : null;
-  let libraryId = typeof env.SHIORI_LIBRARY_ID === "string" && env.SHIORI_LIBRARY_ID.trim().length > 0
-    ? env.SHIORI_LIBRARY_ID.trim()
-    : null;
+  let libraryId = settings.libraryId;
   if (libraryId === null && reader !== null) {
     try {
       const meta = await reader.inspectMeta();
@@ -67,26 +153,21 @@ export async function createHookRuntimeFromEnv(env = process.env) {
       libraryId = null;
     }
   }
-  const storeId = typeof env.SHIORI_STORE_ID === "string" && env.SHIORI_STORE_ID.trim().length > 0
-    ? env.SHIORI_STORE_ID.trim()
-    : null;
-  const stateDir = typeof env.SHIORI_AG_STATE_DIR === "string" && env.SHIORI_AG_STATE_DIR.trim().length > 0
-    ? env.SHIORI_AG_STATE_DIR.trim()
-    : (typeof env.PLUGIN_DATA === "string" && env.PLUGIN_DATA.trim().length > 0 ? env.PLUGIN_DATA.trim() : null);
-  const toolMode = typeof env.SHIORI_TOOL_MODE === "string" && env.SHIORI_TOOL_MODE.trim().length > 0
-    ? env.SHIORI_TOOL_MODE.trim()
-    : "standard";
-  const l2Enabled = env.SHIORI_L2_ENABLED === "true" || env.SHIORI_L2_ENABLED === "1";
-
-  const bindingPolicy = await loadPolicyFromEnv(env);
+  const bindingPolicy = await loadPolicyFromEnv(env, {
+    dataRoot,
+    libraryId,
+    bindingRoot: settings.bindingRoot,
+    cfg: settings.cfg,
+  });
+  const storeId = settings.storeId ?? (bindingPolicy !== null ? DEFAULT_AG_STORE_ID : null);
   return createAntigravityAdapter({
     bindingPolicy,
     reader,
-    toolMode,
+    toolMode: settings.toolMode,
     libraryId,
     storeId,
-    stateDir,
-    l2Enabled,
+    stateDir: settings.stateDir,
+    l2Enabled: settings.l2Enabled,
   });
 }
 

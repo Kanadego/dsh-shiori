@@ -175,19 +175,17 @@ export function createMcpHandler({ adapter, serverInfo = { name: "shiori", versi
 }
 
 export async function createServerAdapterFromEnv(env = process.env) {
-  const [{ createAntigravityAdapter }, { createAntigravityReader }, { loadPolicyFromEnv }] = await Promise.all([
-    import(resolveHostModule("src/host/antigravity-adapter.mjs")),
-    import(resolveHostModule("src/host/antigravity-reader.mjs")),
-    import(pathToFileURL(path.join(HERE, "hook.mjs")).href),
+  const hookMod = await import(pathToFileURL(path.join(HERE, "hook.mjs")).href);
+  const settings = hookMod.resolveRuntimeSettings(env);
+  const resolveMod = (relPath) => hookMod.resolveHostModule(relPath, env, settings.cfg);
+  const [{ createAntigravityAdapter }, { createAntigravityReader }] = await Promise.all([
+    import(resolveMod("src/host/antigravity-adapter.mjs")),
+    import(resolveMod("src/host/antigravity-reader.mjs")),
   ]);
 
-  const dataRoot = typeof env.SHIORI_DATA_ROOT === "string" && env.SHIORI_DATA_ROOT.trim().length > 0
-    ? env.SHIORI_DATA_ROOT.trim()
-    : null;
+  const dataRoot = settings.dataRoot;
   const reader = dataRoot ? createAntigravityReader({ dataRoot }) : null;
-  let libraryId = typeof env.SHIORI_LIBRARY_ID === "string" && env.SHIORI_LIBRARY_ID.trim().length > 0
-    ? env.SHIORI_LIBRARY_ID.trim()
-    : null;
+  let libraryId = settings.libraryId;
   if (libraryId === null && reader !== null) {
     try {
       const meta = await reader.inspectMeta();
@@ -196,23 +194,19 @@ export async function createServerAdapterFromEnv(env = process.env) {
       libraryId = null;
     }
   }
-  const storeId = typeof env.SHIORI_STORE_ID === "string" && env.SHIORI_STORE_ID.trim().length > 0
-    ? env.SHIORI_STORE_ID.trim()
-    : null;
-  const stateDir = typeof env.SHIORI_AG_STATE_DIR === "string" && env.SHIORI_AG_STATE_DIR.trim().length > 0
-    ? env.SHIORI_AG_STATE_DIR.trim()
-    : (typeof env.PLUGIN_DATA === "string" && env.PLUGIN_DATA.trim().length > 0 ? env.PLUGIN_DATA.trim() : null);
-  const toolMode = typeof env.SHIORI_TOOL_MODE === "string" && env.SHIORI_TOOL_MODE.trim().length > 0
-    ? env.SHIORI_TOOL_MODE.trim()
-    : "standard";
+  const bindingPolicy = await hookMod.loadPolicyFromEnv(env, {
+    dataRoot,
+    libraryId,
+    bindingRoot: settings.bindingRoot,
+    cfg: settings.cfg,
+  });
+  const storeId = settings.storeId ?? (bindingPolicy !== null ? "antigravity-local" : null);
+  const stateDir = settings.stateDir;
+  const toolMode = settings.toolMode;
 
-  const bindingPolicy = await loadPolicyFromEnv(env);
-
-  // 0.7-02 缺省只读；环境开关显式要求时才装配受控双向写协调器。
-  const rawWriteMode = typeof env.SHIORI_WRITE_MODE === "string" && env.SHIORI_WRITE_MODE.trim().length > 0
-    ? env.SHIORI_WRITE_MODE.trim()
-    : (typeof env.SHIORI_AG_WRITE_MODE === "string" ? env.SHIORI_AG_WRITE_MODE.trim() : "");
-  const writeFlag = typeof env.SHIORI_WRITE_ENABLED === "string" ? env.SHIORI_WRITE_ENABLED.trim().toLowerCase() : "";
+  // 0.7 缺省只读；环境变量或本地配置显式要求时装配受控双向写协调器。
+  const rawWriteMode = settings.writeMode;
+  const writeFlag = settings.writeEnabled.toLowerCase();
   const WRITE_ON = new Set(["controlled", "dual", "write", "enabled", "on", "true", "1"]);
   const WRITE_OFF = new Set(["read-only", "readonly", "off", "false", "0", ""]);
   const writeModeNorm = rawWriteMode.toLowerCase();
@@ -226,15 +220,37 @@ export async function createServerAdapterFromEnv(env = process.env) {
     if (dataRoot === null) {
       throw new Error("SHIORI_WRITE_MODE=controlled requires SHIORI_DATA_ROOT");
     }
+    // 0.7 版本守卫：受控写路径先检查库版本，未升级的 0.6 库一律 fail-closed 拒绝写入。
+    const {
+      inspectLibrary,
+      libraryStateError,
+      UPGRADE_REQUIRED_CODE,
+      LIBRARY_STATE_UNKNOWN_CODE,
+    } = await import(resolveMod("src/storage/version-guard.mjs"));
+    const inspected = await inspectLibrary(dataRoot);
+    if (inspected.kind === "legacy-0.6" || inspected.kind === "upgrade-incomplete") {
+      throw libraryStateError(
+        UPGRADE_REQUIRED_CODE,
+        inspected.kind === "legacy-0.6" ? "legacy-library-requires-copy-upgrade" : (inspected.reason ?? "upgrade-incomplete"),
+        `refusing Antigravity controlled writes to un-upgraded library at ${inspected.root ?? dataRoot}`,
+        { root: inspected.root ?? dataRoot, kind: inspected.kind },
+      );
+    }
+    if (inspected.kind !== "v07" && inspected.kind !== "empty" && inspected.kind !== "root-missing") {
+      throw libraryStateError(
+        LIBRARY_STATE_UNKNOWN_CODE,
+        inspected.reason ?? inspected.kind,
+        `refusing Antigravity controlled writes to unverified library (${inspected.kind})`,
+        { root: inspected.root ?? dataRoot, kind: inspected.kind },
+      );
+    }
     // 0.7-08：统一到 dataRoot/.shiori-tx + dataRoot/.shiori-lock（与 createFileStore 的
     // tx-coordinator 共用协调目录）。先按 tx-coordinator schema 初始化共享 state.json
     // （幂等；已有协调目录只校验不重建），再交给 write-coordinator 做外层短事务串行化。
-    // 嵌套锁 dataRoot -> persona -> dataRoot 由 lockfile 活跃链重入保障，不再需要隔离的
-    // 变通锁目录。
     await mkdir(dataRoot, { recursive: true });
     const [{ openTxCoordinator }, { createWriteCoordinator }] = await Promise.all([
-      import(resolveHostModule("src/storage/tx-coordinator.mjs")),
-      import(resolveHostModule("src/host/write-coordinator.mjs")),
+      import(resolveMod("src/storage/tx-coordinator.mjs")),
+      import(resolveMod("src/host/write-coordinator.mjs")),
     ]);
     await openTxCoordinator({ root: dataRoot });
     const coordinator = await createWriteCoordinator({ dataRoot });

@@ -1,0 +1,135 @@
+// Shiori 0.7 · Antigravity 原生插件真机落地回归测试：
+// 1. shiori-antigravity.json 本地配置回退与环境变量优先覆盖；
+// 2. 存在 <dataRoot>/.shiori-binding 时自动挂载真实 bindingStore + bindingPolicy（无需 SHIORI_POLICY_MODULE）；
+// 3. 多根工作区（workspace.kind === "multi"）所有根一致授权同卡时放行，任一根未授权或冲突时拒绝；
+// 4. Antigravity controlled 写模式遇到未升级 0.6 库抛 UPGRADE_REQUIRED 且源库零改动。
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { createHookRuntimeFromEnv } from "../../antigravity/hook.mjs";
+import { createServerAdapterFromEnv, createMcpHandler } from "../../antigravity/server.mjs";
+import { computeLibraryId } from "../../src/host/dsh-access.mjs";
+import { createBindingStore } from "../../src/storage/binding-store.mjs";
+import { UPGRADE_REQUIRED_CODE } from "../../src/storage/version-guard.mjs";
+
+const RM_OPTS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 };
+
+async function exists(p) {
+  try { await stat(p); return true; } catch (e) { if (e?.code === "ENOENT") return false; throw e; }
+}
+
+async function seedV07Library(base) {
+  const dataRoot = path.join(base, "data");
+  await mkdir(path.join(dataRoot, "persona"), { recursive: true });
+  await mkdir(path.join(dataRoot, "scopes", "amber", "topics"), { recursive: true });
+  await writeFile(path.join(dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-25T00:00:00.000Z", updatedAt: "2026-12-25T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
+  await writeFile(path.join(dataRoot, "persona", "amber.md"), "# 琥珀\n\n暗号：AG-NATIVE-TEST\n", "utf8");
+  await writeFile(path.join(dataRoot, "scopes", "amber", "core.md"), "# Core\n- 初始核心\n", "utf8");
+  return dataRoot;
+}
+
+test("Antigravity 自动挂载 .shiori-binding + 本地配置回退 + 多根工作区一致放行与冲突拒绝", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-ag-native-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const dataRoot = await seedV07Library(base);
+  const wsA = path.join(base, "ws-a");
+  const wsB = path.join(base, "ws-b");
+  const wsUnmapped = path.join(base, "ws-unmapped");
+  const stateDir = path.join(base, "ag-state");
+  const cfgFile = path.join(base, "shiori-antigravity.json");
+  await mkdir(wsA, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  await mkdir(wsUnmapped, { recursive: true });
+
+  // 写入真实 DSH 侧授权（.shiori-binding/<libraryId>/grants.json）
+  const libraryId = await computeLibraryId(dataRoot);
+  const store = createBindingStore({ libraryId, dataRoot });
+  await store.setGrant({ personaId: "amber", granted: true, hosts: ["dsh", "antigravity"], workspaces: null, actorId: "dsh-admin" });
+  await store.setWorkspaceDefault({ host: "antigravity", workspacePath: wsA, personaId: "amber", actorId: "dsh-admin" });
+  await store.setWorkspaceDefault({ host: "antigravity", workspacePath: wsB, personaId: "amber", actorId: "dsh-admin" });
+
+  await writeFile(cfgFile, `${JSON.stringify({
+    dataRoot,
+    stateDir,
+    writeMode: "controlled",
+    toolMode: "full",
+    l2Enabled: false,
+  }, null, 2)}\n`, "utf8");
+
+  // 1) 仅通过 SHIORI_AG_CONFIG（无 SHIORI_POLICY_MODULE / SHIORI_DATA_ROOT）自动挂载真实策略
+  const hookAdapter = await createHookRuntimeFromEnv({ SHIORI_AG_CONFIG: cfgFile });
+  const startMultiOk = await hookAdapter.handleSessionStart({
+    hookEventName: "SessionStart",
+    conversationId: "conv-multi-ok",
+    rootConversationId: "conv-multi-ok",
+    workspacePaths: [wsA, wsB],
+  });
+  assert.equal(startMultiOk.decision, "bound");
+  assert.match(startMultiOk.hookResult.injectSteps[0].systemMessage.systemMessage, /AG-NATIVE-TEST/);
+
+  // 2) 多根工作区含未映射目录时仍 fail-closed 拒绝绑定
+  const startMultiBad = await hookAdapter.handleSessionStart({
+    hookEventName: "SessionStart",
+    conversationId: "conv-multi-bad",
+    rootConversationId: "conv-multi-bad",
+    workspacePaths: [wsA, wsUnmapped],
+  });
+  assert.equal(startMultiBad.decision, "unbound");
+
+  // 3) 独立 MCP server 同样仅凭 SHIORI_AG_CONFIG 复用绑定并执行受控读写
+  const serverAdapter = await createServerAdapterFromEnv({ SHIORI_AG_CONFIG: cfgFile });
+  assert.equal(serverAdapter.diagnostics().hasPolicy, true);
+  assert.equal(serverAdapter.diagnostics().writeMode, "controlled");
+  const handler = createMcpHandler({ adapter: serverAdapter });
+  const meta = {
+    "antigravity.google/conversation_id": "conv-multi-ok",
+    "antigravity.google/root_conversation_id": "conv-multi-ok",
+  };
+  const readSoul = await handler.handleMethod("tools/call", { name: "soul_read", arguments: {}, _meta: meta });
+  assert.equal(readSoul.isError, undefined);
+  assert.equal(readSoul.structuredContent.persona, "amber");
+
+  const readCore = await handler.handleMethod("tools/call", { name: "memory_read", arguments: {}, _meta: meta });
+  assert.equal(readCore.isError, undefined);
+  const appended = await handler.handleMethod("tools/call", {
+    name: "memory_append",
+    arguments: { section: "AG多根", content: "AG-MULTI-OK", operationId: "op-ag-multi-1" },
+    _meta: meta,
+  });
+  assert.equal(appended.isError, undefined);
+  assert.equal(appended.structuredContent.committed, true);
+  assert.match(await readFile(path.join(dataRoot, "scopes", "amber", "core.md"), "utf8"), /AG-MULTI-OK/);
+
+  // 4) 环境变量优先覆盖本地配置文件（例如强制切回 read-only）
+  const envOverride = await createServerAdapterFromEnv({
+    SHIORI_AG_CONFIG: cfgFile,
+    SHIORI_WRITE_MODE: "read-only",
+  });
+  assert.equal(envOverride.diagnostics().writeMode, "read-only");
+});
+
+test("Antigravity controlled 写模式拦截未升级 0.6 库：抛 UPGRADE_REQUIRED 且源库零写入", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-ag-legacy06-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const dataRoot = path.join(base, "legacy06");
+  await mkdir(path.join(dataRoot, "persona"), { recursive: true });
+  await mkdir(path.join(dataRoot, "scopes", "global"), { recursive: true });
+  await writeFile(path.join(dataRoot, "persona", "global.md"), "# 0.6\n", "utf8");
+  await writeFile(path.join(dataRoot, "scopes", "global", "core.md"), "# 0.6 Core\n", "utf8");
+
+  await assert.rejects(
+    () => createServerAdapterFromEnv({ SHIORI_DATA_ROOT: dataRoot, SHIORI_WRITE_MODE: "controlled" }),
+    (err) => err?.code === UPGRADE_REQUIRED_CODE,
+  );
+  assert.equal(await exists(path.join(dataRoot, ".shiori-tx")), false, "拒绝后不得创建 .shiori-tx");
+  assert.equal(await exists(path.join(dataRoot, ".shiori-ag-tx")), false, "拒绝后不得创建 .shiori-ag-tx");
+});

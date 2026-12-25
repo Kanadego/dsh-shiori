@@ -187,6 +187,15 @@ function normalizeTrustedBoundWorkspace(raw) {
       return Object.freeze({ kind: "single", path: canonical });
     }
   }
+  if (raw.kind === "multi" && Array.isArray(raw.paths) && raw.paths.length > 0) {
+    const resolved = [];
+    for (const entry of raw.paths) {
+      const canonical = canonicalizeWorkspaceEntry(entry);
+      if (canonical === null) return null;
+      resolved.push(canonical);
+    }
+    return Object.freeze({ kind: "multi", paths: Object.freeze(resolved) });
+  }
   return null;
 }
 
@@ -1380,7 +1389,7 @@ export function createAntigravityAdapter({
     if (ctx.role !== "main" || ctx.sessionId === null || ctx.rootSessionId === null) {
       return { hookResult: {}, decision: "unbound", reason: "non-main-or-missing-identity" };
     }
-    if (ctx.workspace.kind === "multi" || ctx.workspace.kind === "unknown") {
+    if (ctx.workspace.kind === "unknown") {
       return { hookResult: {}, decision: "unbound", reason: `workspace-${ctx.workspace.kind}` };
     }
     if (policy === null) {
@@ -1391,7 +1400,7 @@ export function createAntigravityAdapter({
     if (!bound || bound.allowed !== true || !isValidPrivateBinding(bound.binding)) {
       return {
         hookResult: {},
-        decision: "denied",
+        decision: ctx.workspace.kind === "multi" ? "unbound" : "denied",
         reason: typeof bound?.reason === "string" ? bound.reason : "bind-denied",
       };
     }
@@ -1485,7 +1494,7 @@ export function createAntigravityAdapter({
     if (ctx.role !== "main" || ctx.sessionId === null || ctx.rootSessionId === null) {
       return { hookResult: {}, decision: "skipped", reason: "non-main-or-missing-identity" };
     }
-    if (ctx.workspace.kind === "multi" || ctx.workspace.kind === "unknown") {
+    if (ctx.workspace.kind === "unknown") {
       return { hookResult: {}, decision: "skipped", reason: `workspace-${ctx.workspace.kind}` };
     }
 
