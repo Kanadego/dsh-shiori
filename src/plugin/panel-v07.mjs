@@ -724,11 +724,36 @@ export function createPanelV07Service(options = {}) {
     } catch (error) {
       throw friendlyStoreError(error);
     }
+    const readCurrentTarget = typeof deps.readCurrentTarget === "function"
+      ? deps.readCurrentTarget
+      : (typeof deps.applyResolvedContent?.readCurrentTarget === "function" ? deps.applyResolvedContent.readCurrentTarget : null);
     const items = [];
     for (const summary of Array.isArray(summaries) ? summaries : []) {
       try {
         const detail = await store.readCandidateDetail({ scopeId, candidateId: summary.candidateId, access });
-        items.push(conflictView(detail));
+        const view = conflictView(detail);
+        if (detail.status !== "resolved" && readCurrentTarget !== null) {
+          try {
+            const liveTarget = await readCurrentTarget({ scopeId, kind: detail.kind, target: detail.target });
+            if (liveTarget && typeof liveTarget === "object" && liveTarget.exists !== false) {
+              const liveRev = liveTarget.revision ?? null;
+              if (!revisionsMatch(liveRev, detail.currentRevision ?? null)) {
+                const liveBody = typeof liveTarget.body === "string" ? liveTarget.body : view.current;
+                items.push({
+                  ...view,
+                  current: liveBody,
+                  currentRev: liveRev,
+                  originalCurrent: view.current,
+                  originalCurrentRev: view.currentRev,
+                  changedSinceConflict: true,
+                  sourceA: { label: "目前保存的内容", text: liveBody },
+                });
+                continue;
+              }
+            }
+          } catch { /* 实时读取失败时回退冲突记录原样 */ }
+        }
+        items.push(view);
       } catch (error) {
         throw friendlyStoreError(error);
       }
@@ -844,18 +869,15 @@ export function createPanelV07Service(options = {}) {
       };
     }
 
-    if (!revisionsMatch(detail.currentRevision ?? null, payload.expectedRev ?? null)) {
-      return {
-        ok: false,
-        status: "stale",
-        staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
-        latestCandidate: conflictView(detail),
-      };
-    }
-
-    // 提交前从真实磁盘目标重读正文与版本：目标已变更返回最新差异，目标消失拒绝结案。
+    // 提交前从真实磁盘目标重读正文与版本：
+    // - 磁盘仍与原始冲突一致 → 正常校验 expectedRev === liveRev；
+    // - 磁盘在冲突后已有新写入（如 A → C）→ 保留原始冲突审计，但按本次复核所见最新正文/版本比对：
+    //   * 若客户端仍拿旧版 revA 提交 → 返回 stale 并带最新 C/revC；
+    //   * 若客户端已刷新并拿 revC 确认且磁盘仍为 revC → 传 reviewedRevision/reviewedCurrent 允许安全结案；
+    //   * 若确认前又写入 D（revD）→ expectedRev(revC) !== revD，继续拒绝并返回最新 D/revD。
     let liveTarget = null;
     let alreadyAppliedOnDisk = false;
+    let reviewedAfterDrift = false;
     if (readCurrentTarget !== null) {
       try {
         liveTarget = await readCurrentTarget({ scopeId, kind: detail.kind, target: detail.target });
@@ -867,8 +889,8 @@ export function createPanelV07Service(options = {}) {
           throw panelError("NOT_FOUND", "要处理的目标内容已不存在，冲突记录保持待处理，请刷新后核对。");
         }
         const liveRev = liveTarget.revision ?? null;
-        const liveMatchesExpected = revisionsMatch(liveRev, payload.expectedRev ?? null)
-          && revisionsMatch(liveRev, detail.currentRevision ?? null);
+        const liveMatchesExpected = revisionsMatch(liveRev, payload.expectedRev ?? null);
+        const liveMatchesOriginal = revisionsMatch(liveRev, detail.currentRevision ?? null);
         if (!liveMatchesExpected) {
           // 崩溃恢复：若正文已由同 operationId 成功落盘但在写裁决账本前中断，允许幂等续完。
           if (storeResolution !== "keep-current" && storeResolution !== "defer" && hasAppliedOp !== null) {
@@ -896,20 +918,51 @@ export function createPanelV07Service(options = {}) {
           }
           if (!alreadyAppliedOnDisk) {
             const view = conflictView(detail);
+            const liveBody = typeof liveTarget.body === "string" ? liveTarget.body : view.current;
             return {
               ok: false,
               status: "stale",
               staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
               latestCandidate: {
                 ...view,
-                current: typeof liveTarget.body === "string" ? liveTarget.body : view.current,
+                current: liveBody,
                 currentRev: liveRev,
-                sourceA: { label: "目前保存的内容", text: typeof liveTarget.body === "string" ? liveTarget.body : view.current },
+                originalCurrent: view.current,
+                originalCurrentRev: view.currentRev,
+                changedSinceConflict: !liveMatchesOriginal,
+                sourceA: { label: "目前保存的内容", text: liveBody },
               },
             };
           }
+        } else if (!liveMatchesOriginal) {
+          if (payload.expectedRev === null || payload.expectedRev === undefined) {
+            const view = conflictView(detail);
+            const liveBody = typeof liveTarget.body === "string" ? liveTarget.body : view.current;
+            return {
+              ok: false,
+              status: "stale",
+              staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
+              latestCandidate: {
+                ...view,
+                current: liveBody,
+                currentRev: liveRev,
+                originalCurrent: view.current,
+                originalCurrentRev: view.currentRev,
+                changedSinceConflict: true,
+                sourceA: { label: "目前保存的内容", text: liveBody },
+              },
+            };
+          }
+          reviewedAfterDrift = true;
         }
       }
+    } else if (!revisionsMatch(detail.currentRevision ?? null, payload.expectedRev ?? null)) {
+      return {
+        ok: false,
+        status: "stale",
+        staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
+        latestCandidate: conflictView(detail),
+      };
     }
 
     const shouldApplyWrite = typeof deps.applyResolvedContent === "function"
@@ -937,13 +990,23 @@ export function createPanelV07Service(options = {}) {
 
     let result;
     try {
+      const resolvedLatestCurrent = alreadyAppliedOnDisk
+        ? detail.current
+        : (liveTarget && typeof liveTarget.body === "string" ? liveTarget.body : detail.current);
+      const resolvedLatestRev = alreadyAppliedOnDisk
+        ? (detail.currentRevision ?? null)
+        : (liveTarget ? (liveTarget.revision ?? null) : (detail.currentRevision ?? null));
       result = await store.resolveCandidate({
         scopeId,
         candidateId: payload.candidateId,
         resolution: storeResolution,
         ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
-        latestCurrent: alreadyAppliedOnDisk ? detail.current : (liveTarget && typeof liveTarget.body === "string" ? liveTarget.body : detail.current),
-        latestRevision: alreadyAppliedOnDisk ? (detail.currentRevision ?? null) : (liveTarget ? (liveTarget.revision ?? null) : (detail.currentRevision ?? null)),
+        latestCurrent: resolvedLatestCurrent,
+        latestRevision: resolvedLatestRev,
+        ...(reviewedAfterDrift && resolvedLatestRev !== null ? {
+          reviewedRevision: resolvedLatestRev,
+          reviewedCurrent: resolvedLatestCurrent,
+        } : {}),
         ...(maxChars !== undefined ? { maxChars } : {}),
         ...(applyWrite ? { applyWrite } : {}),
         operationId: payload.operationId,
@@ -1153,29 +1216,37 @@ export function createPanelV07Service(options = {}) {
       if (payload.action === "onboarding-share") {
         const hosts = Array.isArray(payload.hosts) && payload.hosts.length > 0 ? [...new Set(payload.hosts)] : [...HOSTS];
         for (const personaId of payload.personaIds) {
-          await store.setGrant({ personaId, granted: true, hosts, workspaces: null, actorId });
+          if (typeof store.patchGrant === "function") {
+            await store.patchGrant({ personaId, addHosts: hosts, actorId });
+          } else {
+            await store.setGrant({ personaId, granted: true, hosts, preserveWorkspaces: true, actorId });
+          }
         }
       } else if (payload.action === "toggle-grant") {
         if (payload.granted === true) {
+          const hasHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0;
+          const hasWorkspaces = Array.isArray(payload.workspaces) && payload.workspaces.length > 0;
           if (payload.workspaces === undefined) {
-            const grantPatch = {
-              personaId: payload.personaId,
-              granted: true,
-              preserveWorkspaces: true,
-              actorId,
-            };
-            if (payload.hosts !== undefined) grantPatch.hosts = payload.hosts;
-            await store.setGrant(grantPatch);
-          } else if (
-            Array.isArray(payload.workspaces)
-            && payload.workspaces.length > 0
-            && Array.isArray(payload.hosts)
-            && payload.hosts.length === 1
-            && typeof store.patchGrant === "function"
-          ) {
+            if (hasHosts && typeof store.patchGrant === "function") {
+              await store.patchGrant({
+                personaId: payload.personaId,
+                addHosts: payload.hosts,
+                actorId,
+              });
+            } else {
+              const grantPatch = {
+                personaId: payload.personaId,
+                granted: true,
+                preserveWorkspaces: true,
+                actorId,
+              };
+              if (hasHosts) grantPatch.hosts = payload.hosts;
+              await store.setGrant(grantPatch);
+            }
+          } else if (hasWorkspaces && typeof store.patchGrant === "function") {
             await store.patchGrant({
               personaId: payload.personaId,
-              addHosts: payload.hosts,
+              ...(hasHosts ? { addHosts: payload.hosts } : {}),
               restoreWorkspaces: payload.workspaces,
               actorId,
             });
@@ -1186,7 +1257,7 @@ export function createPanelV07Service(options = {}) {
               workspaces: payload.workspaces,
               actorId,
             };
-            if (payload.hosts !== undefined) grantPatch.hosts = payload.hosts;
+            if (hasHosts) grantPatch.hosts = payload.hosts;
             await store.setGrant(grantPatch);
           }
         } else if (Array.isArray(payload.workspaces) && payload.workspaces.length > 0) {

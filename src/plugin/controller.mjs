@@ -2069,7 +2069,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     };
   }
 
-  async function dispatchTool(scope, name, args, exec, authContext = null) {
+  async function dispatchTool(scope, name, args, exec, authContext = null, internalOptions = null) {
     // R2（0.5 批次 3 变异审计 M2）：这里不再放降级闸——它此前就是死代码。
     // 宿主工具走 registeredToolDefs().execute 里更早的同款闸；面板路径走
     // management.executeTool，那里已在 requireStarted 之前用注入的
@@ -2164,7 +2164,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         fail("UNAUTHORIZED", `tool "${name}" denied: ${decision.reason}`, { name, reason: decision.reason });
       }
       let liveGrant = { active: false, allowed: true, reason: "policy-mode", epoch: null };
-      if (bindingPolicy === null && !identity.subagent && !identity.forged && identity.role !== "unknown") {
+      const allowNewCardCreate = internalOptions?.createCard === true
+        && name === "soul_update"
+        && args?.expectedRevision === null;
+      if (bindingPolicy === null && !allowNewCardCreate && !identity.subagent && !identity.forged && identity.role !== "unknown") {
         liveGrant = await evaluateLiveDshGrant({ scopeId: scope.scopeId, workspace: policyCtx.workspace });
         if (!liveGrant.allowed) {
           turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
@@ -3829,8 +3832,17 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         resultRevision: commit?.changes?.[0]?.afterRevision ?? sha256Buffer(Buffer.from(merged, "utf8")),
       };
     }
+    // 裁决写回运行在 conflictStore.resolveCandidate 的锁内：使用无 conflictMode 的直写 CAS 服务，
+    // 确保并发竞态（C -> D）立即抛 REVISION_CONFLICT，绝不重入 conflictStore 锁或生成嵌套冲突。
+    const directService = await createService({
+      root: settings.dataRoot,
+      activeScopeId: scopeId,
+      config: coreBudgetsOf(settings.budgets),
+      personaAdapter: resources.personaAdapter,
+      now,
+    });
     if (kind === "core") {
-      const commit = await resources.service.mutate({
+      const commit = await directService.mutate({
         operationId: applyOpId,
         changes: [{ kind: "core", text: merged, expectedRevision: casRevision }],
       });
@@ -3841,8 +3853,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     if (kind === "topic") {
       const topicKey = typeof target === "string" && target.startsWith("topic:") ? target.slice(6) : String(target || "");
       if (!topicKey) fail("NOT_FOUND", `topic target "${String(target)}" is invalid`, { target });
-      const cur = liveTarget?.topicMeta ?? await resources.service.readTopic(topicKey);
-      const commit = await resources.service.mutate({
+      const cur = liveTarget?.topicMeta ?? await directService.readTopic(topicKey);
+      const commit = await directService.mutate({
         operationId: applyOpId,
         changes: [{
           kind: "topic",
@@ -3889,7 +3901,49 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     generation: () => ctrl.generation,
     registerGrant,
     workspaceForAgent,
-    executeToolForScope: (scope, name, args) => trackInFlight(dispatchTool(scope, name, args, null, scope?.authContext ?? null)),
+    executeToolForScope: (scope, name, args, internalOptions = null) => trackInFlight((async () => {
+      if (internalOptions?.createCard === true && name === "soul_update" && args?.expectedRevision === null) {
+        // 0.7 共享库可信管理员新建/复制人设卡：
+        // 1) 先确认目标卡尚不存在，且共享授权存储可读（若已启用共享）；
+        // 2) 通过正式 soul_update 校验并落盘；
+        // 3) 若共享库已存在授权条目，自动为新卡建立「仅限 DSH」默认授权（绝不默认向 Antigravity 开放）；
+        //    授权写失败时回滚新卡文件，避免残留半张卡或孤立授权。
+        const store = await getPanelBindingStore();
+        let shouldCreateDshGrant = false;
+        if (store !== null) {
+          const existingGrants = await store.listGrants();
+          if (existingGrants && typeof existingGrants === "object" && Object.keys(existingGrants).length > 0) {
+            shouldCreateDshGrant = true;
+          }
+        }
+        const resources = await resourcesFor(scope.scopeId);
+        const existingPersona = await resources.personaAdapter.read();
+        if (existingPersona && existingPersona.revision !== null) {
+          fail("INVALID_INPUT", `人设卡「${scope.scopeId}」已存在，请直接编辑`);
+        }
+        const result = await dispatchTool(scope, name, args, null, scope?.authContext ?? null, { createCard: true });
+        if (shouldCreateDshGrant && store !== null) {
+          try {
+            await store.setGrant({
+              personaId: scope.scopeId,
+              granted: true,
+              hosts: ["dsh"],
+              workspaces: null,
+              actorId: typeof internalOptions.actorId === "string" && internalOptions.actorId.length > 0
+                ? internalOptions.actorId
+                : "dsh-owner:local",
+            });
+          } catch (grantError) {
+            try {
+              await fsp.rm(join(settings.dataRoot, "persona", `${scope.scopeId}.md`), { force: true });
+            } catch { /* 清理失败保留原始错误 */ }
+            throw grantError;
+          }
+        }
+        return result;
+      }
+      return dispatchTool(scope, name, args, null, scope?.authContext ?? null);
+    })()),
     bindingPolicyPresent: bindingPolicy !== null,
     // 0.7 · T27：向 management 门面注入 panelV07 依赖（wire 21 → 28 同步接管）。
     bindingPolicy,

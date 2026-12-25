@@ -884,5 +884,101 @@ test("panel.html CSP 约束、脚本文法与启动回执/多分组静态断言"
   assert.match(html, /canEditLibrary/);
   assert.match(html, /legacyPersonas/);
   assert.match(html, /isFullSnapshot/);
+  assert.match(html, /changedSinceConflict/);
+  assert.match(html, /切换记忆库目录后将自动读取目标库自身默认人设/);
   assert.match(html, /仅未打开文件夹的对话使用全局默认人设/);
+});
+
+test("0.7 二轮复审回归（R4/R5）：切库只读与可写均保目标库默认卡、同库只读禁改默认卡、冲突漂移 C→D 与复核结案", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-recheck-ag-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const envA = {
+    PLUGIN_DATA: path.join(base, "pd-a"),
+    SHIORI_AG_CONFIG: path.join(base, "conf-a.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "state-a"),
+  };
+  const envB = {
+    PLUGIN_DATA: path.join(base, "pd-b"),
+    SHIORI_AG_CONFIG: path.join(base, "conf-b.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "state-b"),
+  };
+  const libA = path.join(base, "lib-a");
+  const libB = path.join(base, "lib-b");
+
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const { createBindingStore } = await import("../../src/storage/binding-store.mjs");
+  const backendA = createAppBackend({ env: envA });
+  const backendB = createAppBackend({ env: envB });
+  await backendA.handleAction("initLibrary", { dataRoot: libA, defaultPersona: "alpha", writeMode: "controlled" });
+  const initB = await backendB.handleAction("initLibrary", { dataRoot: libB, defaultPersona: "beta", writeMode: "controlled" });
+  const bStore = createBindingStore({ dataRoot: libB, libraryId: initB.snapshot.libraryId });
+
+  // R4a：从 A 切换到只读 B（携带旧表单 defaultPersona="alpha"）→ B 默认仍为 beta，快照显示 beta
+  const swRo = await backendA.handleAction("saveSettings", {
+    dataRoot: libB, writeMode: "read-only", defaultPersona: "alpha", l2Enabled: true, toolMode: "standard",
+  });
+  assert.equal((await bStore.getDefaults("antigravity")).globalDefault, "beta");
+  assert.equal(swRo.snapshot.settings.defaultPersona, "beta");
+
+  // R4b：停留在只读 B 上显式改默认卡 → 拒绝 READ_ONLY
+  await assert.rejects(
+    backendA.handleAction("saveSettings", { writeMode: "read-only", defaultPersona: "alpha" }),
+    { code: "READ_ONLY" },
+  );
+  assert.equal((await bStore.getDefaults("antigravity")).globalDefault, "beta");
+
+  // R4c：切回 A 再以 controlled 切到 B（携带旧表单 defaultPersona="alpha"）→ 仍不改写 B 默认卡
+  await backendA.handleAction("saveSettings", { dataRoot: libA, writeMode: "controlled" });
+  const swCtrl = await backendA.handleAction("saveSettings", {
+    dataRoot: libB, writeMode: "controlled", defaultPersona: "alpha",
+  });
+  assert.equal((await bStore.getDefaults("antigravity")).globalDefault, "beta");
+  assert.equal(swCtrl.snapshot.settings.defaultPersona, "beta");
+
+  // R4d：在可写 B 上把默认卡改成不存在的卡 → 拒绝 NOT_FOUND
+  await assert.rejects(
+    backendA.handleAction("saveSettings", { defaultPersona: "ghost" }),
+    { code: "NOT_FOUND" },
+  );
+  assert.equal((await bStore.getDefaults("antigravity")).globalDefault, "beta");
+
+  // R5：冲突后写入 C，再写入 D；拿旧版与 C 版本均被拒，刷新拿 D 后手工合并结案且保留原始审计
+  const { createConflictStore } = await import("../../src/storage/conflict-store.mjs");
+  const allow = () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true });
+  const csB = createConflictStore({ dataRoot: libB, authorize: allow, verifyAdmin: allow });
+  const coreA = (await backendB.handleAction("saveCore", { scopeId: "beta", content: "A" })).snapshot.core;
+  const cand = await csB.recordCandidate({
+    scopeId: "beta", operationId: "r5-cand", actor: "dsh",
+    kind: "core", target: "core", base: "init", current: "A", proposed: "B",
+    currentRevision: coreA.revision, reason: "concurrent",
+  });
+  await backendB.handleAction("saveCore", { scopeId: "beta", content: "C", expectedRevision: coreA.revision });
+  const snapC = await backendB.handleAction("getSnapshot", { scopeId: "beta" });
+  const cfC = snapC.conflicts.find((c) => c.id === cand.candidateId);
+  assert.equal(cfC.current, "C");
+  assert.equal(cfC.changedSinceConflict, true);
+  assert.equal(cfC.originalCurrent, "A");
+
+  // 再写入 D → 拿 C 的修订确认必须继续被拒
+  await backendB.handleAction("saveCore", { scopeId: "beta", content: "D", expectedRevision: cfC.currentRevision });
+  await assert.rejects(
+    backendB.handleAction("resolveConflict", {
+      scopeId: "beta", candidateId: cand.candidateId, resolution: "keep-current", expectedRev: cfC.currentRevision,
+    }),
+    { code: "REVISION_CONFLICT" },
+  );
+
+  // 刷新拿 D 后手工合并结案，并确认原始审计字段 A 未丢失
+  const snapD = await backendB.handleAction("getSnapshot", { scopeId: "beta" });
+  const cfD = snapD.conflicts.find((c) => c.id === cand.candidateId);
+  assert.equal(cfD.current, "D");
+  const done = await backendB.handleAction("resolveConflict", {
+    scopeId: "beta", candidateId: cand.candidateId, resolution: "manual-merge",
+    expectedRev: cfD.currentRevision, manualBody: "D+B-merged",
+  });
+  assert.equal(done.snapshot.core.body, "D+B-merged");
+  const audit = await csB.readCandidateDetail({ scopeId: "beta", candidateId: cand.candidateId, access: allow() });
+  assert.equal(audit.current, "A");
+  assert.equal(audit.currentRevision, coreA.revision);
 });

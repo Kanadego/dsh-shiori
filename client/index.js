@@ -12056,18 +12056,8 @@ window.__ModuleLoader__.load({
         if (!g || !canAdmin() || g.workspace === "全部公开") return;
         var next = g.status === "active" ? "revoked" : "active";
         var hostKey = v07HostKey(g.host);
-        var payload;
-        if (hostKey === "antigravity" && next === "revoked") {
-          var dshGrant = (persona.grants || []).find(function (x) { return v07HostKey(x.host) === "dsh" && x.status === "active"; });
-          payload = dshGrant
-            ? { action: "toggle-grant", personaId: String(persona.id), granted: true, hosts: ["dsh"] }
-            : { action: "toggle-grant", personaId: String(persona.id), granted: false };
-        } else if (hostKey === "antigravity" && next === "active") {
-          payload = { action: "toggle-grant", personaId: String(persona.id), granted: true, hosts: ["dsh", "antigravity"] };
-        } else {
-          payload = { action: "toggle-grant", personaId: String(persona.id), granted: next === "active" };
-          if (hostKey) payload.hosts = [hostKey];
-        }
+        var payload = { action: "toggle-grant", personaId: String(persona.id), granted: next === "active" };
+        if (hostKey) payload.hosts = [hostKey];
         if (typeof g.workspace === "string" && g.workspace.length > 0 && g.workspace !== "all" && g.workspace !== "全部公开" && g.workspace !== "全部工作区" && g.workspace !== "默认全部") {
           payload.workspaces = [g.workspace];
         }
@@ -12101,7 +12091,7 @@ window.__ModuleLoader__.load({
           if (resShare.ok && resShare.value && resShare.value.overview && Array.isArray(resShare.value.overview.personas)) lastOverview = resShare.value.overview;
         }
         for (var uiIdx = 0; uiIdx < unsharedIds.length; uiIdx++) {
-          var resLimit = await callV07("updateSharingAccess", { action: "toggle-grant", personaId: unsharedIds[uiIdx], granted: true, hosts: ["dsh"] });
+          var resLimit = await callV07("updateSharingAccess", { action: "toggle-grant", personaId: unsharedIds[uiIdx], granted: false, hosts: ["antigravity"] });
           if (!resLimit.ok) {
             toast("保存共享选择失败：" + (resLimit.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(resLimit.error)), "err");
             return;

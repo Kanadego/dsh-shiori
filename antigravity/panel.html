@@ -924,6 +924,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         proposed: propText,
         rejectBothResult: String(c.rejectBothResult !== undefined ? c.rejectBothResult : (c.base !== undefined ? c.base : curText)),
         currentRev: c.currentRevision !== undefined ? c.currentRevision : (c.currentRev !== undefined ? c.currentRev : (c.expectedRev !== undefined ? c.expectedRev : null)),
+        changedSinceConflict: Boolean(c.changedSinceConflict),
         highlightCurrent: String(c.highlightCurrent || ""),
         highlightProposed: String(c.highlightProposed || ""),
         highlightUnrelated: String(c.highlightUnrelated || "")
@@ -2679,6 +2680,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           pill("另一端：" + cur.sourceB, "gold"),
           el("small", {}, cur.summary)
         ),
+        cur.changedSinceConflict
+          ? el("div", { className: "si-banner warn" },
+              el("span", {}, "该条目在冲突产生后已有新写入，下方「目前保存的内容」展示的是当前最新正文，请核对后再确认处理。")
+            )
+          : null,
         el("div", { className: "si-diff-grid" },
           el("div", { className: "si-diff-col" },
             el("div", { className: "si-diff-head" }, el("span", {}, "目前保存的内容"), el("small", {}, cur.sourceA)),
@@ -3170,6 +3176,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       { id: "lite", title: "精简模式（lite）", desc: "仅保留基础读取与检索，节省对话工具开销" }
     ];
 
+    var nextRootTrim = String(sf.dataRoot || "").trim();
+    var origRootTrim = String(snap.dataRoot || "").trim();
+    var rootSwitching = nextRootTrim.length > 0 && nextRootTrim.toLowerCase() !== origRootTrim.toLowerCase();
+    var defaultDisabled = rootSwitching || sf.writeMode === "read-only";
+
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
         el("h2", {}, "设置"),
@@ -3183,7 +3194,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             type: "text",
             className: "mono",
             value: sf.dataRoot,
-            onInput: function (e) { sf.dataRoot = e.target.value; }
+            onInput: function (e) { sf.dataRoot = e.target.value; render(); }
           }),
           el("small", {}, snap.configPath ? "本地配置文件：" + snap.configPath : "切换目录后如遇 0.6 旧库，系统会自动引导安全复制升级。")
         ),
@@ -3203,6 +3214,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             snap.personas.length > 0
               ? el("select", {
                   value: sf.defaultPersona,
+                  disabled: defaultDisabled,
                   onChange: function (e) { sf.defaultPersona = e.target.value; }
                 },
                   el("option", { value: "", selected: !sf.defaultPersona }, "无（空白）"),
@@ -3210,7 +3222,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                     return el("option", { value: p.id, selected: p.id === sf.defaultPersona }, p.name);
                   })
                 )
-              : el("input", { type: "text", value: sf.defaultPersona, onInput: function (e) { sf.defaultPersona = e.target.value; } })
+              : el("input", { type: "text", value: sf.defaultPersona, disabled: defaultDisabled, onInput: function (e) { sf.defaultPersona = e.target.value; } }),
+            rootSwitching
+              ? el("small", {}, "切换记忆库目录后将自动读取目标库自身默认人设，不会改写目标库。")
+              : (sf.writeMode === "read-only" ? el("small", {}, "仅只读模式下不可修改目标库的默认人设。") : null)
           )
         ),
         el("label", { className: "si-check-row" },
@@ -3239,14 +3254,22 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           el("small", {}, "库标识：" + (snap.libraryId || "未分配") + (snap.libraryKind ? " · 格式：" + snap.libraryKind : "")),
           btn(state.busy ? "正在保存…" : "保存设置", function () {
             runAction("正在保存设置…", async function () {
-              var res = await rpc("saveSettings", {
-                dataRoot: String(sf.dataRoot || "").trim(),
+              var nextRoot = String(sf.dataRoot || "").trim();
+              var origRoot = String(snap.dataRoot || "").trim();
+              var isSwitchingRoot = nextRoot.length > 0 && nextRoot.toLowerCase() !== origRoot.toLowerCase();
+              var payload = {
+                dataRoot: nextRoot,
                 writeMode: sf.writeMode,
                 toolMode: sf.toolMode,
-                l2Enabled: Boolean(sf.l2Enabled),
-                defaultPersona: String(sf.defaultPersona || "").trim() || null
-              });
-              await applyMutateResult(res, "设置已保存并立即生效");
+                l2Enabled: Boolean(sf.l2Enabled)
+              };
+              var nextDef = String(sf.defaultPersona || "").trim() || null;
+              var origDef = String((snap.settings && snap.settings.defaultPersona) || "").trim() || null;
+              if (!isSwitchingRoot && sf.writeMode !== "read-only" && nextDef !== origDef) {
+                payload.defaultPersona = nextDef;
+              }
+              var res = await rpc("saveSettings", payload);
+              await applyMutateResult(res, isSwitchingRoot ? "已切换到目标记忆库并读取其默认设置" : "设置已保存并立即生效");
             });
           }, "si-btn primary", { disabled: state.busy })
         )

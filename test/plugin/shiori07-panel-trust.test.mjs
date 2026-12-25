@@ -1434,7 +1434,7 @@ test("0.7 审查修复回归：DSH 冲突裁决重读真实目标（stale/超限
 
     // 仅关闭 dsh 宿主（不传 workspaces）→ 保留 workspaces 白名单与 revokedWorkspaces
     await controller.management.updateSharingAccess(rpcCtx, {
-      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"],
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["dsh"],
     });
     const afterHostSwitch = await libStore.getGrant("alpha");
     assert.deepEqual(afterHostSwitch.hosts, ["antigravity"]);
@@ -1563,5 +1563,160 @@ test("0.7 生产入口回归：默认 DSH 后台任务租约互斥防双跑与�
     assert.equal(afterLease?.status, "released");
   } finally {
     await ctrlA.stop();
+  }
+});
+
+test("0.7 二轮复审回归（R1/R2/R3/R6）：向导保限制、三态宿主开关、管理员建卡与冲突漂移再确认", async (t) => {
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-recheck-dsh-"));
+  t.after(() => rm(roots, RM_OPTS));
+  const dataRoot = path.join(roots, "data");
+  const stateRoot = path.join(roots, "state");
+  const wsA = path.join(roots, "ws-a");
+  const wsASub = path.join(wsA, "secret-sub");
+  const wsB = path.join(roots, "ws-b");
+  await mkdir(wsASub, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const controller = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await controller.start();
+  await mkdir(path.join(dataRoot, "persona"), { recursive: true });
+  await mkdir(path.join(dataRoot, "scopes", "alpha", "topics"), { recursive: true });
+  await writeFile(path.join(dataRoot, "persona", "alpha.md"), "# alpha\n", "utf8");
+  await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "A", "utf8");
+
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const libId = await computeLibraryId(dataRoot);
+  const bStore = createBindingStore({ libraryId: libId, dataRoot });
+  const cStore = createConflictStore({
+    dataRoot,
+    authorize: () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true }),
+    verifyAdmin: () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true }),
+  });
+
+  // R1：白名单 A + 撤销 B 与 A/secret-sub，反复保存向导与取消/重勾均保留限制
+  await bStore.setGrant({ personaId: "alpha", granted: true, hosts: ["dsh", "antigravity"], workspaces: [wsA] });
+  await bStore.revokeGrant({ personaId: "alpha", workspacePath: wsB });
+  await bStore.revokeGrant({ personaId: "alpha", workspacePath: wsASub });
+  const beforeR1 = await bStore.getGrant("alpha");
+  const ownerCtx = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-recheck", header: {} } };
+  try {
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "onboarding-share", personaIds: ["alpha"], hosts: ["dsh", "antigravity"],
+    });
+    const afterWizard = await bStore.getGrant("alpha");
+    assert.deepEqual(afterWizard.workspaces, beforeR1.workspaces);
+    assert.deepEqual(afterWizard.revokedWorkspaces, beforeR1.revokedWorkspaces);
+
+    // 取消 AG 勾选再重勾，仍保留白名单与撤销子目录
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["antigravity"],
+    });
+    assert.deepEqual((await bStore.getGrant("alpha")).hosts, ["dsh"]);
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "onboarding-share", personaIds: ["alpha"], hosts: ["dsh", "antigravity"],
+    });
+    const afterReShare = await bStore.getGrant("alpha");
+    assert.deepEqual(afterReShare.hosts, ["antigravity", "dsh"]);
+    assert.deepEqual(afterReShare.workspaces, beforeR1.workspaces);
+    assert.deepEqual(afterReShare.revokedWorkspaces, beforeR1.revokedWorkspaces);
+
+    // R2：从双开、仅 DSH、仅 AG 三种状态切单端，绝不误伤或误恢复另一端
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["dsh"],
+    });
+    assert.deepEqual((await bStore.getGrant("alpha")).hosts, ["antigravity"]);
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["dsh"],
+    });
+    assert.deepEqual((await bStore.getGrant("alpha")).hosts, ["antigravity", "dsh"]);
+
+    await bStore.setGrant({ personaId: "onlydsh", granted: true, hosts: ["dsh"], workspaces: null });
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "onlydsh", granted: false, hosts: ["dsh"],
+    });
+    assert.equal((await bStore.getGrant("onlydsh")).granted, false);
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "onlydsh", granted: true, hosts: ["dsh"],
+    });
+    assert.deepEqual((await bStore.getGrant("onlydsh")).hosts, ["dsh"]);
+
+    await bStore.setGrant({ personaId: "onlyag", granted: true, hosts: ["antigravity"], workspaces: null });
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "onlyag", granted: false, hosts: ["antigravity"],
+    });
+    assert.equal((await bStore.getGrant("onlyag")).granted, false);
+    await controller.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "onlyag", granted: true, hosts: ["antigravity"],
+    });
+    assert.deepEqual((await bStore.getGrant("onlyag")).hosts, ["antigravity"]);
+
+    // R3：共享库管理员新建与复制人设卡（默认仅 DSH），非 owner / 超限均拒绝且无残留
+    await controller.management.executeTool(ownerCtx, {
+      name: "soul_update", args: { content: "new-persona", expectedRevision: null }, createCard: "newcard",
+    });
+    assert.deepEqual((await bStore.getGrant("newcard"))?.hosts, ["dsh"]);
+    await controller.management.executeTool(ownerCtx, {
+      name: "soul_update", args: { content: "copied-persona", expectedRevision: null }, createCard: "copycard",
+    });
+    assert.deepEqual((await bStore.getGrant("copycard"))?.hosts, ["dsh"]);
+
+    const nonOwner = { source: "panel-rpc", session: { id: "s-visitor", header: {} } };
+    await expectRejectCode(controller.management.executeTool(nonOwner, {
+      name: "soul_update", args: { content: "nope", expectedRevision: null }, createCard: "badowner",
+    }), "UNAUTHORIZED");
+    assert.equal(await bStore.getGrant("badowner"), null);
+
+    await expectRejectCode(controller.management.executeTool(ownerCtx, {
+      name: "soul_update", args: { content: "x".repeat(13000), expectedRevision: null }, createCard: "toobig",
+    }), "INVALID_INPUT");
+    assert.equal(await bStore.getGrant("toobig"), null);
+
+    // R6：冲突产生后写入 C，旧版被拒；再写入 D，拿着 C 的确认也必须被拒；刷新拿 D 后可手工合并结案且保留原始审计
+    const coreRevA = createHash("sha256").update("A", "utf8").digest("hex");
+    const cand = await cStore.recordCandidate({
+      scopeId: "alpha", operationId: "r6-cand", actor: "dsh",
+      kind: "core", target: "core", base: "base", current: "A", proposed: "B",
+      currentRevision: coreRevA, reason: "concurrent",
+    });
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "C", "utf8");
+    const r1 = await controller.management.resolveConflict(ownerCtx, {
+      scopeId: "alpha", candidateId: cand.candidateId, resolution: "accept-proposed",
+      expectedRev: coreRevA, operationId: "r6-try-1",
+    });
+    assert.equal(r1.status, "stale");
+    assert.equal(r1.latestCandidate.current, "C");
+
+    // 确认 C 之前磁盘又写入 D → 必须继续拒绝，不覆盖 D
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "D", "utf8");
+    const r2 = await controller.management.resolveConflict(ownerCtx, {
+      scopeId: "alpha", candidateId: cand.candidateId, resolution: "manual-merge",
+      expectedRev: r1.latestCandidate.currentRev, manualBody: "C+B", operationId: "r6-try-2",
+    });
+    assert.equal(r2.status, "stale");
+    assert.equal(r2.latestCandidate.current, "D");
+    assert.equal(await readFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "utf8"), "D");
+
+    // 刷新拿 D 后手工合并结案，磁盘更新且原始冲突快照 A 仍保留用于审计
+    const r3 = await controller.management.resolveConflict(ownerCtx, {
+      scopeId: "alpha", candidateId: cand.candidateId, resolution: "manual-merge",
+      expectedRev: r2.latestCandidate.currentRev, manualBody: "D+B", operationId: "r6-try-3",
+    });
+    assert.equal(r3.status, "resolved");
+    assert.equal(await readFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "utf8"), "D+B");
+    const auditDetail = await cStore.readCandidateDetail({
+      scopeId: "alpha", candidateId: cand.candidateId,
+      access: { trustedAdmin: true, isAdmin: true, admin: true },
+    });
+    assert.equal(auditDetail.current, "A");
+    assert.equal(auditDetail.currentRevision, coreRevA);
+  } finally {
+    await controller.stop();
   }
 });

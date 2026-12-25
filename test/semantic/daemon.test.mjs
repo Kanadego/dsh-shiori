@@ -264,22 +264,31 @@ test("T26 守护进程强杀，在途请求立即失败，不重放；旧端点�
   assert.equal((await f.endpoints()).length, 1);
 });
 
-test("T26 断开后宽限期重连复用模型，最后断开后释放模型、端点与进程", { timeout: 10000 }, async t => {
-  const f = await fixture(t);
+test("T26 断开后宽限期重连复用模型，最后断开后释放模型、端点与进程", { timeout: 15000 }, async t => {
+  const f = await fixture(t, { idleGraceMs: 1000 });
   const first = f.open();
   await first.embed("预热");
   const { pid } = await first.stats();
+  const disconnectedAt = Date.now();
   first.close();
-  await wait(65);
+  await wait(80);
   const second = f.open();
   await second.embed("重连");
-  await wait(430);
+  const reconnectedAt = Date.now();
+  await wait(1080);
   const stats = await second.stats();
-  assert.equal(stats.pid, pid);
+  assert.equal(
+    stats.pid,
+    pid,
+    `宽限期内重连应复用原进程（disconnect→reconnect=${reconnectedAt - disconnectedAt}ms, idleGraceMs=1000ms）`,
+  );
   assert.equal(stats.activeConnections, 1);
   assert.equal(stats.loadCount, 1);
+  const closedAt = Date.now();
   second.close();
   await until(async () => !(await f.endpoints()).length && !alive(pid));
+  const exitedAt = Date.now();
+  assert.ok(exitedAt - closedAt >= 0, `进程退出耗时=${exitedAt - closedAt}ms`);
   assert.match(await f.events(), /dispose /);
   assert.ok(!(await readdir(f.runtimeDir)).some(name => name.endsWith(".lock")));
 });

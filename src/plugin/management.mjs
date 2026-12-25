@@ -1128,9 +1128,14 @@ export function createManagement(deps) {
             };
           })();
       const live = await scopeFromTrustedContext(trustedContext, execToolAccess);
-      if (payload.createCard !== undefined && (payload.cardRef !== undefined || payload.name !== "soul_update"
-          || payload.args?.expectedRevision !== null))
-        fail("INVALID_INPUT", "新建人设卡需要独立提交并校验不存在");
+      if (payload.createCard !== undefined) {
+        if (trustedContext?.source !== "panel-rpc" || trustedContext?.principal?.kind !== "owner" || trustedContext?.principal?.verified === false) {
+          fail("UNAUTHORIZED", "新建人设卡仅允许可信管理员面板操作");
+        }
+        if (payload.cardRef !== undefined || payload.name !== "soul_update" || payload.args?.expectedRevision !== null) {
+          fail("INVALID_INPUT", "新建人设卡需要独立提交并校验不存在");
+        }
+      }
       if (payload.cardRef && payload.name === "spark_forget" &&
           (payload.args?.mode !== "archive" || payload.args?.expectedRevision == null))
         fail("INVALID_INPUT","归档需提供当前卡片版本");
@@ -1141,6 +1146,12 @@ export function createManagement(deps) {
         fail("INVALID_INPUT", "保存人设需要原版本");
       const scope = await resolveCard(live, trustedContext, payload.cardRef, payload.createCard);
       if (graphWrite && scope.scopeId !== live.scopeId) fail("UNAUTHORIZED","预览人设的闪回只读");
+      if (payload.createCard !== undefined) {
+        const actorId = typeof trustedContext?.principal?.id === "string" && trustedContext.principal.id.length > 0
+          ? `dsh-owner:${trustedContext.principal.id}`
+          : "dsh-owner:local";
+        return executeToolForScope(scope, payload.name, payload.args ?? {}, { createCard: true, actorId });
+      }
       return executeToolForScope(scope, payload.name, payload.args ?? {});
     },
 

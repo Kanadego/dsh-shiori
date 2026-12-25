@@ -992,6 +992,19 @@ export function createConflictStore(options = {}) {
     if (input.latestRevision !== undefined) {
       latestRevisionInput = optionalString(input.latestRevision, 'latestRevision');
     }
+    let reviewedRevisionInput;
+    let reviewedCurrentInput;
+    const hasReviewed = input.reviewedRevision !== undefined || input.reviewedCurrent !== undefined;
+    if (hasReviewed) {
+      reviewedRevisionInput = optionalString(input.reviewedRevision, 'reviewedRevision');
+      if (reviewedRevisionInput === null || reviewedRevisionInput === undefined) {
+        throw invalidInput('reviewedRevision 必须是非空字符串');
+      }
+      if (typeof input.reviewedCurrent !== 'string') {
+        throw invalidInput('reviewedCurrent 必须是字符串');
+      }
+      reviewedCurrentInput = input.reviewedCurrent;
+    }
     const maxChars = input.maxChars === undefined || input.maxChars === null ? null : input.maxChars;
     if (maxChars !== null && (!Number.isSafeInteger(maxChars) || maxChars <= 0)) {
       throw invalidInput('maxChars 必须是正整数或 null');
@@ -1030,6 +1043,7 @@ export function createConflictStore(options = {}) {
         manualBody,
         latestCurrent,
         latestRevision,
+        ...(hasReviewed ? { reviewedRevision: reviewedRevisionInput, reviewedCurrent: reviewedCurrentInput } : {}),
         maxChars,
         actor,
       });
@@ -1039,25 +1053,6 @@ export function createConflictStore(options = {}) {
       if (candidate.status === 'resolved') {
         throw invalidState(`候选 "${candidateId}" 已裁决（resolved），拒绝重复裁决`, {
           scopeId, candidateId, status: candidate.status, reason: 'candidate-already-resolved',
-        });
-      }
-
-      let mergedResult;
-      try {
-        mergedResult = resolveConflict({
-          kind: candidate.kind,
-          base: candidate.base,
-          current: candidate.current,
-          proposed: candidate.proposed,
-          latestCurrent,
-          maxChars,
-          resolution,
-          ...(resolution === 'manual' ? { manualBody } : {}),
-        });
-      } catch (err) {
-        if (err instanceof StorageError) throw err;
-        throw new StorageError('INVALID_INPUT', `冲突裁决输入被核心拒绝: ${err?.message ?? String(err)}`, {
-          scopeId, candidateId, resolution, reason: 'core-validation-failed', coreCode: err?.code ?? null,
         });
       }
 
@@ -1071,6 +1066,42 @@ export function createConflictStore(options = {}) {
         operationId,
         actor,
       };
+
+      // 显式复核新版本：若磁盘在用户复核之后又发生新写入（如 C → D），必须拒绝并保持待裁决。
+      if (hasReviewed && (latestRevision !== reviewedRevisionInput || latestCurrent !== reviewedCurrentInput)) {
+        return {
+          status: 'stale',
+          reason: 'changed-since-review',
+          merged: null,
+          resolved: false,
+          unfreeze: false,
+          freezeRecommended: candidate.kind === 'persona',
+          ...common,
+          candidateStatus: candidate.status,
+          frozen: frozenNow,
+        };
+      }
+
+      let mergedResult;
+      try {
+        mergedResult = resolveConflict({
+          kind: candidate.kind,
+          base: candidate.base,
+          // 保留 candidate.current / candidate.currentRevision 用于审计，
+          // 仅在用户显式复核并确认最新磁盘版本且磁盘未再变更时，以复核正文作为本次裁决基准。
+          current: hasReviewed ? reviewedCurrentInput : candidate.current,
+          proposed: candidate.proposed,
+          latestCurrent,
+          maxChars,
+          resolution,
+          ...(resolution === 'manual' ? { manualBody } : {}),
+        });
+      } catch (err) {
+        if (err instanceof StorageError) throw err;
+        throw new StorageError('INVALID_INPUT', `冲突裁决输入被核心拒绝: ${err?.message ?? String(err)}`, {
+          scopeId, candidateId, resolution, reason: 'core-validation-failed', coreCode: err?.code ?? null,
+        });
+      }
 
       // stale / budget-exceeded：不落盘、不解冻、不写审计、不登记 operationId。
       if (mergedResult.status === 'stale' || mergedResult.status === 'budget-exceeded') {
@@ -1159,6 +1190,9 @@ export function createConflictStore(options = {}) {
       candidate.resultRevision = resultRevision;
       candidate.resolvedBody = mergedResult.merged;
       candidate.resolutionOperationId = operationId;
+      if (hasReviewed) {
+        candidate.reviewedRevision = reviewedRevisionInput;
+      }
 
       const personaFrozenBefore = candidate.kind === 'persona' && state.freeze.frozen === true && state.freeze.candidateId === candidateId;
       if (personaFrozenBefore) {
@@ -1180,6 +1214,10 @@ export function createConflictStore(options = {}) {
         scopeId,
         kind: candidate.kind,
         target: candidate.target,
+        ...(hasReviewed ? {
+          originalCurrentRevision: candidate.currentRevision ?? null,
+          reviewedRevision: reviewedRevisionInput,
+        } : {}),
       };
       state.resolutionHistory.push(historyEntry);
 

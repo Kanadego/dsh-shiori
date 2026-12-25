@@ -785,7 +785,7 @@ test("共享与授权：首次接入勾选弹窗、共享说明、按文件夹�
   await tap(panel, "#btnSaveWizard");
   assert.ok(!panel.find(".si-dialog"));
   const wizUnshareCall = requests.filter(r => r.method === "updateSharingAccess").at(-1);
-  assert.deepEqual(wizUnshareCall.payload, { action: "toggle-grant", personaId: "amber", granted: true, hosts: ["dsh"] });
+  assert.deepEqual(wizUnshareCall.payload, { action: "toggle-grant", personaId: "amber", granted: false, hosts: ["antigravity"] });
   assert.match(textOf(panel), /已保存共享选择/);
   assert.match(panel.textOf("[data-toggle-grant=\"amber:1\"]"), /重新允许/);
   const amberRows = panel.findAll("tr").map(r => panel.textOfEl(r));

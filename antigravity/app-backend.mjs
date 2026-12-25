@@ -314,7 +314,45 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }));
   }
 
-  async function readConflictsReadOnly(dataRoot, primaryScopeId, personaIds) {
+  async function readLiveTargetReadOnly(dataRoot, reader, scopeId, kind, target) {
+    try {
+      if (kind === "persona") {
+        const p = await reader.readPersona(scopeId);
+        return {
+          exists: p.revision !== null,
+          body: p.text ?? "",
+          revision: p.revision ?? null,
+        };
+      }
+      if (kind === "core") {
+        const coreView = await reader.readCoreView(scopeId);
+        const rev = extractComparableRevision(coreView.revision ?? null);
+        return {
+          exists: rev !== null,
+          body: coreView.body ?? "",
+          revision: rev,
+        };
+      }
+      if (kind === "topic") {
+        const topicKey = typeof target === "string" && target.startsWith("topic:")
+          ? target.slice(6)
+          : String(target || "");
+        if (!topicKey) return null;
+        const existing = await readExistingTopicRaw(dataRoot, scopeId, topicKey);
+        if (!existing) return { exists: false, body: "", revision: null };
+        return {
+          exists: true,
+          body: existing.parsed.body ?? "",
+          revision: existing.revision ?? null,
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async function readConflictsReadOnly(dataRoot, primaryScopeId, personaIds, reader = null) {
     const conflictsRoot = path.join(dataRoot, ".shiori-conflicts");
     if (!existsSync(conflictsRoot)) return { conflicts: [], frozenByPersona: new Map() };
 
@@ -351,6 +389,21 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       for (const summary of Array.isArray(summaries) ? summaries : []) {
         try {
           const detail = await store.readCandidateDetail({ scopeId: sid, candidateId: summary.candidateId, access });
+          let currentBody = detail.current ?? "";
+          let currentRevision = detail.currentRevision ?? null;
+          let changedSinceConflict = false;
+          if (detail.status !== "resolved" && reader !== null) {
+            const live = await readLiveTargetReadOnly(dataRoot, reader, detail.scopeId, detail.kind, detail.target);
+            if (live && live.exists) {
+              const origComp = extractComparableRevision(detail.currentRevision ?? null);
+              const liveComp = extractComparableRevision(live.revision ?? null);
+              if (liveComp !== origComp) {
+                currentBody = live.body;
+                currentRevision = live.revision;
+                changedSinceConflict = true;
+              }
+            }
+          }
           conflicts.push({
             id: detail.candidateId,
             kind: detail.kind,
@@ -359,9 +412,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
             status: detail.status,
             reason: detail.reason ?? "",
             base: detail.base ?? "",
-            current: detail.current ?? "",
+            current: currentBody,
             proposed: detail.proposed ?? "",
-            currentRevision: detail.currentRevision ?? null,
+            currentRevision,
+            originalCurrent: detail.current ?? "",
+            originalCurrentRevision: detail.currentRevision ?? null,
+            changedSinceConflict,
             createdAt: detail.createdAt ?? null,
           });
         } catch {
@@ -735,7 +791,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         ?? "amber";
     }
 
-    const { conflicts, frozenByPersona } = await readConflictsReadOnly(dataRoot, scopeId, personaIds);
+    const { conflicts, frozenByPersona } = await readConflictsReadOnly(dataRoot, scopeId, personaIds, reader);
 
     const personas = [];
     for (const id of personaIds) {
@@ -1743,6 +1799,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }
 
       // 2) 校验调用方核对时的版本是否仍与真实磁盘版本一致
+      const originalComparable = extractComparableRevision(detail.currentRevision ?? null);
+      const driftedSinceConflict = live.comparableRevision !== originalComparable;
       if (payload.expectedRev !== undefined) {
         const expectedComparable = extractComparableRevision(payload.expectedRev);
         if (live.comparableRevision !== expectedComparable) {
@@ -1752,6 +1810,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
             { currentRevision: live.revision, latestCurrent: live.body },
           );
         }
+      } else if (driftedSinceConflict) {
+        throw makeAppError(
+          "REVISION_CONFLICT",
+          "内容在冲突记录之后已有新写入，请刷新并携带最新修订号确认后再裁决。",
+          { currentRevision: live.revision, latestCurrent: live.body },
+        );
       }
 
       const operationId = nonEmptyString(payload.operationId) ?? nextOpId("ag-conflict-resolve");
@@ -1835,6 +1899,10 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
         latestCurrent: live.body,
         latestRevision: live.comparableRevision,
+        ...(driftedSinceConflict && live.comparableRevision !== null ? {
+          reviewedRevision: live.comparableRevision,
+          reviewedCurrent: live.body,
+        } : {}),
         ...(live.maxChars !== null ? { maxChars: live.maxChars } : {}),
         ...(applyWrite ? { applyWrite } : {}),
         operationId,
@@ -2027,6 +2095,14 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const effectiveSettings = currentRuntimeSettings();
     const targetRoot = patch.dataRoot ?? effectiveSettings.dataRoot;
     const targetWriteMode = patch.writeMode ?? normalizeWriteModeFlag(effectiveSettings);
+    const samePath = (a, b) => {
+      if (!a || !b) return false;
+      const ra = path.resolve(a);
+      const rb = path.resolve(b);
+      return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+    };
+    const rootChanged = patch.dataRoot !== undefined && !samePath(effectiveSettings.dataRoot, patch.dataRoot);
+
     let inspectedTarget = null;
     if (targetRoot) {
       const { inspectLibrary, UPGRADE_REQUIRED_CODE } = await loadMod("src/storage/version-guard.mjs");
@@ -2044,10 +2120,77 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }
     }
 
+    // R4 保护：
+    // 1) 切换记忆库目录（rootChanged）时，绝不把旧库表单里的 defaultPersona 写入目标库，
+    //    改为只读读取目标库自身的 antigravity globalDefault 供本端配置与面板展示；
+    // 2) 未切换目录时，仅当用户实际修改了 defaultPersona 才同步目标库：
+    //    - 目标为只读模式时拒绝改写目标库默认卡；
+    //    - 非空默认卡必须实际存在于目标库人设清单中；
+    //    - 仅调整 writeMode/toolMode/l2Enabled 且 defaultPersona 未变时不触碰目标库磁盘。
+    if (rootChanged) {
+      let targetGlobalDefault = null;
+      if (inspectedTarget?.kind === "v07") {
+        const [{ computeLibraryId }, { createBindingStore }] = await Promise.all([
+          loadMod("src/host/dsh-access.mjs"),
+          loadMod("src/storage/binding-store.mjs"),
+        ]);
+        try {
+          const libId = await computeLibraryId(inspectedTarget.root);
+          if (libId) {
+            const store = createBindingStore({ libraryId: libId, dataRoot: inspectedTarget.root });
+            const defs = await store.getDefaults("antigravity");
+            targetGlobalDefault = defs?.globalDefault ?? null;
+          }
+        } catch {
+          targetGlobalDefault = null;
+        }
+      }
+      patch.defaultPersona = targetGlobalDefault;
+      if (!changedKeys.includes("defaultPersona")) changedKeys.push("defaultPersona");
+      const saved = await writeConfigFile(patch);
+      await triggerReload(changedKeys);
+      return { ok: true, snapshot: await getSnapshot({ scopeId: saved.defaultPersona ?? undefined }) };
+    }
+
+    let needSyncGlobalDefault = false;
+    if (patch.defaultPersona !== undefined && inspectedTarget?.kind === "v07") {
+      const [{ computeLibraryId }, { createBindingStore }] = await Promise.all([
+        loadMod("src/host/dsh-access.mjs"),
+        loadMod("src/storage/binding-store.mjs"),
+      ]);
+      const libId = await computeLibraryId(inspectedTarget.root);
+      let currentGlobalDefault = null;
+      if (libId) {
+        try {
+          const roStore = createBindingStore({ libraryId: libId, dataRoot: inspectedTarget.root });
+          currentGlobalDefault = (await roStore.getDefaults("antigravity"))?.globalDefault ?? null;
+        } catch {
+          currentGlobalDefault = null;
+        }
+      }
+      if (patch.defaultPersona !== currentGlobalDefault) {
+        if (targetWriteMode === "read-only") {
+          throw makeAppError(
+            "READ_ONLY",
+            "仅只读模式下不能修改记忆库的默认人设卡；请先切回受控双向写入后再调整默认人设。",
+          );
+        }
+        if (patch.defaultPersona !== null) {
+          const existingIds = await listPersonaIdsReadOnly(inspectedTarget.root);
+          if (!existingIds.includes(patch.defaultPersona)) {
+            throw makeAppError(
+              "NOT_FOUND",
+              `当前记忆库中不存在人设卡「${patch.defaultPersona}」，无法设为默认人设。`,
+            );
+          }
+        }
+        needSyncGlobalDefault = true;
+      }
+    }
+
     const saved = await writeConfigFile(patch);
 
-    // 统一默认人设单一真源：将设置页的 defaultPersona 同步写入 bindingStore 的 antigravity 全局默认
-    if (patch.defaultPersona !== undefined && inspectedTarget?.kind === "v07") {
+    if (needSyncGlobalDefault && inspectedTarget?.kind === "v07") {
       const [{ computeLibraryId }, { createBindingStore }] = await Promise.all([
         loadMod("src/host/dsh-access.mjs"),
         loadMod("src/storage/binding-store.mjs"),
