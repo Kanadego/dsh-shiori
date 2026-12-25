@@ -96,6 +96,24 @@ function normalizeWriteModeFlag(settings) {
   return WRITE_ON.has(raw) || WRITE_ON.has(flag) ? "controlled" : "read-only";
 }
 
+function extractComparableRevision(rev) {
+  if (rev === null || rev === undefined) return null;
+  if (typeof rev === "string" && rev.startsWith("shiori-r1.")) {
+    const [body, digest, excess] = rev.slice("shiori-r1.".length).split(".");
+    if (excess === undefined && body && HEX64.test(digest)) {
+      try {
+        const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+        if (parsed && typeof parsed === "object" && Object.hasOwn(parsed, "sourceRevision")) {
+          return parsed.sourceRevision ?? null;
+        }
+      } catch {
+        // 解析失败时按原串比较，避免误放行损坏 token
+      }
+    }
+  }
+  return rev;
+}
+
 export function createAppBackend({ env = process.env, onReload = null, now = () => new Date() } = {}) {
   // 维护一份可变 env 副本：当面板显式修改设置/初始化/升级时，清除旧的 env 覆盖，使新配置立刻生效。
   const runtimeEnv = { ...env };
@@ -120,6 +138,15 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
   function currentSuggestedDataRoot() {
     return resolveSuggestedDataRoot(runtimeEnv);
+  }
+
+  function assertPanelWriteAllowed() {
+    if (normalizeWriteModeFlag(currentRuntimeSettings()) === "read-only") {
+      throw makeAppError(
+        "READ_ONLY",
+        "当前处于仅只读模式，已禁止通过面板修改记忆库；如需编辑，请先在「设置」中切回受控双向写入。",
+      );
+    }
   }
 
   async function writeConfigFile(patch) {
@@ -359,6 +386,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           granted: false,
           hosts: [],
           workspaces: null,
+          revokedWorkspaces: [],
           epoch: 0,
         })),
       };
@@ -409,6 +437,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         granted: g?.granted === true,
         hosts: Array.isArray(g?.hosts) ? [...g.hosts] : [],
         workspaces: Array.isArray(g?.workspaces) ? [...g.workspaces] : null,
+        revokedWorkspaces: Array.isArray(g?.revokedWorkspaces) ? [...g.revokedWorkspaces] : [],
         epoch: Number.isSafeInteger(g?.epoch) ? g.epoch : 0,
       };
     });
@@ -535,6 +564,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     settings,
     cfg,
     defaultPersona,
+    legacyPersonas = [],
     coreCap,
     coreSoftAt,
     personaCap,
@@ -552,6 +582,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       configPath,
       libraryId: null,
       scopeId: defaultPersona,
+      legacyPersonas,
       settings: {
         dataRoot: dataRoot ?? "",
         writeMode,
@@ -651,9 +682,19 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     }
     const libraryKind = mapLibraryKind(inspected.kind);
     if (libraryKind !== "v07") {
+      const upgradeRequired = libraryKind === "legacy-0.6" || inspected.kind === "upgrade-incomplete";
+      let legacyPersonas = [];
+      if (upgradeRequired) {
+        try {
+          const scanned = await listPersonaIdsReadOnly(dataRoot);
+          legacyPersonas = scanned.filter((id) => id.toLowerCase() !== "global");
+        } catch {
+          legacyPersonas = [];
+        }
+      }
       return buildEmptySnapshot({
         needsInit: libraryKind === "empty" || libraryKind === "root-missing",
-        upgradeRequired: libraryKind === "legacy-0.6" || inspected.kind === "upgrade-incomplete",
+        upgradeRequired,
         libraryKind,
         dataRoot,
         suggestedDataRoot,
@@ -661,6 +702,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         settings,
         cfg,
         defaultPersona: fallbackPersona,
+        legacyPersonas,
         coreCap: coreHardCap,
         coreSoftAt,
         personaCap,
@@ -687,8 +729,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }
     }
     if (scopeId === null) {
-      scopeId = settings.defaultPersona
-        ?? sharing.globalDefault
+      scopeId = sharing.globalDefault
+        ?? settings.defaultPersona
         ?? personaIds[0]
         ?? "amber";
     }
@@ -753,7 +795,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const diagnostics = await readDiagnosticsReadOnly(dataRoot, settings.stateDir, scopeId, activeSparks, semanticOn);
 
     const activePersona = personas.find((p) => p.id === scopeId);
-    const defaultPersona = settings.defaultPersona ?? sharing.globalDefault ?? personaIds[0] ?? scopeId;
+    const defaultPersona = sharing.globalDefault ?? settings.defaultPersona ?? null;
 
     return {
       ok: true,
@@ -766,6 +808,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       configPath,
       libraryId,
       scopeId,
+      legacyPersonas: [],
       settings: {
         dataRoot,
         writeMode,
@@ -973,7 +1016,25 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
     const personaIds = await listPersonaIdsReadOnly(upgraded.targetRoot);
     const nonGlobalPersonas = personaIds.filter((id) => id.toLowerCase() !== "global");
-    const defaultPersona = nonGlobalPersonas[0] ?? "amber";
+
+    if (payload.sharedPersonas !== undefined && !Array.isArray(payload.sharedPersonas)) {
+      throw makeAppError("INVALID_INPUT", "sharedPersonas 必须是人设 ID 数组。");
+    }
+    const requestedShared = Array.isArray(payload.sharedPersonas)
+      ? payload.sharedPersonas.filter((id) => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
+      : [];
+    const sharedSet = new Set(requestedShared.filter((id) => nonGlobalPersonas.includes(id)));
+
+    const chosenDefault = nonEmptyString(payload.defaultPersona);
+    if (chosenDefault !== null) {
+      if (!nonGlobalPersonas.includes(chosenDefault)) {
+        throw makeAppError("INVALID_INPUT", `默认人设「${chosenDefault}」不存在于待升级的记忆库中。`);
+      }
+      if (!sharedSet.has(chosenDefault)) {
+        throw makeAppError("INVALID_INPUT", "默认人设必须先勾选共享给 Antigravity。");
+      }
+    }
+    const workspacesFilter = Array.isArray(payload.workspaces) ? payload.workspaces : null;
 
     if (nonGlobalPersonas.length > 0) {
       const libraryId = await computeLibraryId(upgraded.targetRoot);
@@ -985,19 +1046,32 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       const existingGrants = await bindingStore.listGrants();
       if (Object.keys(existingGrants).length === 0) {
         for (const pid of nonGlobalPersonas) {
-          await bindingStore.setGrant({
-            personaId: pid,
-            granted: true,
-            hosts: ["antigravity", "dsh"],
-            workspaces: null,
+          if (sharedSet.has(pid)) {
+            await bindingStore.setGrant({
+              personaId: pid,
+              granted: true,
+              hosts: ["antigravity", "dsh"],
+              workspaces: workspacesFilter,
+              actorId: "antigravity-panel",
+            });
+          } else {
+            // 未勾选共享给 Antigravity 的旧卡仅保留给 DSH 使用
+            await bindingStore.setGrant({
+              personaId: pid,
+              granted: true,
+              hosts: ["dsh"],
+              workspaces: null,
+              actorId: "antigravity-panel",
+            });
+          }
+        }
+        if (chosenDefault !== null) {
+          await bindingStore.setGlobalDefault({
+            host: "antigravity",
+            personaId: chosenDefault,
             actorId: "antigravity-panel",
           });
         }
-        await bindingStore.setGlobalDefault({
-          host: "antigravity",
-          personaId: defaultPersona,
-          actorId: "antigravity-panel",
-        });
       }
     }
 
@@ -1008,15 +1082,16 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     await writeConfigFile({
       dataRoot: upgraded.targetRoot,
       writeMode,
-      defaultPersona,
+      defaultPersona: chosenDefault,
     });
     await triggerReload(["dataRoot", "writeMode", "defaultPersona"]);
 
+    const viewScopeId = chosenDefault ?? nonGlobalPersonas[0] ?? "amber";
     return {
       ok: true,
       copiedFiles: upgraded.copiedFiles,
       targetRoot: upgraded.targetRoot,
-      snapshot: await getSnapshot({ scopeId: defaultPersona }),
+      snapshot: await getSnapshot({ scopeId: viewScopeId }),
     };
   }
 
@@ -1024,6 +1099,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 4 & 5: createPersona / savePersona
   // ------------------------------------------------------------------
   async function mutatePersona(payload = {}, { createOnly = false } = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const personaId = nonEmptyString(payload.personaId);
     if (!personaId) throw makeAppError("INVALID_INPUT", "人设 ID 不能为空。");
@@ -1032,7 +1108,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     }
 
     const [
-      { validatePersonaId, createBindingStore },
+      { validatePersonaId, createBindingStore, VALID_HOSTS },
       { createPersonaAdapter },
       { ensureGroupsFile },
       { atomicReplace },
@@ -1091,11 +1167,15 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           dataRoot: realRoot,
           nowIso: () => now().toISOString(),
         });
+        const requestedHosts = Array.isArray(payload.hosts)
+          ? payload.hosts.filter((h) => VALID_HOSTS.includes(h))
+          : [];
+        const grantHosts = requestedHosts.length > 0 ? requestedHosts : ["antigravity"];
         await bindingStore.setGrant({
           personaId,
           granted: true,
-          hosts: ["antigravity", "dsh"],
-          workspaces: null,
+          hosts: grantHosts,
+          workspaces: Array.isArray(payload.workspaces) ? payload.workspaces : null,
           actorId: "antigravity-panel",
         });
       }
@@ -1110,6 +1190,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 6: saveCore
   // ------------------------------------------------------------------
   async function saveCore(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     if (!scopeId) throw makeAppError("INVALID_INPUT", "缺少人设作用域 scopeId。");
@@ -1210,6 +1291,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 7: createTopic
   // ------------------------------------------------------------------
   async function createTopic(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const key = nonEmptyString(payload.key);
@@ -1222,7 +1304,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       throw makeAppError("INVALID_INPUT", "专题摘要不能超过 60 字且不能包含换行。");
     }
     const content = typeof payload.content === "string" ? payload.content : "";
-    const group = Array.isArray(payload.group) ? payload.group.filter((g) => typeof g === "string" && g.length > 0) : [];
+    const group = Array.isArray(payload.group)
+      ? [...new Set(payload.group.filter((g) => typeof g === "string" && g.trim().length > 0).map((g) => g.trim()))]
+      : [];
     const visibility = payload.visibility === "public" ? "public" : "private";
 
     const [{ validateScopeId, validateKey }, { ensureGroupsFile }] = await Promise.all([
@@ -1263,6 +1347,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 8: saveTopic
   // ------------------------------------------------------------------
   async function saveTopic(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const key = nonEmptyString(payload.key);
@@ -1297,7 +1382,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }
       const body = payload.content !== undefined ? String(payload.content) : parsed.body;
       const group = payload.group !== undefined
-        ? (Array.isArray(payload.group) ? payload.group.filter((g) => typeof g === "string" && g.length > 0) : [])
+        ? (Array.isArray(payload.group)
+            ? [...new Set(payload.group.filter((g) => typeof g === "string" && g.trim().length > 0).map((g) => g.trim()))]
+            : [])
         : parsed.group;
 
       const extra = extractTopicExtra(parsed.meta);
@@ -1342,6 +1429,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 9: archiveTopic
   // ------------------------------------------------------------------
   async function archiveTopic(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const key = nonEmptyString(payload.key);
@@ -1399,6 +1487,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 10: createGroup
   // ------------------------------------------------------------------
   async function createGroup(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const key = nonEmptyString(payload.key);
@@ -1441,6 +1530,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 11..14: Spark actions (saveSpark / updateSpark / linkSpark / unlinkSpark)
   // ------------------------------------------------------------------
   async function saveSpark(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const title = nonEmptyString(payload.title);
@@ -1477,6 +1567,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   }
 
   async function updateSpark(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const id = nonEmptyString(payload.id);
@@ -1513,6 +1604,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   }
 
   async function linkSpark(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const sourceId = nonEmptyString(payload.sourceId);
@@ -1536,6 +1628,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   }
 
   async function unlinkSpark(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const sourceId = nonEmptyString(payload.sourceId);
@@ -1567,6 +1660,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 15: resolveConflict
   // ------------------------------------------------------------------
   async function resolveConflict(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const scopeId = nonEmptyString(payload.scopeId);
     const candidateId = nonEmptyString(payload.candidateId);
@@ -1592,64 +1686,126 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       const access = adminAccess();
       const detail = await conflictStore.readCandidateDetail({ scopeId, candidateId, access });
 
-      if (payload.expectedRev !== undefined && (detail.currentRevision ?? null) !== (payload.expectedRev ?? null)) {
-        throw makeAppError("REVISION_CONFLICT", "内容在您确认期间已有更新，请刷新后重新核对再裁决。");
+      // 1) 从真实磁盘目标重读最新正文与版本，绝不盲信冲突记录中的旧快照
+      let live;
+      if (detail.kind === "persona") {
+        const personaAdapter = createPersonaAdapter({
+          dir: path.join(realRoot, "persona"),
+          scopeId,
+          maxChars: DEFAULT_CONFIG.persona.maxChars,
+        }, { nowIso: () => now().toISOString() });
+        const cur = await personaAdapter.read();
+        if (detail.currentRevision !== null && detail.currentRevision !== undefined && cur.revision === null) {
+          throw makeAppError("NOT_FOUND", `目标人设「${scopeId}」已不存在，未保存裁决，原有待裁决与冻结状态已保留。`);
+        }
+        live = {
+          exists: cur.revision !== null,
+          body: cur.text ?? "",
+          revision: cur.revision ?? null,
+          comparableRevision: cur.revision ?? null,
+          maxChars: DEFAULT_CONFIG.persona.maxChars,
+          personaAdapter,
+        };
+      } else if (detail.kind === "core") {
+        const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, now });
+        const cur = await service.readCore();
+        const rawRev = extractComparableRevision(cur.revision ?? null);
+        live = {
+          exists: rawRev !== null,
+          body: cur.text ?? "",
+          revision: cur.revision ?? null,
+          comparableRevision: rawRev,
+          maxChars: DEFAULT_CONFIG.core.hardCapChars,
+          service,
+        };
+      } else if (detail.kind === "topic") {
+        const topicKey = typeof detail.target === "string" && detail.target.startsWith("topic:")
+          ? detail.target.slice(6)
+          : String(detail.target || "");
+        if (!topicKey) {
+          throw makeAppError("NOT_FOUND", "冲突记录缺少有效的专题标识，原有待裁决状态已保留。");
+        }
+        const existing = await readExistingTopicRaw(realRoot, scopeId, topicKey);
+        if (existing === null) {
+          throw makeAppError("NOT_FOUND", `目标专题「${topicKey}」已不存在，未保存裁决，原有待裁决状态已保留。`);
+        }
+        live = {
+          exists: true,
+          body: existing.parsed.body ?? "",
+          revision: existing.revision,
+          comparableRevision: existing.revision,
+          maxChars: null,
+          topicKey,
+          existing,
+        };
+      } else {
+        throw makeAppError("INVALID_STATE", `不支持的冲突目标类型：${String(detail.kind)}`);
       }
 
-      const operationId = nextOpId("ag-conflict-resolve");
-      const resolved = await conflictStore.resolveCandidate({
-        scopeId,
-        candidateId,
-        resolution: storeResolution,
-        ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
-        latestCurrent: detail.current,
-        latestRevision: detail.currentRevision ?? null,
-        operationId,
-        actor: "antigravity-panel",
-        access,
-      });
+      // 2) 校验调用方核对时的版本是否仍与真实磁盘版本一致
+      if (payload.expectedRev !== undefined) {
+        const expectedComparable = extractComparableRevision(payload.expectedRev);
+        if (live.comparableRevision !== expectedComparable) {
+          throw makeAppError(
+            "REVISION_CONFLICT",
+            "内容在您确认期间已有更新，请刷新后重新核对再裁决。",
+            { currentRevision: live.revision, latestCurrent: live.body },
+          );
+        }
+      }
 
-      if (resolved?.status === "resolved" && typeof resolved.merged === "string" && storeResolution !== "keep-current") {
-        const applyOpId = `ag-conflict-apply-${operationId}`.slice(0, 128);
-        if (detail.kind === "persona") {
-          const personaAdapter = createPersonaAdapter({
-            dir: path.join(realRoot, "persona"),
-            scopeId,
-            maxChars: DEFAULT_CONFIG.persona.maxChars,
-          }, { nowIso: () => now().toISOString() });
-          const cur = await personaAdapter.read();
-          await personaAdapter.commit({
-            operationId: applyOpId,
-            changes: [{ kind: "persona", text: resolved.merged, expectedRevision: cur?.revision ?? null }],
-          });
-        } else if (detail.kind === "core") {
-          const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, now });
-          const cur = await service.readCore();
-          await service.mutate({
-            operationId: applyOpId,
-            changes: [{ kind: "core", text: resolved.merged, expectedRevision: cur?.revision ?? null }],
-          });
-        } else if (detail.kind === "topic") {
-          const topicKey = typeof detail.target === "string" && detail.target.startsWith("topic:")
-            ? detail.target.slice(6)
-            : String(detail.target || "");
-          if (topicKey) {
-            const existing = await readExistingTopicRaw(realRoot, scopeId, topicKey);
-            if (existing !== null) {
-              const { ownerScope, revision: currentRevision, parsed } = existing;
-              const extra = extractTopicExtra(parsed.meta);
-              const fileStore = await openTopicFileStore(realRoot, ownerScope);
-              await fileStore.commit({
+      const operationId = nonEmptyString(payload.operationId) ?? nextOpId("ag-conflict-resolve");
+      const applyOpId = `ag-conflict-apply-${operationId}`.slice(0, 128);
+      const shouldApplyWrite = storeResolution !== "keep-current" && storeResolution !== "defer";
+
+      // 3) 通过 applyWrite 回调在 conflictStore 标记 resolved/解冻之前先执行 CAS 正文落盘
+      const applyWrite = shouldApplyWrite
+        ? async (merged) => {
+            if (detail.kind === "persona") {
+              try {
+                const committed = await live.personaAdapter.commit({
+                  operationId: applyOpId,
+                  changes: [{ kind: "persona", text: merged, expectedRevision: live.revision }],
+                });
+                return committed.changes?.[0]?.afterRevision ?? null;
+              } catch (err) {
+                if (err?.code === "REVISION_CONFLICT") {
+                  const after = await live.personaAdapter.read();
+                  if ((after.text ?? "") === merged) return after.revision ?? null;
+                }
+                throw err;
+              }
+            }
+            if (detail.kind === "core") {
+              try {
+                const committed = await live.service.mutate({
+                  operationId: applyOpId,
+                  changes: [{ kind: "core", text: merged, expectedRevision: live.revision }],
+                });
+                return committed.changes?.[0]?.afterRevision ?? null;
+              } catch (err) {
+                if (err?.code === "REVISION_CONFLICT") {
+                  const after = await live.service.readCore();
+                  if ((after.text ?? "") === merged) return after.revision ?? null;
+                }
+                throw err;
+              }
+            }
+            const { ownerScope, revision: currentRevision, parsed } = live.existing;
+            const extra = extractTopicExtra(parsed.meta);
+            const fileStore = await openTopicFileStore(realRoot, ownerScope);
+            try {
+              const committed = await fileStore.commit({
                 operationId: applyOpId,
                 changes: [{
                   kind: "topic",
-                  key: topicKey,
+                  key: live.topicKey,
                   expectedRevision: currentRevision,
                   topic: {
                     title: parsed.meta.title,
                     summary: parsed.meta.summary,
                     updated: now().toISOString(),
-                    body: resolved.merged,
+                    body: merged,
                     group: parsed.group,
                     pinned: parsed.pinned,
                     ...(parsed.meta.archivedAt ? { archivedAt: parsed.meta.archivedAt } : {}),
@@ -1661,9 +1817,44 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
                   },
                 }],
               });
+              return committed.changes?.[0]?.afterRevision ?? null;
+            } catch (err) {
+              if (err?.code === "REVISION_CONFLICT") {
+                const after = await readExistingTopicRaw(realRoot, scopeId, live.topicKey);
+                if (after && (after.parsed.body ?? "") === merged) return after.revision ?? null;
+              }
+              throw err;
             }
           }
-        }
+        : undefined;
+
+      const resolved = await conflictStore.resolveCandidate({
+        scopeId,
+        candidateId,
+        resolution: storeResolution,
+        ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
+        latestCurrent: live.body,
+        latestRevision: live.comparableRevision,
+        ...(live.maxChars !== null ? { maxChars: live.maxChars } : {}),
+        ...(applyWrite ? { applyWrite } : {}),
+        operationId,
+        actor: "antigravity-panel",
+        access,
+      });
+
+      if (resolved?.status === "stale") {
+        throw makeAppError(
+          "REVISION_CONFLICT",
+          "内容在冲突记录之后已有新写入，请刷新后重新核对差异再裁决。",
+          { currentRevision: live.revision, latestCurrent: live.body, reason: resolved.reason ?? "stale" },
+        );
+      }
+      if (resolved?.status === "budget-exceeded") {
+        throw makeAppError(
+          "BUDGET_EXCEEDED",
+          "合并后的正文超出了容量上限，未保存修改，原有冻结与待裁决状态已保留。",
+          { actualChars: resolved.actualChars ?? null, maxChars: resolved.maxChars ?? live.maxChars },
+        );
       }
 
       return resolved;
@@ -1676,6 +1867,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // Action 16: updateSharing
   // ------------------------------------------------------------------
   async function updateSharing(payload = {}) {
+    assertPanelWriteAllowed();
     const { dataRoot } = await resolveActiveDataRoot();
     const action = nonEmptyString(payload.action);
     if (!action || !SHARING_ACTIONS.has(action)) {
@@ -1686,6 +1878,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       loadMod("src/host/dsh-access.mjs"),
       loadMod("src/storage/binding-store.mjs"),
     ]);
+
+    let syncedDefaultPersona = undefined;
 
     await runShortTx(dataRoot, async (realRoot) => {
       const libraryId = await computeLibraryId(realRoot);
@@ -1701,18 +1895,42 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         if (!personaId) throw makeAppError("INVALID_INPUT", "缺少 personaId。");
         if (typeof payload.granted !== "boolean") throw makeAppError("INVALID_INPUT", "granted 必须是布尔值。");
         if (payload.granted) {
+          const prev = await store.getGrant(personaId);
           const hosts = Array.isArray(payload.hosts) && payload.hosts.length > 0
-            ? payload.hosts.filter((h) => VALID_HOSTS.includes(h))
+            ? [...new Set(payload.hosts.filter((h) => VALID_HOSTS.includes(h)))]
             : [...VALID_HOSTS];
-          await store.setGrant({
+          const resolvedHosts = hosts.length > 0 ? hosts : [...VALID_HOSTS];
+          const prevHosts = Array.isArray(prev?.hosts) ? prev.hosts : [];
+          const removedHosts = prevHosts.filter((h) => !resolvedHosts.includes(h));
+          const addedHosts = resolvedHosts.filter((h) => !prevHosts.includes(h));
+
+          if (payload.workspaces === undefined && prev?.granted === true && removedHosts.length > 0 && addedHosts.length === 0) {
+            // 仅收缩宿主时逐个调用 revokeGrant，锁内完整保留 workspaces 与 revokedWorkspaces
+            for (const removedHost of removedHosts) {
+              await store.revokeGrant({ personaId, host: removedHost, actorId });
+            }
+          } else {
+            const nextWorkspaces = payload.workspaces !== undefined
+              ? payload.workspaces
+              : (prev?.workspaces ?? null);
+            await store.setGrant({
+              personaId,
+              granted: true,
+              hosts: resolvedHosts,
+              workspaces: nextWorkspaces,
+              ...(payload.workspaces === undefined ? { preserveWorkspaces: true } : {}),
+              actorId,
+            });
+          }
+        } else {
+          const targetHost = VALID_HOSTS.includes(payload.host) ? payload.host : null;
+          const targetWorkspace = nonEmptyString(payload.workspacePath);
+          await store.revokeGrant({
             personaId,
-            granted: true,
-            hosts: hosts.length > 0 ? hosts : [...VALID_HOSTS],
-            workspaces: payload.workspaces ?? null,
+            ...(targetHost !== null ? { host: targetHost } : {}),
+            ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
             actorId,
           });
-        } else {
-          await store.revokeGrant({ personaId, actorId });
         }
       } else if (action === "set-workspace-default") {
         const host = VALID_HOSTS.includes(payload.host) ? payload.host : "antigravity";
@@ -1729,10 +1947,18 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const host = VALID_HOSTS.includes(payload.host) ? payload.host : "antigravity";
         const personaId = payload.personaId === null || payload.personaId === "" ? null : nonEmptyString(payload.personaId);
         await store.setGlobalDefault({ host, personaId, actorId });
+        if (host === "antigravity") {
+          syncedDefaultPersona = personaId;
+        }
       }
     });
 
-    await triggerReload([]);
+    if (syncedDefaultPersona !== undefined) {
+      await writeConfigFile({ defaultPersona: syncedDefaultPersona });
+      await triggerReload(["defaultPersona"]);
+    } else {
+      await triggerReload([]);
+    }
     return { ok: true, snapshot: await getSnapshot({ scopeId: nonEmptyString(payload.scopeId) ?? nonEmptyString(payload.personaId) ?? undefined }) };
   }
 
@@ -1777,11 +2003,15 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     }
 
     if (payload.defaultPersona !== undefined) {
-      const pid = nonEmptyString(payload.defaultPersona);
-      if (!pid) throw makeAppError("INVALID_INPUT", "defaultPersona 必须是非空字符串。");
-      const { validatePersonaId } = await loadMod("src/storage/binding-store.mjs");
-      validatePersonaId(pid);
-      patch.defaultPersona = pid;
+      if (payload.defaultPersona === null || payload.defaultPersona === "") {
+        patch.defaultPersona = null;
+      } else {
+        const pid = nonEmptyString(payload.defaultPersona);
+        if (!pid) throw makeAppError("INVALID_INPUT", "defaultPersona 必须是非空字符串或 null。");
+        const { validatePersonaId } = await loadMod("src/storage/binding-store.mjs");
+        validatePersonaId(pid);
+        patch.defaultPersona = pid;
+      }
       changedKeys.push("defaultPersona");
     }
 
@@ -1797,10 +2027,16 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const effectiveSettings = currentRuntimeSettings();
     const targetRoot = patch.dataRoot ?? effectiveSettings.dataRoot;
     const targetWriteMode = patch.writeMode ?? normalizeWriteModeFlag(effectiveSettings);
-    if (targetWriteMode === "controlled" && targetRoot) {
+    let inspectedTarget = null;
+    if (targetRoot) {
       const { inspectLibrary, UPGRADE_REQUIRED_CODE } = await loadMod("src/storage/version-guard.mjs");
-      const inspected = await inspectLibrary(targetRoot);
-      if (inspected.kind === "legacy-0.6" || inspected.kind === "upgrade-incomplete") {
+      try {
+        inspectedTarget = await inspectLibrary(targetRoot);
+      } catch {
+        inspectedTarget = null;
+      }
+      if (targetWriteMode === "controlled" && inspectedTarget
+        && (inspectedTarget.kind === "legacy-0.6" || inspectedTarget.kind === "upgrade-incomplete")) {
         throw makeAppError(
           UPGRADE_REQUIRED_CODE,
           "目标目录为 0.6 旧版记忆库，禁止开启受控写入；请先复制升级为独立 0.7 库。",
@@ -1809,6 +2045,28 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     }
 
     const saved = await writeConfigFile(patch);
+
+    // 统一默认人设单一真源：将设置页的 defaultPersona 同步写入 bindingStore 的 antigravity 全局默认
+    if (patch.defaultPersona !== undefined && inspectedTarget?.kind === "v07") {
+      const [{ computeLibraryId }, { createBindingStore }] = await Promise.all([
+        loadMod("src/host/dsh-access.mjs"),
+        loadMod("src/storage/binding-store.mjs"),
+      ]);
+      await runShortTx(inspectedTarget.root, async (realRoot) => {
+        const libraryId = await computeLibraryId(realRoot);
+        const bindingStore = createBindingStore({
+          libraryId,
+          dataRoot: realRoot,
+          nowIso: () => now().toISOString(),
+        });
+        await bindingStore.setGlobalDefault({
+          host: "antigravity",
+          personaId: patch.defaultPersona,
+          actorId: "antigravity-panel",
+        });
+      });
+    }
+
     await triggerReload(changedKeys);
 
     return { ok: true, snapshot: await getSnapshot({ scopeId: saved.defaultPersona ?? undefined }) };

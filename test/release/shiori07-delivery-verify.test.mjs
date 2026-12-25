@@ -346,6 +346,7 @@ test("T33-DSH：真实交付包安装→读写/注入→禁用停写停注入零
     assert.equal(typeof bindings1.registered.preStep, "function", "L2 enabled registers preStep");
 
     const trusted = { session: { id: "t33-dsh-session-" + tag }, source: "panel-rpc" };
+    await controller.management.executeTool(trusted, { name: "memory_read", args: {} });
     const appendReceipt = await controller.management.executeTool(trusted, {
       name: "memory_append", args: { section: "T33 交付演练", content: memoryMark, operationId: "t33-append-" + tag },
     });

@@ -88,6 +88,7 @@ test("标准模式按组再读成员，工具定义和闪回不计入核心水�
   await api.executeTool(owner,{name:"group_manage",args:{action:"create",key:"demo",title:"演示",summary:"",order:20}});
   await call("topic_create",{topic:"handoff",title:"交接",summary:"交接要求",group:["demo"]});
   await call("memory_append",{topic:"handoff",section:"检查",content:"核对版本"});
+  await call("memory_read",{});
   await call("memory_append",{section:"约定",content:"使用中文"});
   const members=await call("memory_read",{topic:"demo"});
   assert.equal(members.kind,"group");

@@ -11979,8 +11979,8 @@ window.__ModuleLoader__.load({
         var payload = { candidateId: cid, resolution: "defer", expectedRev: expectedRev, operationId: newOpId() };
         if (typeof S.scope === "string" && S.scope.length > 0) payload.scopeId = S.scope;
         var res = await callV07("resolveConflict", payload);
-        if (!res.ok && !res.unavailable) {
-          toast("暂存冲突失败：" + v07Error(res.error), "err");
+        if (!res.ok) {
+          toast("暂存冲突失败：" + (res.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(res.error)), "err");
           return;
         }
         if (res.ok && res.value && res.value.ok === false) {
@@ -12013,8 +12013,8 @@ window.__ModuleLoader__.load({
         if (choice === "manual-merge") payload.manualBody = text;
         if (typeof S.scope === "string" && S.scope.length > 0) payload.scopeId = S.scope;
         var res = await callV07("resolveConflict", payload);
-        if (!res.ok && !res.unavailable) {
-          toast("保存冲突处理失败：" + v07Error(res.error), "err");
+        if (!res.ok) {
+          toast("保存冲突处理失败：" + (res.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(res.error)), "err");
           return;
         }
         if (res.ok && res.value && res.value.ok === false) {
@@ -12072,8 +12072,8 @@ window.__ModuleLoader__.load({
           payload.workspaces = [g.workspace];
         }
         var res = await callV07("updateSharingAccess", payload);
-        if (!res.ok && !res.unavailable) {
-          toast("调整授权失败：" + v07Error(res.error), "err");
+        if (!res.ok) {
+          toast("调整授权失败：" + (res.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(res.error)), "err");
           return;
         }
         if (res.ok && res.value && res.value.overview && Array.isArray(res.value.overview.personas)) {
@@ -12094,16 +12094,16 @@ window.__ModuleLoader__.load({
         var lastOverview = null;
         if (sharedIds.length > 0) {
           var resShare = await callV07("updateSharingAccess", { action: "onboarding-share", personaIds: sharedIds, hosts: ["dsh", "antigravity"] });
-          if (!resShare.ok && !resShare.unavailable) {
-            toast("保存共享选择失败：" + v07Error(resShare.error), "err");
+          if (!resShare.ok) {
+            toast("保存共享选择失败：" + (resShare.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(resShare.error)), "err");
             return;
           }
           if (resShare.ok && resShare.value && resShare.value.overview && Array.isArray(resShare.value.overview.personas)) lastOverview = resShare.value.overview;
         }
         for (var uiIdx = 0; uiIdx < unsharedIds.length; uiIdx++) {
           var resLimit = await callV07("updateSharingAccess", { action: "toggle-grant", personaId: unsharedIds[uiIdx], granted: true, hosts: ["dsh"] });
-          if (!resLimit.ok && !resLimit.unavailable) {
-            toast("保存共享选择失败：" + v07Error(resLimit.error), "err");
+          if (!resLimit.ok) {
+            toast("保存共享选择失败：" + (resLimit.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(resLimit.error)), "err");
             return;
           }
           if (resLimit.ok && resLimit.value && resLimit.value.overview && Array.isArray(resLimit.value.overview.personas)) lastOverview = resLimit.value.overview;
@@ -12694,7 +12694,11 @@ window.__ModuleLoader__.load({
         var defPayload = scopeTarget === "all"
           ? { action: "set-default", host: defaultHost, personaId: choice || "global" }
           : { action: "set-default", host: defaultHost, personaId: choice ? choice : null, workspacePath: ws.path };
-        await callV07("updateSharingAccess", defPayload);
+        var resDef = await callV07("updateSharingAccess", defPayload);
+        if (!resDef.ok) {
+          toast("本机默认已保存，但跨端授权同步失败：" + (resDef.unavailable ? "面板服务暂不可用" : v07Error(resDef.error)), "warn");
+          return;
+        }
         if (scopeTarget === "all") {
           S.globalFallbackPersona = choice || "global";
           closeDialog();

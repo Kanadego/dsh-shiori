@@ -90,6 +90,7 @@ const FRIENDLY_APP_ERROR_BY_CODE = Object.freeze({
   BUDGET_EXCEEDED: "内容超出容量上限，请精简后再保存。",
   LOCK_BUSY: "记忆库正在被另一端写入，请稍后重试。",
   UNAUTHORIZED: "当前操作未被授权，请刷新后重试。",
+  READ_ONLY: "当前处于仅只读模式，已禁止通过面板修改记忆库；如需编辑，请先在「设置」中切回受控双向写入。",
 });
 
 class RpcError extends Error {
@@ -255,17 +256,16 @@ export function createMcpHandler({
         if (args.tab !== undefined && typeof args.tab !== "string") {
           throw new RpcError(-32602, `${OPEN_PANEL_TOOL_NAME}: \`tab\` must be a string`, { code: "INVALID_INPUT" });
         }
-        try {
-          const snapshot = await appBackend.handleAction("getSnapshot", {});
-          return {
-            content: [{ type: "text", text: "Shiori 0.7 管理面板已就绪。" }],
-            structuredContent: snapshot,
-          };
-        } catch (error) {
-          const code = typeof error?.code === "string" ? error.code : "INTERNAL_ERROR";
-          const raw = error instanceof Error ? error.message : String(error);
-          return mcpToolError(code, friendlyAppErrorMessage(code, raw));
-        }
+        const launch = {
+          ok: true,
+          opened: true,
+          tab: typeof args.tab === "string" && args.tab.trim().length > 0 ? args.tab.trim() : "overview",
+          panelUri: PANEL_RESOURCE_URI,
+        };
+        return {
+          content: [{ type: "text", text: "Shiori 0.7 管理面板已打开。" }],
+          structuredContent: launch,
+        };
       }
 
       if (hasApp && p.name === APP_RPC_TOOL_NAME) {

@@ -3,7 +3,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -1029,10 +1030,25 @@ test("T27：controller 注入绑定/冲突依赖后七接口走真实存储", as
     const jia = overview.personas.find((item) => item.personaId === "jia");
     assert.equal(jia.dsh.status, "已共享");
     assert.deepEqual(overview.workspaceDefaults, { dsh: "jia", antigravity: null });
+    const topicFile = path.join(env.dataRoot, "scopes", "jia", "topics", "topic-ctrl.md");
+    await mkdir(path.dirname(topicFile), { recursive: true });
+    const topicRaw = [
+      "---",
+      'key: "topic-ctrl"',
+      'title: "控制器专题"',
+      'summary: "接线验证"',
+      'updated: "2026-12-24T12:00:00.000Z"',
+      'scopeId: "jia"',
+      "---",
+      "原本内容",
+      "当前补充",
+    ].join("\n");
+    await writeFile(topicFile, topicRaw, "utf8");
+    const topicRev = createHash("sha256").update(Buffer.from(topicRaw, "utf8")).digest("hex");
     const conflictStore = makeConflictStore(env);
     await conflictStore.recordCandidate({
       scopeId: "jia", kind: "topic", target: "topic-ctrl", base: "原本内容", current: "原本内容\n当前补充", proposed: "原本内容\n对方补充",
-      baseRevision: "ctrl-base", currentRevision: "ctrl-rev1", reason: "控制器接线验证", operationId: "seed-ctrl-topic", actor: "worker-ctrl",
+      baseRevision: "ctrl-base", currentRevision: topicRev, reason: "控制器接线验证", operationId: "seed-ctrl-topic", actor: "worker-ctrl",
     });
     const listed = await controller.panelV07.listConflicts(admin, {});
     assert.equal(listed.ok, true);
@@ -1042,7 +1058,7 @@ test("T27：controller 注入绑定/冲突依赖后七接口走真实存储", as
     const deniedErr = await expectRejectCode(controller.panelV07.listConflicts(visitorCtx("full-page"), {}), "UNAUTHORIZED");
     assert.ok(deniedErr.message.length > 0);
     const candidateId = listed.conflicts[0].id;
-    const resolvePayload = { candidateId, resolution: "keep-current", expectedRev: "ctrl-rev1", operationId: "op-ctrl-keep" };
+    const resolvePayload = { candidateId, resolution: "keep-current", expectedRev: topicRev, operationId: "op-ctrl-keep" };
     const resolved = await controller.panelV07.resolveConflict(admin, resolvePayload);
     assert.equal(resolved.ok, true);
     assert.equal(resolved.status, "resolved");
@@ -1336,6 +1352,10 @@ test("真机联调回归：DSH 0.3.0-rc.4 systemPrompt 数组注册项探测、�
     assert.equal(amberGrant?.antigravity?.granted, true);
 
     // 2) resolveConflict manual-merge 必须把 merged 正文真落盘到 persona/amber.md 并解冻
+    const personaFile = path.join(dataRoot, "persona", "amber.md");
+    await mkdir(path.dirname(personaFile), { recursive: true });
+    await writeFile(personaFile, "DSH 修订正文", "utf8");
+    const personaRev = createHash("sha256").update(Buffer.from("DSH 修订正文", "utf8")).digest("hex");
     const cStore = createConflictStore({ dataRoot });
     const rec = await cStore.recordPersonaConflictAndFreeze({
       scopeId: "amber",
@@ -1347,7 +1367,7 @@ test("真机联调回归：DSH 0.3.0-rc.4 systemPrompt 数组注册项探测、�
         current: "DSH 修订正文",
         proposed: "AG 修订正文",
         baseRevision: "rev-0",
-        currentRevision: "rev-1",
+        currentRevision: personaRev,
         reason: "并发人设修改",
       },
     });
@@ -1356,7 +1376,7 @@ test("真机联调回归：DSH 0.3.0-rc.4 systemPrompt 数组注册项探测、�
     const resolved = await controller.management.resolveConflict(rpcCtx, {
       candidateId: listBefore.conflicts[0].candidateId,
       resolution: "manual-merge",
-      expectedRev: "rev-1",
+      expectedRev: personaRev,
       operationId: "live-reg-resolve-1",
       manualBody: "最终人工合并定稿正文",
     });
@@ -1367,5 +1387,181 @@ test("真机联调回归：DSH 0.3.0-rc.4 systemPrompt 数组注册项探测、�
     assert.equal(viewAfter.l0.text, "最终人工合并定稿正文");
   } finally {
     await controller.stop();
+  }
+});
+
+test("0.7 审查修复回归：DSH 冲突裁决重读真实目标（stale/超限/目标消失保冻结/崩溃重试）与局部权限保留", async (t) => {
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-dsh-audit-fix-"));
+  t.after(() => rm(roots, RM_OPTS));
+  const dataRoot = path.join(roots, "data");
+  const stateRoot = path.join(roots, "state");
+  const wsA = path.join(roots, "ws-a");
+  const wsB = path.join(roots, "ws-b");
+  const wsASub = path.join(wsA, "sub-revoked");
+  await mkdir(wsASub, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const controller = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+  }, { bindings: controllerBindings() });
+  await controller.start();
+  try {
+    await mkdir(path.join(dataRoot, "persona"), { recursive: true });
+    await mkdir(path.join(dataRoot, "scopes", "alpha"), { recursive: true });
+    await writeFile(path.join(dataRoot, "persona", "alpha.md"), "人设初版", "utf8");
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "核心初版", "utf8");
+    const rpcCtx = {
+      source: "panel-rpc",
+      principal: { kind: "owner", id: "local" },
+      session: { id: "sess-audit-1", header: {} },
+    };
+
+    // 1) 局部停用/切换宿主必须保留其他宿主、工作区白名单和已撤销子目录
+    const store = await controller.management.getSharingOverview(rpcCtx, {});
+    assert.equal(store.ok, true);
+    const libStore = createBindingStore({
+      libraryId: (await import("../../src/host/dsh-access.mjs")).computeLibraryId ? await (await import("../../src/host/dsh-access.mjs")).computeLibraryId(dataRoot) : LIB_ID,
+      dataRoot,
+    });
+    await libStore.setGrant({ personaId: "alpha", hosts: ["dsh", "antigravity"], workspaces: [wsA, wsB] });
+    await libStore.revokeGrant({ personaId: "alpha", workspacePath: wsASub });
+    const beforeToggle = await libStore.getGrant("alpha");
+    assert.equal(beforeToggle.workspaces.length, 2);
+    assert.equal(beforeToggle.revokedWorkspaces.length, 1);
+
+    // 仅关闭 dsh 宿主（不传 workspaces）→ 保留 workspaces 白名单与 revokedWorkspaces
+    await controller.management.updateSharingAccess(rpcCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"],
+    });
+    const afterHostSwitch = await libStore.getGrant("alpha");
+    assert.deepEqual(afterHostSwitch.hosts, ["antigravity"]);
+    assert.deepEqual(afterHostSwitch.workspaces, beforeToggle.workspaces);
+    assert.deepEqual(afterHostSwitch.revokedWorkspaces, beforeToggle.revokedWorkspaces);
+
+    // 仅停用 wsB → 不得整体撤权，wsA 仍保留
+    await controller.management.updateSharingAccess(rpcCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["antigravity"], workspaces: [wsB],
+    });
+    const afterWsRevoke = await libStore.getGrant("alpha");
+    assert.equal(afterWsRevoke.granted, true);
+    assert.deepEqual(afterWsRevoke.hosts, ["antigravity"]);
+    assert.deepEqual(afterWsRevoke.workspaces, [normalizeWorkspacePath(wsA)]);
+    assert.ok(afterWsRevoke.revokedWorkspaces.includes(normalizeWorkspacePath(wsB)));
+    assert.ok(afterWsRevoke.revokedWorkspaces.includes(normalizeWorkspacePath(wsASub)));
+
+    // 2) 核心冲突后磁盘已更新为 C → 旧裁决必须返回 stale，绝不覆盖 C
+    const coreRevA = createHash("sha256").update(Buffer.from("核心初版", "utf8")).digest("hex");
+    const cStore = createConflictStore({
+      dataRoot,
+      authorize: () => ({ allowed: true, trustedAdmin: true, admin: true, isAdmin: true }),
+    });
+    const coreCand = await cStore.recordCandidate({
+      scopeId: "alpha", kind: "core", target: "core",
+      base: "base", current: "核心初版", proposed: "旧候选 B",
+      baseRevision: "base-0", currentRevision: coreRevA,
+      reason: "concurrent", operationId: "audit-core-c1", actor: "dsh",
+    });
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "更新后的 C", "utf8");
+    const staleRes = await controller.management.resolveConflict(rpcCtx, {
+      scopeId: "alpha", candidateId: coreCand.candidateId, resolution: "accept-proposed",
+      expectedRev: coreRevA, operationId: "audit-core-resolve-stale",
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.status, "stale");
+    assert.equal(staleRes.latestCandidate.current, "更新后的 C");
+    assert.equal(await readFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "utf8"), "更新后的 C");
+
+    // 3) 人设冻结后手工合并超限（>12000）→ 返回 too-long，保留冻结与 pending
+    const personaRevA = createHash("sha256").update(Buffer.from("人设初版", "utf8")).digest("hex");
+    const pCand = await cStore.recordPersonaConflictAndFreeze({
+      scopeId: "alpha", operationId: "audit-persona-c1", actor: "dsh",
+      candidate: {
+        kind: "persona", target: "alpha",
+        base: "base", current: "人设初版", proposed: "对方人设",
+        baseRevision: "p0", currentRevision: personaRevA, reason: "concurrent",
+      },
+    });
+    const overRes = await controller.management.resolveConflict(rpcCtx, {
+      scopeId: "alpha", candidateId: pCand.candidateId, resolution: "manual-merge",
+      expectedRev: personaRevA, operationId: "audit-persona-over", manualBody: "超".repeat(13000),
+    });
+    assert.equal(overRes.ok, false);
+    assert.equal(overRes.status, "too-long");
+    assert.equal(await cStore.isPersonaFrozen("alpha"), true);
+    assert.equal(await readFile(path.join(dataRoot, "persona", "alpha.md"), "utf8"), "人设初版");
+
+    // 4) 目标文件在裁决前消失 → 报 NOT_FOUND，保留冻结与 pending
+    await unlink(path.join(dataRoot, "persona", "alpha.md"));
+    await expectRejectCode(controller.management.resolveConflict(rpcCtx, {
+      scopeId: "alpha", candidateId: pCand.candidateId, resolution: "accept-proposed",
+      expectedRev: personaRevA, operationId: "audit-persona-missing",
+    }), "NOT_FOUND");
+    assert.equal(await cStore.isPersonaFrozen("alpha"), true);
+
+    // 5) 写正文后、写裁决状态前中断的崩溃恢复：同 operationId 重试可幂等结案并解冻
+    await writeFile(path.join(dataRoot, "persona", "alpha.md"), "最终崩溃恢复定稿", "utf8");
+    const opsDir = path.join(dataRoot, "persona", ".ops", "alpha");
+    await mkdir(opsDir, { recursive: true });
+    await writeFile(
+      path.join(opsDir, "conflict-apply-audit-persona-crash.json"),
+      JSON.stringify({ operationId: "conflict-apply-audit-persona-crash", committed: true }),
+      "utf8",
+    );
+    const recovered = await controller.management.resolveConflict(rpcCtx, {
+      scopeId: "alpha", candidateId: pCand.candidateId, resolution: "manual-merge",
+      expectedRev: personaRevA, operationId: "audit-persona-crash", manualBody: "最终崩溃恢复定稿",
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.status, "resolved");
+    assert.equal(recovered.unfreeze, true);
+    assert.equal(await cStore.isPersonaFrozen("alpha"), false);
+  } finally {
+    await controller.stop();
+  }
+});
+
+test("0.7 生产入口回归：默认 DSH 后台任务租约互斥防双跑与本地共享语义守护进程接入", async (t) => {
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-bg-lease-"));
+  t.after(() => rm(roots, RM_OPTS));
+  const dataRoot = path.join(roots, "data");
+  const stateA = path.join(roots, "state-a");
+  const stateB = path.join(roots, "state-b");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateA, { recursive: true });
+  await mkdir(stateB, { recursive: true });
+
+  const { createTaskLeaseStore, buildTaskKey } = await import("../../src/storage/task-lease-store.mjs");
+  const nowMs = Date.parse("2026-12-25T00:00:00.000Z");
+  const ctrlA = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot: stateA,
+    ownerId: "a", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: true, autoMode: "suggest" },
+    semantic: { provider: "local", local: { model: "Xenova/bge-small-zh-v1.5", dims: 512, dtype: "q8", cacheDir: "", mirror: "https://hf-mirror.com/" } },
+  }, { bindings: controllerBindings(), now: () => new Date(nowMs) });
+  await ctrlA.start();
+  try {
+    const rpcCtx = { source: "panel-rpc", principal: { kind: "owner", id: "a" }, session: { id: "s-lease", header: {} } };
+    // 另一实例已持有 forgetting 租约时，ctrlA 的自动评估被租约互斥拒绝
+    const leaseStore = createTaskLeaseStore({ dataRoot, now: () => nowMs });
+    const taskId = buildTaskKey({ dataRoot, scopeId: "alpha", taskType: "forgetting", windowKey: "auto-forgetting" });
+    const heldByOther = await leaseStore.acquireLease({
+      taskId, scopeId: "alpha", taskType: "forgetting", instanceId: "other-instance", leaseTtlMs: 60_000,
+    });
+    assert.equal(heldByOther.acquired, true);
+    await expectRejectCode(
+      ctrlA.management.runAutoEvaluation(rpcCtx, {}),
+      "LEASE_UNAVAILABLE",
+    );
+    await leaseStore.releaseLease({ taskId, instanceId: "other-instance", term: heldByOther.term, reason: "done" });
+    // 释放后 ctrlA 可正常评估并在结束后释放租约
+    const evalRes = await ctrlA.management.runAutoEvaluation(rpcCtx, {});
+    assert.equal(evalRes.scope, "alpha");
+    const afterLease = await leaseStore.inspectLease({ taskId });
+    assert.equal(afterLease?.status, "released");
+  } finally {
+    await ctrlA.stop();
   }
 });

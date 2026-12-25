@@ -338,6 +338,7 @@ test("正常对照：新读立即可见；服务端追加合并保留双方标�
   assert.match(aRead.revision, OPAQUE_REVISION);
 
   const bMarker = "SHIORI07-NORMAL-B-TOPIC";
+  await fixture.call("mainB", "memory_read", { topic: TOPIC_KEYS.restrictedX });
   const bReceipt = await fixture.call("mainB", "memory_append", {
     topic: TOPIC_KEYS.restrictedX,
     section: "B 正常追加",
@@ -380,6 +381,7 @@ test("正常对照：新读立即可见；服务端追加合并保留双方标�
   assert.equal(soulA.content, PERSONAS.jia.content);
   const soulBMarker = "SHIORI07-NORMAL-B-SOUL";
   const soulBContent = `${soulA.content}${soulBMarker}\n`;
+  await fixture.call("mainB", "soul_read", {});
   const soulBReceipt = await fixture.call("mainB", "soul_update", {
     content: soulBContent,
     operationId: "normal-b-soul-update",
@@ -409,6 +411,7 @@ test("正常对照：新读立即可见；服务端追加合并保留双方标�
   // L1 Core：追加走磁盘正文，不把 memory_read 的派生索引写回磁盘。
   const coreBefore = await fixture.call("mainA", "memory_read", {});
   const coreMarker = "SHIORI07-NORMAL-CORE";
+  await fixture.call("mainB", "memory_read", {});
   const coreReceipt = await fixture.call("mainB", "memory_append", {
     section: "正常对照追加",
     content: coreMarker,
@@ -495,6 +498,7 @@ test("可重建与恢复：两次独立创建逐字节一致；快照备份原�
 
   // 4) 从带外部标记的快照恢复到独立目录：加载/摘要/库标识一致；unique base 与双根。
   const forkMarker = "SHIORI07-FORK-SNAPSHOT-MARKER";
+  await f2.call("mainB", "memory_read", { topic: TOPIC_KEYS.publicP });
   const forkReceipt = await f2.call("mainB", "memory_append", {
     topic: TOPIC_KEYS.publicP,
     section: "fork 前写入",

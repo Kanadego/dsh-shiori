@@ -431,12 +431,20 @@ function fakeClock() {
   };
 }
 
-async function waitUntil(predicate, label) {
-  for (let i = 0; i < 500; i += 1) {
+async function waitUntil(predicate, label, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  let spins = 0;
+  while (Date.now() < deadline) {
     if (predicate()) return;
-    await new Promise((resolve) => setImmediate(resolve));
+    spins += 1;
+    if (spins <= 20) {
+      await new Promise((resolve) => setImmediate(resolve));
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
   }
-  assert.fail(`等待超时：${label}`);
+  if (predicate()) return;
+  assert.fail(`等待超时（${timeoutMs}ms）：${label}`);
 }
 
 async function saveLiteralAndSemantic(controller, roots) {
@@ -451,9 +459,11 @@ for (const settle of ["fulfilled", "rejected"]) {
     const roots = await makeRoots(t, `budget-late-${settle}`);
     const clock = fakeClock();
     const deferred = Promise.withResolvers();
+    const embedStarted = Promise.withResolvers();
     const provider = stubProvider();
     provider.embed = async (text, options) => {
       provider.calls.push({ text, options });
+      embedStarted.resolve();
       return deferred.promise;
     };
     const observed = [];
@@ -468,7 +478,11 @@ for (const settle of ["fulfilled", "rejected"]) {
     try {
       const { literal, semantic } = await saveLiteralAndSemantic(controller, roots);
       const promise = runPreStep(bindings, { messages: [humanMessage("m-budget", "关键词 聊聊别的")] });
-      await waitUntil(() => provider.calls.length === 1 && clock.pending() === 1, "等待 embed 启动与预算定时器");
+      await Promise.race([
+        embedStarted.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("等待超时（2000ms）：等待 embed 启动信号")), 2000).unref()),
+      ]);
+      await waitUntil(() => provider.calls.length === 1 && clock.pending() === 1, "等待 embed 启动与预算定时器", 2000);
       assert.equal(provider.calls[0].text, "关键词 聊聊别的");
       clock.tick(80);
       assert.equal(clock.pending(), 1, "80ms 等待仍在预算内");

@@ -87,6 +87,8 @@ function createDaemonProvider(local, daemon) {
       dtype: local.dtype,
       pooling: local.pooling,
       normalize: local.normalize,
+      ...(local.cacheDir !== undefined ? { cacheDir: local.cacheDir } : {}),
+      ...(local.mirror !== undefined ? { mirror: local.mirror } : {}),
     },
     runtimeDir: daemon.runtimeDir,
     runnerPath: daemon.runnerPath === undefined ? DEFAULT_DAEMON_RUNNER : daemon.runnerPath,

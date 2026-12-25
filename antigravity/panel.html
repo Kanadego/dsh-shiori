@@ -585,6 +585,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     // Onboarding / Upgrade form state
     initForm: { dataRoot: "", defaultPersona: "amber", writeMode: "controlled", workspacePath: "", toolMode: "standard", l2Enabled: true },
     upgradeTarget: "",
+    upgradeSharedPersonas: {},
+    upgradeDefaultPersona: "",
 
     // Persona view
     selectedPersonaId: "",
@@ -748,7 +750,16 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var rawTopics = Array.isArray(s.topics) ? s.topics : [];
     var topics = rawTopics.map(function (t) {
       var tk = String(t.key || t.id || "");
-      var grp = Array.isArray(t.group) ? (t.group[0] || "") : (t.group ? String(t.group) : "");
+      var groupsList = [];
+      if (Array.isArray(t.group)) {
+        for (var gi = 0; gi < t.group.length; gi++) {
+          var gv = typeof t.group[gi] === "string" ? t.group[gi].trim() : "";
+          if (gv && groupsList.indexOf(gv) < 0) groupsList.push(gv);
+        }
+      } else if (typeof t.group === "string" && t.group.trim()) {
+        groupsList.push(t.group.trim());
+      }
+      var grp = groupsList[0] || "";
       var vis = (t.visibility === "public" || t.indexVisibility === "public") ? "public" : "private";
       var body = String(t.content !== undefined ? t.content : (t.body !== undefined ? t.body : ""));
       return {
@@ -756,6 +767,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         title: String(t.title || tk || "未命名专题"),
         summary: String(t.summary || ""),
         group: grp,
+        groups: groupsList,
         content: body,
         visibility: vis,
         archived: Boolean(t.archived),
@@ -924,8 +936,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var workspaceDefaults = Array.isArray(rawSharing.workspaceDefaults)
       ? rawSharing.workspaceDefaults
       : (Array.isArray(rawSharing.workspaces) ? rawSharing.workspaces : []);
+    var sharingGlobalDefault = rawSharing.globalDefault !== undefined
+      ? (rawSharing.globalDefault ? String(rawSharing.globalDefault) : "")
+      : (rawSharing.defaultPersona ? String(rawSharing.defaultPersona) : (settings.defaultPersona ? String(settings.defaultPersona) : ""));
     var sharing = {
-      globalDefault: String(rawSharing.globalDefault || rawSharing.defaultPersona || settings.defaultPersona || scopeId),
+      globalDefault: sharingGlobalDefault,
       personas: sharingPersonas.map(function (spItem) {
         var pid = String(spItem.personaId || spItem.id || spItem.name || "");
         var hosts = Array.isArray(spItem.hosts) ? spItem.hosts.map(String) : [];
@@ -943,6 +958,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           dsh: hasDsh,
           granted: spItem.granted !== undefined ? Boolean(spItem.granted) : (hasAg || hasDsh),
           hosts: hosts,
+          workspaces: Array.isArray(spItem.workspaces) ? spItem.workspaces.map(String) : null,
+          revokedWorkspaces: Array.isArray(spItem.revokedWorkspaces) ? spItem.revokedWorkspaces.map(String) : [],
           note: String(spItem.note || "")
         };
       }),
@@ -956,7 +973,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     };
     if (sharing.personas.length === 0 && personas.length > 0) {
       sharing.personas = personas.map(function (p) {
-        return { personaId: p.id, name: p.name, antigravity: p.sharedToAg, dsh: true, granted: true, hosts: p.sharedToAg ? ["dsh", "antigravity"] : ["dsh"], note: "" };
+        return { personaId: p.id, name: p.name, antigravity: p.sharedToAg, dsh: true, granted: true, hosts: p.sharedToAg ? ["dsh", "antigravity"] : ["dsh"], workspaces: null, revokedWorkspaces: [], note: "" };
       });
     }
 
@@ -1101,12 +1118,13 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       configPath: String(s.configPath || ""),
       libraryId: String(s.libraryId || ""),
       scopeId: scopeId,
+      legacyPersonas: Array.isArray(s.legacyPersonas) ? s.legacyPersonas.map(String) : [],
       settings: {
         dataRoot: String(settings.dataRoot || s.dataRoot || ""),
         writeMode: writeMode,
         toolMode: String(settings.toolMode || "standard"),
         l2Enabled: settings.l2Enabled !== false,
-        defaultPersona: String(settings.defaultPersona || scopeId)
+        defaultPersona: settings.defaultPersona !== undefined && settings.defaultPersona !== null ? String(settings.defaultPersona) : ""
       },
       features: features,
       occupancy: {
@@ -1160,6 +1178,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     }
     if (snap.upgradeRequired && !state.upgradeTarget) {
       state.upgradeTarget = snap.dataRoot ? (snap.dataRoot.replace(/[\\/]+$/, "") + "-v07") : "";
+      state.upgradeSharedPersonas = {};
+      state.upgradeDefaultPersona = "";
     }
 
     if (!state.selectedPersonaId || !snap.personas.some(function (p) { return p.id === state.selectedPersonaId; })) {
@@ -1177,7 +1197,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       writeMode: snap.settings.writeMode === "controlled" ? "controlled" : "read-only",
       toolMode: snap.settings.toolMode || "standard",
       l2Enabled: Boolean(snap.settings.l2Enabled),
-      defaultPersona: snap.settings.defaultPersona || snap.scopeId
+      defaultPersona: snap.settings.defaultPersona || ""
     };
 
     if (!state.newWsPersona) {
@@ -1235,6 +1255,18 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   function canManageLibrary() {
     var snap = state.snapshot;
     return Boolean(snap && !snap.needsInit && !snap.upgradeRequired);
+  }
+
+  function canEditLibrary() {
+    return canManageLibrary() && isWriteEnabled();
+  }
+
+  function renderReadOnlyBanner() {
+    if (isWriteEnabled()) return null;
+    return el("div", { className: "si-banner warn" },
+      el("span", {}, "当前处于「仅只读模式」，已禁止通过面板编辑正文、归档、修改授权或裁决冲突；如需写入，请先前往「设置」切回受控双向写入。"),
+      btn("前往设置", function () { state.page = "settings"; render(); }, "si-btn sm")
+    );
   }
 
   function groupTitleOf(key) {
@@ -1313,9 +1345,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           el("input", {
             type: "text",
             value: f.workspacePath,
-            placeholder: "留空则使用全局默认人设，填写后自动为该目录绑定初始人设",
+            placeholder: "仅未打开文件夹的对话使用全局默认人设；打开项目目录前请在此填写或在「共享与授权」中绑定",
             onInput: function (e) { f.workspacePath = e.target.value; }
-          })
+          }),
+          el("small", {}, "为防止跨项目误注入，打开未绑定的项目目录默认拒绝注入记忆；仅未打开任何文件夹的空白对话使用全局默认人设。")
         ),
         el("label", { className: "si-check-row" },
           el("input", {
@@ -1351,6 +1384,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   }
 
   function renderUpgradeGate(snap) {
+    var legacyList = Array.isArray(snap.legacyPersonas) ? snap.legacyPersonas : [];
+    var selectedShared = legacyList.filter(function (pid) { return Boolean(state.upgradeSharedPersonas[pid]); });
+    if (state.upgradeDefaultPersona && selectedShared.indexOf(state.upgradeDefaultPersona) < 0) {
+      state.upgradeDefaultPersona = "";
+    }
     return el("div", { className: "si-gate-wrap" },
       el("div", { className: "si-gate-card" },
         el("div", { className: "si-row" },
@@ -1377,14 +1415,54 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             onInput: function (e) { state.upgradeTarget = e.target.value; }
           })
         ),
+        legacyList.length > 0 ? el("div", { className: "si-field" },
+          el("label", {}, "选择要共享给 Antigravity 的人设卡（未勾选的卡片仅保留给 DSH 使用）"),
+          el("div", { className: "si-stack", style: { gap: "6px" } }, legacyList.map(function (pid) {
+            return el("label", { className: "si-check-row" },
+              el("input", {
+                type: "checkbox",
+                checked: Boolean(state.upgradeSharedPersonas[pid]),
+                onChange: function (e) {
+                  state.upgradeSharedPersonas[pid] = e.target.checked;
+                  if (!e.target.checked && state.upgradeDefaultPersona === pid) {
+                    state.upgradeDefaultPersona = "";
+                  }
+                  render();
+                }
+              }),
+              pid
+            );
+          })),
+          el("small", {}, "升级后随时可在「共享与授权」中为单个工作区或宿主精细调整权限。")
+        ) : null,
+        legacyList.length > 0 ? el("div", { className: "si-field" },
+          el("label", {}, "Antigravity 无目录默认人设卡（可选，默认空白）"),
+          el("select", {
+            value: state.upgradeDefaultPersona,
+            disabled: selectedShared.length === 0,
+            onChange: function (e) { state.upgradeDefaultPersona = e.target.value; }
+          },
+            el("option", { value: "", selected: !state.upgradeDefaultPersona }, "不设置（空白，稍后在共享与授权中指定）"),
+            selectedShared.map(function (pid) {
+              return el("option", { value: pid, selected: state.upgradeDefaultPersona === pid }, pid);
+            })
+          )
+        ) : null,
         el("div", { className: "si-between" },
           el("small", {}, "复制升级完成后即可立即启用 0.7 全部功能"),
           btn(state.busy ? "正在复制并升级…" : "复制到独立 0.7 新库并升级", function () {
             var target = String(state.upgradeTarget || "").trim();
             if (!target) { addToast("请填写新的 0.7 目标目录", "warn"); return; }
             if (target === snap.dataRoot) { addToast("目标目录不能与原 0.6 目录相同，请使用独立新目录", "warn"); return; }
+            var sharedList = legacyList.filter(function (pid) { return Boolean(state.upgradeSharedPersonas[pid]); });
+            var upgradePayload = {
+              sourceRoot: snap.dataRoot,
+              targetRoot: target,
+              sharedPersonas: sharedList,
+              defaultPersona: state.upgradeDefaultPersona || null
+            };
             runAction("正在复制升级到 0.7 新库…", async function () {
-              var res = await rpc("upgradeCopy", { sourceRoot: snap.dataRoot, targetRoot: target });
+              var res = await rpc("upgradeCopy", upgradePayload);
               var msg = typeof res.copiedFiles === "number"
                 ? ("升级完成，已安全复制 " + res.copiedFiles + " 个文件到新库")
                 : "已复制到独立 0.7 新库并完成升级";
@@ -1642,7 +1720,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       state.personaDraftId = selected.id;
       state.personaDraft = selected.content;
     }
-    var canWrite = canManageLibrary();
+    var canWrite = canEditLibrary();
     var canEdit = selected && canWrite && !selected.frozen && !state.busy;
 
     return el("div", { className: "si-stack" },
@@ -1653,6 +1731,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           render();
         }, "si-btn primary", { disabled: !canWrite || state.busy })
       ),
+      renderReadOnlyBanner(),
       el("div", { className: "si-banner warn" },
         el("span", {}, "提示：在 Antigravity 端，已有对话不会中途换卡；新建或更改默认人设后，会在新开对话时生效。")
       ),
@@ -1774,13 +1853,14 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     }
     var indexText = snap.core.indexPreview || buildIndexPreview(snap.topics, snap.groups);
     var totalChars = state.coreDraft.length + indexText.length;
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
         el("h2", {}, "核心记忆 · " + snap.scopeId),
         el("small", {}, "正文与专题目录合计 " + totalChars.toLocaleString() + " / " + snap.occupancy.coreHardCap.toLocaleString() + " 字")
       ),
+      renderReadOnlyBanner(),
       el("div", { className: "si-seg" },
         btn("核心正文", function () { state.coreTab = "edit"; render(); }, "si-seg-btn" + (state.coreTab === "edit" ? " on" : "")),
         btn("专题目录预览（自动生成）", function () { state.coreTab = "index"; render(); }, "si-seg-btn" + (state.coreTab === "index" ? " on" : ""))
@@ -1831,9 +1911,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var activeTopics = snap.topics.filter(function (t) { return !t.archived; });
     var q = String(state.topicSearch || "").trim().toLowerCase();
     var filtered = activeTopics.filter(function (t) {
+      var tGroups = Array.isArray(t.groups) ? t.groups : (t.group ? [t.group] : []);
       var gOk = state.topicGroupFilter === "all"
         ? true
-        : (state.topicGroupFilter === "ungrouped" ? !t.group : t.group === state.topicGroupFilter);
+        : (state.topicGroupFilter === "ungrouped" ? tGroups.length === 0 : tGroups.indexOf(state.topicGroupFilter) >= 0);
       if (!gOk) return false;
       if (!q) return true;
       return (t.title + " " + t.summary + " " + t.content).toLowerCase().indexOf(q) >= 0;
@@ -1846,11 +1927,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         title: selected.title,
         summary: selected.summary,
         group: selected.group || "",
+        extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
         visibility: selected.visibility || "private",
         content: selected.content
       };
     }
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
@@ -1860,6 +1942,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           btn([icon("plus", 14), "新建专题"], function () { state.showNewTopic = !state.showNewTopic; state.showNewGroup = false; render(); }, "si-btn primary sm", { disabled: !canWrite })
         )
       ),
+      renderReadOnlyBanner(),
       state.showNewGroup ? el("div", { className: "si-paper" },
         el("h3", {}, "新建专题分组"),
         el("div", { className: "si-row" },
@@ -1952,7 +2035,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         btn("全部（" + activeTopics.length + "）", function () { state.topicGroupFilter = "all"; render(); }, "si-chip" + (state.topicGroupFilter === "all" ? " on" : "")),
         btn("独立专题（" + activeTopics.filter(function (t) { return !t.group; }).length + "）", function () { state.topicGroupFilter = "ungrouped"; render(); }, "si-chip" + (state.topicGroupFilter === "ungrouped" ? " on" : "")),
         snap.groups.map(function (g) {
-          var cnt = activeTopics.filter(function (t) { return t.group === g.key; }).length;
+          var cnt = activeTopics.filter(function (t) {
+            var tg = Array.isArray(t.groups) ? t.groups : (t.group ? [t.group] : []);
+            return tg.indexOf(g.key) >= 0;
+          }).length;
           return btn(g.title + "（" + cnt + "）", function () { state.topicGroupFilter = g.key; render(); }, "si-chip" + (state.topicGroupFilter === g.key ? " on" : ""));
         })
       ),
@@ -1973,7 +2059,14 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   onClick: function () {
                     state.selectedTopicKey = t.key;
                     state.topicEditKey = t.key;
-                    state.topicEditDraft = { title: t.title, summary: t.summary, group: t.group || "", visibility: t.visibility || "private", content: t.content };
+                    state.topicEditDraft = {
+                      title: t.title,
+                      summary: t.summary,
+                      group: t.group || "",
+                      extraGroups: Array.isArray(t.groups) ? t.groups.slice(1) : [],
+                      visibility: t.visibility || "private",
+                      content: t.content
+                    };
                     render();
                   }
                 },
@@ -1982,7 +2075,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                     pill(t.visibility === "public" ? "公开" : "私人", t.visibility === "public" ? "good" : "gold")
                   ),
                   el("small", {}, t.summary || "暂无简介"),
-                  el("small", { style: { color: "var(--accent)" } }, groupTitleOf(t.group))
+                  el("small", { style: { color: "var(--accent)" } },
+                    (Array.isArray(t.groups) && t.groups.length > 0)
+                      ? t.groups.map(groupTitleOf).join(" / ")
+                      : groupTitleOf(t.group)
+                  )
                 );
               }))
         ),
@@ -2022,6 +2119,20 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   )
                 )
               ),
+              Array.isArray(state.topicEditDraft.extraGroups) && state.topicEditDraft.extraGroups.length > 0
+                ? el("div", { className: "si-field" },
+                    el("label", {}, "附加分组（保存时自动保留）"),
+                    el("div", { className: "si-row" }, state.topicEditDraft.extraGroups.map(function (eg) {
+                      return el("span", { className: "si-pill dim", style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
+                        groupTitleOf(eg),
+                        canWrite ? btn("×", function () {
+                          state.topicEditDraft.extraGroups = state.topicEditDraft.extraGroups.filter(function (x) { return x !== eg; });
+                          render();
+                        }, "si-btn link", { title: "移除此附加分组", style: { padding: "0 2px" } }) : null
+                      );
+                    }))
+                  )
+                : null,
               el("div", { className: "si-field" },
                 el("label", {}, "简介"),
                 el("input", { type: "text", value: state.topicEditDraft.summary, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.summary = e.target.value; } })
@@ -2040,12 +2151,19 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   btn("保存专题", function () {
                     var d = state.topicEditDraft;
                     runAction("正在保存专题…", async function () {
+                      var finalGroups = [];
+                      if (d.group) finalGroups.push(d.group);
+                      var extras = Array.isArray(d.extraGroups) ? d.extraGroups : [];
+                      for (var ei = 0; ei < extras.length; ei++) {
+                        var eg = String(extras[ei] || "").trim();
+                        if (eg && finalGroups.indexOf(eg) < 0) finalGroups.push(eg);
+                      }
                       var payload = {
                         scopeId: snap.scopeId,
                         key: selected.key,
                         title: d.title,
                         summary: d.summary,
-                        group: d.group ? [d.group] : [],
+                        group: finalGroups,
                         visibility: d.visibility,
                         content: d.content
                       };
@@ -2055,7 +2173,14 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                     });
                   }, "si-btn primary", { disabled: !canWrite }),
                   btn("还原", function () {
-                    state.topicEditDraft = { title: selected.title, summary: selected.summary, group: selected.group || "", visibility: selected.visibility || "private", content: selected.content };
+                    state.topicEditDraft = {
+                      title: selected.title,
+                      summary: selected.summary,
+                      group: selected.group || "",
+                      extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
+                      visibility: selected.visibility || "private",
+                      content: selected.content
+                    };
                     render();
                   }, "si-btn", { disabled: !canWrite })
                 ),
@@ -2088,7 +2213,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   }
 
   function renderSparksView(snap) {
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
     var sparks = snap.sparks;
     var clusters = snap.sparkClusters;
     var activeCluster = state.sparkClusterId ? clusters.find(function (c) { return c.id === state.sparkClusterId; }) : null;
@@ -2251,6 +2376,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           btn([icon("plus", 14), "新建闪回"], function () { state.showNewSpark = !state.showNewSpark; render(); }, "si-btn primary sm", { disabled: !canWrite })
         )
       ),
+      renderReadOnlyBanner(),
       state.linkPickMode && linkSourceCard ? el("div", { className: "si-link-bar" },
         el("span", {},
           linkTargetCard
@@ -2494,7 +2620,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var cur = pending.find(function (c) { return c.candidateId === state.selectedConflictId; }) || pending[0];
     state.selectedConflictId = cur.candidateId;
     var choice = state.conflictChoice || "keep-current";
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
 
     if (typeof state.conflictManualDrafts[cur.candidateId] !== "string") {
       state.conflictManualDrafts[cur.candidateId] = cur.current || cur.proposed || "";
@@ -2535,6 +2661,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         el("h2", {}, "冲突处理"),
         pill(pending.length + " 条待处理", "danger")
       ),
+      renderReadOnlyBanner(),
       el("div", { className: "si-paper" },
         el("div", { className: "si-between" },
           el("h3", {}, "待处理清单"),
@@ -2577,9 +2704,14 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
               };
               if (cur.currentRev !== null && cur.currentRev !== undefined) payload.expectedRev = cur.currentRev;
               if (choice === "manual-merge") payload.manualBody = state.conflictManualDrafts[cur.candidateId] || "";
-              var res = await rpc("resolveConflict", payload);
-              state.conflictChoice = "keep-current";
-              await applyMutateResult(res, choice === "defer" ? "已暂时搁置该冲突" : "冲突处理结果已保存");
+              try {
+                var res = await rpc("resolveConflict", payload);
+                state.conflictChoice = "keep-current";
+                await applyMutateResult(res, choice === "defer" ? "已暂时搁置该冲突" : "冲突处理结果已保存");
+              } catch (err) {
+                try { await refreshSnapshot(); } catch (_e) {}
+                throw err;
+              }
             });
           }, "si-btn primary", { disabled: !canWrite })
         )
@@ -2590,7 +2722,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   /* ==================== View 7: 共享与授权 ==================== */
   function renderSharingView(snap) {
     var sh = snap.sharing;
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
 
     function toggleHost(spItem, hostName) {
       var nextAg = hostName === "antigravity" ? !spItem.antigravity : spItem.antigravity;
@@ -2599,6 +2731,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       if (nextDsh) hosts.push("dsh");
       if (nextAg) hosts.push("antigravity");
       runAction("正在更新共享授权…", async function () {
+        // 省略 workspaces 字段，让后端在存储锁内完整保留工作区白名单与已撤销工作区
         var res = await rpc("updateSharing", {
           action: "toggle-grant",
           personaId: spItem.personaId,
@@ -2614,6 +2747,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         el("h2", {}, "共享与授权"),
         el("small", {}, "控制哪些人设卡对 Antigravity 与 DSH 开放，以及各工作区的默认人设")
       ),
+      renderReadOnlyBanner(),
       el("div", { className: "si-paper" },
         el("h3", {}, "人设卡跨端授权"),
         sh.personas.length === 0
@@ -2624,6 +2758,18 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   el("strong", {}, spItem.name),
                   pill(spItem.antigravity ? "已共享给 Antigravity" : "未向 Antigravity 开放", spItem.antigravity ? "good" : "dim")
                 ),
+                Array.isArray(spItem.workspaces)
+                  ? el("div", { className: "si-row" },
+                      pill("仅限 " + spItem.workspaces.length + " 个工作区", "gold"),
+                      el("small", { className: "mono" }, spItem.workspaces.join("，"))
+                    )
+                  : null,
+                spItem.revokedWorkspaces && spItem.revokedWorkspaces.length > 0
+                  ? el("div", { className: "si-row" },
+                      pill("已撤销 " + spItem.revokedWorkspaces.length + " 个工作区", "danger"),
+                      el("small", { className: "mono" }, spItem.revokedWorkspaces.join("，"))
+                    )
+                  : null,
                 el("div", { className: "si-row" },
                   btn(spItem.antigravity ? "停用 Antigravity 授权" : "授权 Antigravity", function () { toggleHost(spItem, "antigravity"); }, spItem.antigravity ? "si-btn danger sm" : "si-btn primary sm", { disabled: !canWrite }),
                   btn(spItem.dsh ? "DSH 已允许" : "授权 DSH", function () { toggleHost(spItem, "dsh"); }, "si-btn sm", { disabled: !canWrite })
@@ -2640,14 +2786,17 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             onChange: function (e) {
               var pid = e.target.value;
               runAction("正在更新全局默认人设…", async function () {
-                var res = await rpc("updateSharing", { action: "set-global-default", personaId: pid });
-                await applyMutateResult(res, "已将全局默认人设设为「" + pid + "」");
+                var res = await rpc("updateSharing", { action: "set-global-default", personaId: pid || null });
+                await applyMutateResult(res, pid ? ("已将全局默认人设设为「" + pid + "」") : "已清空全局默认人设");
               });
             }
-          }, snap.personas.map(function (p) {
-            return el("option", { value: p.id, selected: p.id === sh.globalDefault }, p.name);
-          })),
-          el("small", {}, "未单独配置工作区绑定时，新对话将自动使用该人设卡。")
+          },
+            el("option", { value: "", selected: !sh.globalDefault }, "无（空白）"),
+            snap.personas.map(function (p) {
+              return el("option", { value: p.id, selected: p.id === sh.globalDefault }, p.name);
+            })
+          ),
+          el("small", {}, "仅未打开任何文件夹的空白对话使用此默认人设；已打开项目目录需在下方显式绑定，未绑定目录默认拒绝注入。")
         )
       ),
       el("div", { className: "si-paper" },
@@ -2684,7 +2833,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             el("thead", {}, el("tr", {}, el("th", {}, "工作区路径"), el("th", {}, "默认人设"), el("th", {}, "适用端"), el("th", {}, "操作"))),
             el("tbody", {},
               sh.workspaceDefaults.length === 0
-                ? el("tr", {}, el("td", { colspan: "4" }, el("small", {}, "暂无工作区单独映射，全部工作区均沿用全局默认人设")))
+                ? el("tr", {}, el("td", { colspan: "4" }, el("small", {}, "暂无工作区单独映射；打开未绑定的项目目录默认拒绝注入，请按需添加映射")))
                 : sh.workspaceDefaults.map(function (row) {
                     return el("tr", {},
                       el("td", { className: "mono" }, row.workspacePath),
@@ -2716,13 +2865,14 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var totalPages = Math.max(1, Math.ceil(list.length / per));
     curPage = Math.min(Math.max(1, curPage), totalPages);
     var slice = list.slice((curPage - 1) * per, curPage * per);
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
         el("h2", {}, "已归档"),
         el("small", {}, "归档内容不占常驻空间，点击条目即可展开查看全文")
       ),
+      renderReadOnlyBanner(),
       el("div", { className: "si-seg" },
         btn("已归档专题（" + archTopics.length + "）", function () { state.archivedTab = "topics"; render(); }, "si-seg-btn" + (!isSparks ? " on" : "")),
         btn("已归档闪回（" + archSparks.length + "）", function () { state.archivedTab = "sparks"; render(); }, "si-seg-btn" + (isSparks ? " on" : ""))
@@ -2877,7 +3027,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     }
 
     var tab = state.diagTab || "never";
-    var canWrite = canManageLibrary() && !state.busy;
+    var canWrite = canEditLibrary() && !state.busy;
     var bodyNode = null;
 
     if (tab === "never") {
@@ -3049,14 +3199,17 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             )
           ),
           el("div", { className: "si-field", style: { flex: "1 1 180px" } },
-            el("label", {}, "默认人设卡"),
+            el("label", {}, "默认人设卡（无目录空白对话生效）"),
             snap.personas.length > 0
               ? el("select", {
                   value: sf.defaultPersona,
                   onChange: function (e) { sf.defaultPersona = e.target.value; }
-                }, snap.personas.map(function (p) {
-                  return el("option", { value: p.id, selected: p.id === sf.defaultPersona }, p.name);
-                }))
+                },
+                  el("option", { value: "", selected: !sf.defaultPersona }, "无（空白）"),
+                  snap.personas.map(function (p) {
+                    return el("option", { value: p.id, selected: p.id === sf.defaultPersona }, p.name);
+                  })
+                )
               : el("input", { type: "text", value: sf.defaultPersona, onInput: function (e) { sf.defaultPersona = e.target.value; } })
           )
         ),
@@ -3091,7 +3244,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                 writeMode: sf.writeMode,
                 toolMode: sf.toolMode,
                 l2Enabled: Boolean(sf.l2Enabled),
-                defaultPersona: String(sf.defaultPersona || "").trim()
+                defaultPersona: String(sf.defaultPersona || "").trim() || null
               });
               await applyMutateResult(res, "设置已保存并立即生效");
             });
@@ -3240,7 +3393,16 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       var params = msg.params || {};
       var sc = extractToolPayload(params) || extractToolPayload(params.result);
       if (sc && sc.ok === true) {
-        adoptSnapshot(sc.snapshot || sc);
+        var candidate = (sc.snapshot && typeof sc.snapshot === "object") ? sc.snapshot : sc;
+        var isFullSnapshot = Array.isArray(candidate.personas)
+          || typeof candidate.needsInit === "boolean"
+          || typeof candidate.upgradeRequired === "boolean";
+        if (isFullSnapshot) {
+          adoptSnapshot(candidate);
+        } else if (typeof sc.tab === "string" && NAV_ITEMS.some(function (it) { return it.id === sc.tab; })) {
+          state.page = sc.tab;
+          render();
+        }
       }
       return;
     }

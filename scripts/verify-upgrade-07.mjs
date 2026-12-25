@@ -341,6 +341,7 @@ async function runFreshInstallCase({ mode, dir, createController }) {
       assert.equal(soulBlank.exists, false);
       assert.equal(soulBlank.persona, "global");
       assert.equal(soulBlank.content, "");
+      await call("memory_read", {}, "fresh");
       const coreAppend = await call("memory_append", { section: "初始", content: "空库第一条核心记忆" }, "fresh");
       assert.ok(coreAppend && coreAppend.operationId);
       const coreRead = await call("memory_read", {}, "fresh");

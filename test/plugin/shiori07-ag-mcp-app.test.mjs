@@ -25,6 +25,8 @@ import {
 } from "../../antigravity/server.mjs";
 import { createHookRuntimeFromEnv } from "../../antigravity/hook.mjs";
 import { createConflictStore } from "../../src/storage/conflict-store.mjs";
+import { createBindingStore } from "../../src/storage/binding-store.mjs";
+import vm from "node:vm";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -176,16 +178,24 @@ test("MCP Apps 协议元数据：resources/list、resources/read、tools/list �
   ]);
   assert.deepEqual(appRpc._meta?.ui?.visibility, ["app"]);
 
-  // 3) shiori_open_panel 在未初始化时纯只读返回 needsInit:true，不向磁盘写任何目录
-  const opened = await handler.handleMethod("tools/call", { name: "shiori_open_panel", arguments: {} });
+  // 3) shiori_open_panel 仅返回最小非敏感启动回执，不携带快照、不写盘；完整快照经 shiori_app_rpc 获取
+  const opened = await handler.handleMethod("tools/call", { name: "shiori_open_panel", arguments: { tab: "conflicts" } });
   assert.equal(opened.isError, undefined);
-  assert.equal(opened.content[0].text, "Shiori 0.7 管理面板已就绪。");
-  assert.equal(opened.structuredContent.ok, true);
-  assert.equal(opened.structuredContent.needsInit, true);
-  assert.equal(opened.structuredContent.upgradeRequired, false);
-  assert.equal(opened.structuredContent.libraryKind, "root-missing");
-  assert.equal(opened.structuredContent.suggestedDataRoot, path.join(base, "plugin-data", "shiori-data"));
-  assert.equal(await exists(opened.structuredContent.suggestedDataRoot), false, "getSnapshot/open_panel 不得写盘");
+  assert.equal(opened.content[0].text, "Shiori 0.7 管理面板已打开。");
+  assert.deepEqual(opened.structuredContent, {
+    ok: true,
+    opened: true,
+    tab: "conflicts",
+    panelUri: PANEL_RESOURCE_URI,
+  });
+  const snapInit = await callRpc(handler, "getSnapshot", {});
+  assert.equal(snapInit.isError, undefined);
+  assert.equal(snapInit.structuredContent.ok, true);
+  assert.equal(snapInit.structuredContent.needsInit, true);
+  assert.equal(snapInit.structuredContent.upgradeRequired, false);
+  assert.equal(snapInit.structuredContent.libraryKind, "root-missing");
+  assert.equal(snapInit.structuredContent.suggestedDataRoot, path.join(base, "plugin-data", "shiori-data"));
+  assert.equal(await exists(snapInit.structuredContent.suggestedDataRoot), false, "getSnapshot/open_panel 不得写盘");
   assert.equal(await exists(cfgFile), false, "open_panel 不得写出配置文件");
 });
 
@@ -587,7 +597,17 @@ test("真实 stdio 子进程：server.mjs 启动 MCP App 面板、独立初始�
   assert.match(resRead.result.contents[0].text, /Stdio Panel/);
 
   const opened = await mcp.request("tools/call", { name: "shiori_open_panel", arguments: {} });
-  assert.equal(opened.result.structuredContent.needsInit, true);
+  assert.deepEqual(opened.result.structuredContent, {
+    ok: true,
+    opened: true,
+    tab: "overview",
+    panelUri: PANEL_RESOURCE_URI,
+  });
+  const snapBefore = await mcp.request("tools/call", {
+    name: "shiori_app_rpc",
+    arguments: { action: "getSnapshot", payload: {} },
+  });
+  assert.equal(snapBefore.result.structuredContent.needsInit, true);
 
   const inited = await mcp.request("tools/call", {
     name: "shiori_app_rpc",
@@ -608,4 +628,261 @@ test("真实 stdio 子进程：server.mjs 启动 MCP App 面板、独立初始�
     const frame = JSON.parse(line);
     assert.equal(frame.jsonrpc, "2.0");
   }
+});
+
+test("审查修复回归（#3/#4/#5/#7/#8/#9/#10）：脱敏打开、冲突防覆盖与冻结保护、工作区保留、只读拦截、升级授权、多分组与默认卡统一", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-mcp-app-audit-fixes-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const pluginData = path.join(base, "plugin-data");
+  const cfgFile = path.join(pluginData, "shiori-antigravity.json");
+  const stateDir = path.join(pluginData, "ag-state");
+  const dataRoot = path.join(base, "lib");
+  const wsA = path.join(base, "ws-a");
+  const wsB = path.join(base, "ws-b");
+  const wsSub = path.join(wsA, "sub-revoked");
+  await mkdir(wsSub, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+
+  const env = { PLUGIN_DATA: pluginData, SHIORI_AG_CONFIG: cfgFile, SHIORI_AG_STATE_DIR: stateDir };
+  const { handler } = await createStandaloneMcpRuntime({ env });
+
+  const initRes = await callRpc(handler, "initLibrary", {
+    dataRoot,
+    defaultPersona: "alpha",
+    writeMode: "controlled",
+    toolMode: "standard",
+    l2Enabled: true,
+  });
+  assert.equal(initRes.isError, undefined);
+  const libraryId = initRes.structuredContent.snapshot.libraryId;
+
+  // #8 createPersona 默认仅授权 antigravity，不自动开通 dsh
+  const createBeta = await callRpc(handler, "createPersona", {
+    personaId: "beta",
+    content: "# Beta\n\nPRIVATE-BETA-SECRET\n",
+  });
+  assert.equal(createBeta.isError, undefined);
+  const betaShare = createBeta.structuredContent.snapshot.sharing.personas.find((p) => p.personaId === "beta");
+  assert.deepEqual(betaShare.hosts, ["antigravity"]);
+
+  // #5 shiori_open_panel 绝不夹带未共享或任何私有正文
+  const bs = createBindingStore({ dataRoot, libraryId });
+  await bs.setGrant({ personaId: "beta", hosts: ["dsh"] });
+  const openRes = await handler.handleMethod("tools/call", { name: "shiori_open_panel", arguments: {} });
+  assert.equal(openRes.isError, undefined);
+  assert.ok(!JSON.stringify([openRes.content, openRes.structuredContent]).includes("PRIVATE-BETA-SECRET"));
+  assert.equal(openRes.structuredContent.personas, undefined);
+
+  // #3 切换宿主授权时保留 workspaces 白名单与 revokedWorkspaces
+  await bs.setWorkspaceDefault({ host: "antigravity", workspacePath: wsB, personaId: "alpha" });
+  await bs.setGrant({ personaId: "alpha", hosts: ["antigravity", "dsh"], workspaces: [wsA] });
+  await bs.revokeGrant({ personaId: "alpha", workspacePath: wsSub });
+  const toggleOffDsh = await callRpc(handler, "updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    granted: true,
+    hosts: ["antigravity"],
+  });
+  assert.equal(toggleOffDsh.isError, undefined);
+  const alphaGrantAfter = await bs.getGrant("alpha");
+  assert.deepEqual(alphaGrantAfter.hosts, ["antigravity"]);
+  assert.equal(Array.isArray(alphaGrantAfter.workspaces), true);
+  assert.equal(alphaGrantAfter.workspaces.length, 1);
+  assert.equal(alphaGrantAfter.revokedWorkspaces.length, 1);
+  const hookRuntime = await createHookRuntimeFromEnv(env);
+  const deniedB = await hookRuntime.handleSessionStart({
+    hookEventName: "SessionStart",
+    conversationId: "conv-b",
+    rootConversationId: "conv-b",
+    workspacePaths: [wsB],
+  });
+  assert.equal(deniedB.decision, "denied");
+  const snapSharing = toggleOffDsh.structuredContent.snapshot.sharing.personas.find((p) => p.personaId === "alpha");
+  assert.equal(Array.isArray(snapSharing.workspaces), true);
+  assert.equal(Array.isArray(snapSharing.revokedWorkspaces), true);
+  assert.equal(snapSharing.revokedWorkspaces.length, 1);
+
+  // #4 冲突裁决：磁盘更新后拒绝覆盖；正文超限后保留冻结与待裁决；专题目标消失拒绝结案
+  const allow = () => ({ allowed: true, trustedAdmin: true, admin: true, isAdmin: true });
+  const cs = createConflictStore({ dataRoot, authorize: allow, verifyAdmin: allow });
+  const coreSnap = (await callRpc(handler, "getSnapshot", { scopeId: "alpha" })).structuredContent.core;
+  const coreCf = await cs.recordCandidate({
+    scopeId: "alpha",
+    operationId: "cf-core-stale",
+    actor: "dsh",
+    kind: "core",
+    target: "core",
+    base: "base",
+    current: coreSnap.body,
+    proposed: "proposal-B",
+    currentRevision: coreSnap.revision,
+    reason: "concurrent",
+  });
+  await callRpc(handler, "saveCore", { scopeId: "alpha", content: "newer-C", expectedRevision: coreSnap.revision });
+  const staleResolve = await callRpc(handler, "resolveConflict", {
+    scopeId: "alpha",
+    candidateId: coreCf.candidateId,
+    resolution: "accept-proposed",
+    expectedRev: coreSnap.revision,
+  });
+  assert.equal(staleResolve.isError, true);
+  assert.equal(staleResolve.structuredContent.error.code, "REVISION_CONFLICT");
+  assert.equal((await callRpc(handler, "getSnapshot", { scopeId: "alpha" })).structuredContent.core.body, "newer-C");
+
+  const personaSnap = (await callRpc(handler, "getSnapshot", { scopeId: "alpha" })).structuredContent.personas.find((p) => p.id === "alpha");
+  const personaCf = await cs.recordPersonaConflictAndFreeze({
+    scopeId: "alpha",
+    operationId: "cf-persona-budget",
+    actor: "dsh",
+    candidate: {
+      target: "alpha",
+      base: "base",
+      current: personaSnap.content,
+      proposed: "proposed",
+      currentRevision: personaSnap.revision,
+      reason: "concurrent",
+    },
+  });
+  const overBudget = await callRpc(handler, "resolveConflict", {
+    scopeId: "alpha",
+    candidateId: personaCf.candidateId,
+    resolution: "manual-merge",
+    expectedRev: personaSnap.revision,
+    manualBody: "x".repeat(13000),
+  });
+  assert.equal(overBudget.isError, true);
+  assert.equal(overBudget.structuredContent.error.code, "BUDGET_EXCEEDED");
+  const afterOverBudget = (await callRpc(handler, "getSnapshot", { scopeId: "alpha" })).structuredContent;
+  assert.equal(afterOverBudget.personas.find((p) => p.id === "alpha").frozen, true);
+  assert.equal(afterOverBudget.conflicts.find((c) => c.id === personaCf.candidateId).status, "pending");
+  // 合法裁决应正常落盘并解除冻结
+  const okResolve = await callRpc(handler, "resolveConflict", {
+    scopeId: "alpha",
+    candidateId: personaCf.candidateId,
+    resolution: "manual-merge",
+    expectedRev: personaSnap.revision,
+    manualBody: "# alpha\n\nMERGED-OK\n",
+  });
+  assert.equal(okResolve.isError, undefined, JSON.stringify(okResolve.structuredContent));
+  assert.equal(okResolve.structuredContent.snapshot.personas.find((p) => p.id === "alpha").frozen, false);
+
+  // #9 保存专题保留多分组并去重
+  await callRpc(handler, "createGroup", { scopeId: "alpha", key: "first", title: "第一组" });
+  await callRpc(handler, "createGroup", { scopeId: "alpha", key: "second", title: "第二组" });
+  await callRpc(handler, "createTopic", {
+    scopeId: "alpha",
+    key: "multi-grp",
+    title: "多分组专题",
+    summary: "测试保留附加分组",
+    group: ["first", "second"],
+    content: "body-v1",
+  });
+  const saveMulti = await callRpc(handler, "saveTopic", {
+    scopeId: "alpha",
+    key: "multi-grp",
+    group: ["first", "second", "first"],
+    content: "body-v2",
+  });
+  assert.equal(saveMulti.isError, undefined);
+  assert.deepEqual(
+    saveMulti.structuredContent.snapshot.topics.find((x) => x.key === "multi-grp").group,
+    ["first", "second"],
+  );
+
+  // #10 设置页修改 defaultPersona 同步到 bindingStore，无目录新会话立即生效
+  await callRpc(handler, "updateSharing", {
+    action: "toggle-grant",
+    personaId: "beta",
+    granted: true,
+    hosts: ["antigravity"],
+  });
+  const setDefaultBeta = await callRpc(handler, "saveSettings", { defaultPersona: "beta" });
+  assert.equal(setDefaultBeta.isError, undefined);
+  assert.equal(setDefaultBeta.structuredContent.snapshot.settings.defaultPersona, "beta");
+  assert.equal(setDefaultBeta.structuredContent.snapshot.sharing.globalDefault, "beta");
+  const hookAfterDefault = await createHookRuntimeFromEnv(env);
+  const blankBound = await hookAfterDefault.handleSessionStart({
+    hookEventName: "SessionStart",
+    conversationId: "conv-blank-beta",
+    rootConversationId: "conv-blank-beta",
+    workspacePaths: [],
+  });
+  assert.equal(blankBound.decision, "bound");
+  assert.match(blankBound.hookResult?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /PRIVATE-BETA-SECRET/);
+
+  // #7 只读模式拦截全部写库动作，同时允许通过 saveSettings 切回 controlled
+  const roRes = await callRpc(handler, "saveSettings", { writeMode: "read-only" });
+  assert.equal(roRes.isError, undefined);
+  const blockedCore = await callRpc(handler, "saveCore", { scopeId: "alpha", content: "illegal-ro" });
+  assert.equal(blockedCore.isError, true);
+  assert.equal(blockedCore.structuredContent.error.code, "READ_ONLY");
+  const blockedSharing = await callRpc(handler, "updateSharing", { action: "toggle-grant", personaId: "alpha", granted: false });
+  assert.equal(blockedSharing.isError, true);
+  assert.equal(blockedSharing.structuredContent.error.code, "READ_ONLY");
+  const backCtrl = await callRpc(handler, "saveSettings", { writeMode: "controlled" });
+  assert.equal(backCtrl.isError, undefined);
+  assert.equal(backCtrl.structuredContent.snapshot.settings.writeMode, "controlled");
+
+  // #8 0.6 复制升级：默认不共享未勾选旧卡，显式勾选时仅共享选定卡片
+  const legacyRoot = path.join(base, "legacy-two");
+  for (const id of ["business", "personal"]) {
+    await mkdir(path.join(legacyRoot, "persona"), { recursive: true });
+    await mkdir(path.join(legacyRoot, "scopes", id, "topics"), { recursive: true });
+    await writeFile(path.join(legacyRoot, "persona", `${id}.md`), `# ${id}\n`, "utf8");
+    await writeFile(path.join(legacyRoot, "scopes", id, "core.md"), `# core ${id}\n`, "utf8");
+  }
+  const upDefault = await callRpc(handler, "upgradeCopy", {
+    sourceRoot: legacyRoot,
+    targetRoot: path.join(base, "upgraded-none"),
+  });
+  assert.equal(upDefault.isError, undefined);
+  for (const sp of upDefault.structuredContent.snapshot.sharing.personas) {
+    assert.deepEqual(sp.hosts, ["dsh"], "未勾选卡片不得自动授权 antigravity");
+  }
+  assert.equal(upDefault.structuredContent.snapshot.sharing.globalDefault, null);
+
+  const upSelected = await callRpc(handler, "upgradeCopy", {
+    sourceRoot: legacyRoot,
+    targetRoot: path.join(base, "upgraded-one"),
+    sharedPersonas: ["personal"],
+    defaultPersona: "personal",
+  });
+  assert.equal(upSelected.isError, undefined);
+  assert.deepEqual(
+    upSelected.structuredContent.snapshot.sharing.personas.find((p) => p.personaId === "personal").hosts,
+    ["antigravity", "dsh"],
+  );
+  assert.deepEqual(
+    upSelected.structuredContent.snapshot.sharing.personas.find((p) => p.personaId === "business").hosts,
+    ["dsh"],
+  );
+  assert.equal(upSelected.structuredContent.snapshot.sharing.globalDefault, "personal");
+});
+
+test("panel.html CSP 约束、脚本文法与启动回执/多分组静态断言", async () => {
+  const html = await readFile(path.join(AG_DIR, "panel.html"), "utf8");
+  // 严格禁止危险 DOM 写入、动态求值、Web Storage 与外链
+  assert.equal(/\binnerHTML\b|\bouterHTML\b/.test(html), false, "panel.html 禁止使用 innerHTML/outerHTML");
+  assert.equal(/\beval\s*\(|new\s+Function\s*\(/.test(html), false, "panel.html 禁止使用 eval/new Function");
+  assert.equal(/\blocalStorage\b|\bsessionStorage\b/.test(html), false, "panel.html 禁止使用 localStorage/sessionStorage");
+  const urls = html.match(/https?:\/\/[^\s"'<>]+/gi) ?? [];
+  assert.deepEqual(
+    urls.filter((u) => u !== "http://www.w3.org/2000/svg"),
+    [],
+    "panel.html 禁止引入外链资源",
+  );
+
+  // 提取内联脚本并校验语法合法
+  const match = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, "panel.html 必须包含内联脚本");
+  new vm.Script(match[1], { filename: "panel.html" });
+
+  // 验证关键修复点存在于 panel.html
+  assert.match(html, /extraGroups/);
+  assert.match(html, /revokedWorkspaces/);
+  assert.match(html, /canEditLibrary/);
+  assert.match(html, /legacyPersonas/);
+  assert.match(html, /isFullSnapshot/);
+  assert.match(html, /仅未打开文件夹的对话使用全局默认人设/);
 });

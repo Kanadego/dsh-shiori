@@ -584,8 +584,12 @@ test("T07 真实 0.6 控制器单写 + Antigravity 只读侧同库读取（无�
     // 验证 DSH 占了一个座位；删除 state/current.json 以证明只读侧不回写指针
     const seatsBefore = await fsp.readdir(path.join(dataRoot, ".shiori-seats"));
     assert.equal(seatsBefore.length, 1, "DSH 应占一个唯一写席位");
+    const seatIdentityBefore = JSON.parse(
+      await fsp.readFile(path.join(dataRoot, ".shiori-seats", seatsBefore[0]), "utf8"),
+    );
     await fsp.rm(path.join(dataRoot, "state", "current.json"), { force: true });
     const treeBeforeRead = await listTree(dataRoot);
+    const businessTreeBefore = treeBeforeRead.filter((entry) => !entry.startsWith(".shiori-seats/"));
 
     const readA = await adapter.executeTool("memory_read", { topic: "secret-a" }, {
       "antigravity.google/conversation_id": "ag-a1",
@@ -607,10 +611,17 @@ test("T07 真实 0.6 控制器单写 + Antigravity 只读侧同库读取（无�
     assert.ok(preA.timing.readAt <= preA.timing.injectedAt);
 
     // 核心验证：只读侧不得开第二写席位、不得初始化文件、不得回写 state/current.json
+    // 允许原活着的 DSH 席位正常心跳续期（mtime/renewedAt 刷新），分别校验席位成员身份与业务文件树。
     const seatsAfter = await fsp.readdir(path.join(dataRoot, ".shiori-seats"));
     assert.deepEqual(seatsAfter, seatsBefore, "Antigravity 只读侧不得开第二写席位");
+    const seatIdentityAfter = JSON.parse(
+      await fsp.readFile(path.join(dataRoot, ".shiori-seats", seatsAfter[0]), "utf8"),
+    );
+    assert.equal(seatIdentityAfter.pid, seatIdentityBefore.pid, "既有 DSH 席位持有进程不得变化");
+    assert.equal(seatIdentityAfter.token, seatIdentityBefore.token, "既有 DSH 席位令牌不得变化");
     const treeAfterRead = await listTree(dataRoot);
-    assert.deepEqual(treeAfterRead, treeBeforeRead, "Antigravity 只读侧不得写入 dataRoot 或回写指针");
+    const businessTreeAfter = treeAfterRead.filter((entry) => !entry.startsWith(".shiori-seats/"));
+    assert.deepEqual(businessTreeAfter, businessTreeBefore, "Antigravity 只读侧不得写入 dataRoot 业务文件或回写指针");
 
     // B 项目（及指向 B 的 junction 别名）：未授权，无法读私有内容，仅可见公开 Topic
     const startB = await adapter.handleSessionStart({

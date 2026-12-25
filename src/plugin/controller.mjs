@@ -100,8 +100,10 @@ import {
 import { recallWithBudget, DEFAULT_SEMANTIC_BUDGET_MS } from "../sparks/budget-recall.mjs";
 // 0.7-06：进程内四态投递账（纯状态机，commitFn 仅做纯计算，真实落盘仍由 finalizeDelivery 唯一负责）。
 import { createDeliveryLedger, DELIVERY_STATES } from "../sparks/delivery-ledger.mjs";
-import { createBindingStore } from "../storage/binding-store.mjs";
+import { createBindingStore, normalizeWorkspacePath } from "../storage/binding-store.mjs";
 import { createConflictStore } from "../storage/conflict-store.mjs";
+import { createTaskLeaseStore, buildTaskKey } from "../storage/task-lease-store.mjs";
+import { evaluateGrantForContext } from "../host/access-policy.mjs";
 import { createPersonaAdapter } from "./persona.mjs";
 import { coreBudgetsOf, probeRootsWritable } from "./config.mjs";
 import { createStateStore } from "./state.mjs";
@@ -522,8 +524,19 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     if (modelDir === null) return semantic;
     return { ...semantic, local: { ...semantic.local, cacheDir: modelDir } };
   }
+  const semanticProviderOptions = (
+    createEmbeddingProviderImpl === createEmbeddingProvider
+    && settings.semantic.provider === "local"
+    && settings.writeMode !== "seat"
+    && typeof settings.dataRoot === "string"
+    && settings.dataRoot.length > 0
+  )
+    ? { daemon: { runtimeDir: join(settings.dataRoot, ".shiori-semantic-daemon") } }
+    : undefined;
   const semanticProvider = settings.semantic.provider === "local"
-    ? createEmbeddingProviderImpl(semanticProviderConfig())
+    ? (semanticProviderOptions !== undefined
+      ? createEmbeddingProviderImpl(semanticProviderConfig(), semanticProviderOptions)
+      : createEmbeddingProviderImpl(semanticProviderConfig()))
     : null;
 
   // 0.5 单飞并发防线（任务书硬要求 2）：语义索引所有写者共用的闸——写后增量
@@ -881,6 +894,83 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     });
   }
 
+  /**
+   * 0.7 默认 DSH 入口（bindingPolicy === null）的实时共享授权核验：
+   * - 无任何 grants.json 条目（单机旧库）→ 放行（active:false）；
+   * - 存在至少一条共享授权条目（已启用双端共享）→ 每次从磁盘实时核验（无内存缓存），
+   *   对非 global 人设强制检查 dsh 宿主授权、工作区白名单与 revokedWorkspaces；
+   * - grants.json 损坏或工作区路径非法 → fail-closed 拒绝。
+   */
+  async function evaluateLiveDshGrant({ scopeId, workspace = null, expectedEpoch = null } = {}) {
+    if (bindingPolicy !== null) {
+      return { active: false, allowed: true, reason: "policy-mode", epoch: null };
+    }
+    const store = await getPanelBindingStore();
+    if (!store) {
+      return { active: false, allowed: true, reason: "no-binding-store", epoch: null };
+    }
+    let allGrants;
+    try {
+      allGrants = await store.listGrants();
+    } catch {
+      return { active: true, allowed: false, reason: "grant-store-corrupt", epoch: null };
+    }
+    if (!allGrants || typeof allGrants !== "object" || Object.keys(allGrants).length === 0) {
+      return { active: false, allowed: true, reason: "legacy-unshared", epoch: null };
+    }
+    if (scopeId === NULL_PERSONA_SCOPE && !Object.hasOwn(allGrants, NULL_PERSONA_SCOPE)) {
+      return { active: true, allowed: true, reason: "global-fallback", epoch: null };
+    }
+    const grant = typeof scopeId === "string" && Object.hasOwn(allGrants, scopeId) ? allGrants[scopeId] : null;
+    if (!grant) {
+      return { active: true, allowed: false, reason: "persona-not-granted", epoch: null };
+    }
+    if (Number.isInteger(expectedEpoch) && grant.epoch !== expectedEpoch) {
+      return { active: true, allowed: false, reason: "stale-grant-epoch", epoch: grant.epoch ?? null };
+    }
+    const wsKind = workspace?.kind ?? "unknown";
+    if (wsKind === "unknown") {
+      if (grant.granted !== true) {
+        return { active: true, allowed: false, reason: "persona-revoked", epoch: grant.epoch ?? null };
+      }
+      if (!Array.isArray(grant.hosts) || !grant.hosts.includes("dsh")) {
+        return { active: true, allowed: false, reason: "host-not-granted", epoch: grant.epoch ?? null };
+      }
+      if (grant.workspaces === null && (!Array.isArray(grant.revokedWorkspaces) || grant.revokedWorkspaces.length === 0)) {
+        return { active: true, allowed: true, reason: "granted", epoch: grant.epoch ?? null };
+      }
+      return { active: true, allowed: false, reason: "workspace-unknown", epoch: grant.epoch ?? null };
+    }
+    let canonicalPaths = [];
+    if (wsKind === "single") {
+      try {
+        canonicalPaths = [normalizeWorkspacePath(workspace.path, "workspace.path")];
+      } catch {
+        return { active: true, allowed: false, reason: "workspace-invalid-path", epoch: grant.epoch ?? null };
+      }
+    } else if (wsKind === "multi") {
+      if (!Array.isArray(workspace.paths) || workspace.paths.length === 0) {
+        return { active: true, allowed: false, reason: "workspace-invalid-path", epoch: grant.epoch ?? null };
+      }
+      try {
+        canonicalPaths = workspace.paths.map((p, i) => normalizeWorkspacePath(p, `workspace.paths[${i}]`));
+      } catch {
+        return { active: true, allowed: false, reason: "workspace-invalid-path", epoch: grant.epoch ?? null };
+      }
+    }
+    const verdict = evaluateGrantForContext(grant, {
+      host: "dsh",
+      canonicalPaths,
+      workspaceKind: wsKind,
+    });
+    return {
+      active: true,
+      allowed: verdict.allowed === true,
+      reason: verdict.reason ?? (verdict.allowed ? "granted" : "denied"),
+      epoch: grant.epoch ?? null,
+    };
+  }
+
   // B1：宿主 workingDirectory 服务只读解析（get 纯投影读；绝不 ensure()）。
   // B1-c：所有 scope 归属（工具/装配/管理/压缩事件）共用这一个 projection 读。
   function projectWorkspaceForSession(session) {
@@ -978,12 +1068,19 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       scopeId,
       maxChars: settings.budgets.persona.maxChars,
     }, { nowIso });
+    const txProtected = settings.writeMode !== "seat";
+    const sharedConflictStore = txProtected ? ensureSharedConflictStore() : null;
     const service = await createService({
       root: settings.dataRoot,
       activeScopeId: scopeId,
       config: coreBudgetsOf(settings.budgets),
       personaAdapter,
       now,
+      ...(txProtected ? {
+        txMode: true,
+        conflictMode: true,
+        ...(sharedConflictStore ? { conflictStore: sharedConflictStore } : {}),
+      } : {}),
     });
     const sparkStore = await createSparkStore({ root: settings.dataRoot, scopeId });
     // ── 0.5 写后增量向量维护（任务书硬要求 1/2/3；provider 关闭时整段跳过，
@@ -1116,6 +1213,23 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           resource: request?.resource,
         });
       }
+      const isPublicTopicRead = request?.resource?.kind === "topic"
+        && request?.resource?.visibility === "public"
+        && (request?.action === "read" || request?.action === "search");
+      if ((access.bindingPolicy ?? bindingPolicy) === null && access.liveGrantScopeId && !isPublicTopicRead) {
+        const liveGrant = await evaluateLiveDshGrant({
+          scopeId: access.liveGrantScopeId,
+          workspace: access.liveGrantWorkspace ?? access.policyCtx?.workspace ?? null,
+          expectedEpoch: request?.expectedEpoch ?? access.liveGrantEpoch ?? null,
+        });
+        if (!liveGrant.allowed) {
+          fail("UNAUTHORIZED", `tool access denied: ${liveGrant.reason}`, {
+            reason: liveGrant.reason,
+            action: request?.action,
+            resource: request?.resource,
+          });
+        }
+      }
       return decision;
     };
     const sparkStoreGuarded = new Proxy(sparkStoreForScope, {
@@ -1223,11 +1337,11 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           };
         }
         if (prop === "readTopic") {
-          return async (key) => {
+          return async (key, ...rest) => {
             const access = toolAccessContext.getStore();
             let topic;
             try {
-              topic = await service.readTopic(key);
+              topic = await service.readTopic(key, ...rest);
             } catch (error) {
               // 阻塞子代理或无权访问者借 NOT_FOUND 回退读取私有 groups.json
               if (error?.code === "NOT_FOUND" && access?.identity?.subagent) {
@@ -1246,21 +1360,21 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           };
         }
         if (prop === "readCoreView") {
-          return async () => {
+          return async (...rest) => {
             const access = toolAccessContext.getStore();
             if (access) {
               await requireToolAuth(access, { action: "read", resource: { kind: "core", key: null, visibility: null } });
             }
-            return service.readCoreView();
+            return service.readCoreView(...rest);
           };
         }
         if (prop === "readPersona") {
-          return async () => {
+          return async (...rest) => {
             const access = toolAccessContext.getStore();
             if (access) {
               await requireToolAuth(access, { action: "read", resource: { kind: "persona", key: null, visibility: null } });
             }
-            return service.readPersona();
+            return service.readPersona(...rest);
           };
         }
         if (prop === "mutate") {
@@ -1303,6 +1417,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // M3：sessionId 取自 dispatchTool 的 AsyncLocalStorage 证据（真实会话 id，
     // 供工具侧「当前会话锁定」身份校验），不再固定 null。
     const getSessionInfo = () => ({
+      actor: "dsh",
       sessionId: toolSessionContext.getStore()?.sessionId ?? null,
       scopeId,
     });
@@ -1330,6 +1445,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         // 0.5-2B R3：事件账本（memory_read 正文→read、组目录→group_list、
         // memory_search 命中→search_hit、memory_append/rewrite 成功→updated）。
         activity: topicActivity,
+        ...(txProtected && service.editBaselineTracker ? { editBaselineTracker: service.editBaselineTracker } : {}),
       }),
       createTopicCreateTool({
         service: serviceForTools,
@@ -2047,12 +2163,37 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         }
         fail("UNAUTHORIZED", `tool "${name}" denied: ${decision.reason}`, { name, reason: decision.reason });
       }
-      const expectedEpoch = decision.binding?.epoch ?? null;
+      let liveGrant = { active: false, allowed: true, reason: "policy-mode", epoch: null };
+      if (bindingPolicy === null && !identity.subagent && !identity.forged && identity.role !== "unknown") {
+        liveGrant = await evaluateLiveDshGrant({ scopeId: scope.scopeId, workspace: policyCtx.workspace });
+        if (!liveGrant.allowed) {
+          turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+          sessionSections.delete(identity.sessionId);
+          ctrl.sectionCache.delete(scope.scopeId);
+          if (toolReq.resourceKind === "topic" && name === "memory_read") {
+            return readPublicOnlyTopic({
+              topicKey: toolReq.key,
+              identity,
+              policyCtx,
+              bindingScopeId: scope.scopeId,
+              agent: exec?.agent ?? null,
+              session: exec?.agent?.session ?? null,
+            });
+          }
+          fail("UNAUTHORIZED", `tool "${name}" denied: ${liveGrant.reason}`, { name, reason: liveGrant.reason });
+        }
+      }
+      const expectedEpoch = decision.binding?.epoch ?? (liveGrant.active ? liveGrant.epoch : null);
       effectiveAuth = {
         identity,
         policyCtx,
         bindingPolicy,
         expectedEpoch,
+        ...(liveGrant.active ? {
+          liveGrantScopeId: scope.scopeId,
+          liveGrantWorkspace: policyCtx.workspace,
+          liveGrantEpoch: liveGrant.epoch,
+        } : {}),
         action: toolReq.action,
         resource: {
           kind: toolReq.resourceKind,
@@ -2075,6 +2216,17 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         return copy;
       };
       if (WRITE_TOOL_NAMES.has(name)) {
+        // 写路径落盘前复核实时共享授权，阻断中途撤权后的延迟写入。
+        if (bindingPolicy === null && effectiveAuth?.liveGrantScopeId) {
+          const recheck = await evaluateLiveDshGrant({
+            scopeId: effectiveAuth.liveGrantScopeId,
+            workspace: effectiveAuth.liveGrantWorkspace ?? effectiveAuth.policyCtx?.workspace ?? null,
+            expectedEpoch: effectiveAuth.liveGrantEpoch ?? null,
+          });
+          if (!recheck.allowed) {
+            fail("UNAUTHORIZED", `tool "${name}" denied: ${recheck.reason}`, { name, reason: recheck.reason });
+          }
+        }
         if (typeof payload.operationId === "string" && payload.operationId.length > 0) {
           operationId = payload.operationId;
         } else if (payload.operationId === undefined || payload.operationId === null) {
@@ -2096,6 +2248,12 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         { sessionId: scope.sessionId },
         () => toolAccessContext.run(effectiveAuth, () => tool.execute(payload, exec)),
       );
+      if (name === "topic_create" && result?.created === true && typeof result.topic === "string"
+        && typeof resources.service.readTopic === "function") {
+        try {
+          await resources.service.readTopic(result.topic, { actor: "dsh", sessionId: scope.sessionId ?? null });
+        } catch { /* 新建专题的基准镜像失败不阻断返回 */ }
+      }
       if (WRITE_TOOL_NAMES.has(name)) {
         await state.toolOpStore.record(scope.scopeId, name, operationId, fingerprintPayload(), result);
       }
@@ -2190,11 +2348,36 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           const reason = `workspace-${policyCtx?.workspace?.kind ?? "unknown"}`;
           fail("UNAUTHORIZED", `tool "${name}" denied: ${reason}`, { name, reason });
         }
+        let liveGrant = { active: false, allowed: true, reason: "policy-mode", epoch: null };
+        if (bindingPolicy === null && !identity.subagent && !identity.forged && identity.role !== "unknown") {
+          liveGrant = await evaluateLiveDshGrant({ scopeId: scope.scopeId, workspace: policyCtx.workspace });
+          if (!liveGrant.allowed) {
+            turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+            sessionSections.delete(identity.sessionId);
+            ctrl.sectionCache.delete(scope.scopeId);
+            if (toolReq.resourceKind === "topic" && name === "memory_read") {
+              return trackInFlight(readPublicOnlyTopic({
+                topicKey: toolReq.key,
+                identity,
+                policyCtx,
+                bindingScopeId: scope.scopeId,
+                agent: evidence.agent,
+                session: evidence.agent?.session ?? null,
+              }));
+            }
+            fail("UNAUTHORIZED", `tool "${name}" denied: ${liveGrant.reason}`, { name, reason: liveGrant.reason });
+          }
+        }
         const authContext = {
           identity,
           policyCtx,
           bindingPolicy,
-          expectedEpoch: auth.binding?.epoch ?? null,
+          expectedEpoch: auth.binding?.epoch ?? (liveGrant.active ? liveGrant.epoch : null),
+          ...(liveGrant.active ? {
+            liveGrantScopeId: scope.scopeId,
+            liveGrantWorkspace: policyCtx.workspace,
+            liveGrantEpoch: liveGrant.epoch,
+          } : {}),
           action: toolReq.action,
           resource: {
             kind: toolReq.resourceKind,
@@ -2375,7 +2558,18 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         noteIndex(evidence.sessionId, null, "unavailable");
         return result;
       }
-      const authEpoch = Number.isInteger(authInject.binding?.epoch) ? authInject.binding.epoch : null;
+      const liveGrant = await evaluateLiveDshGrant({ scopeId: scope.scopeId, workspace: policyCtx.workspace });
+      if (!liveGrant.allowed) {
+        turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+        sessionSections.delete(identity.sessionId);
+        ctrl.sectionCache.delete(scope.scopeId);
+        clearResultSections();
+        noteIndex(evidence.sessionId, null, "unavailable");
+        return result;
+      }
+      const authEpoch = Number.isInteger(authInject.binding?.epoch)
+        ? authInject.binding.epoch
+        : (liveGrant.active && Number.isInteger(liveGrant.epoch) ? liveGrant.epoch : null);
 
       const frozenResult = await turnSnapshot.getOrFreezePromptView({
         sessionId: identity.sessionId,
@@ -2394,6 +2588,17 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
             const persona = await resources.service.readPersona();
             // L0：persona adapter 已保 lastvalid；stale 由 read() 标注并诊断。
             localReadable.set(SECTION_PERSONA, persona?.text ?? "");
+            if (typeof resources.service.captureEditBaseline === "function") {
+              try {
+                resources.service.captureEditBaseline({
+                  editor: { actor: "dsh", sessionId: identity.sessionId },
+                  kind: "persona",
+                  key: null,
+                  baseRevision: persona?.revision ?? null,
+                  text: persona?.text ?? "",
+                });
+              } catch { /* 基准记录失败不阻断提示词装配 */ }
+            }
           } catch (error) {
             // 非法卡且无 lastvalid：跳过 persona section（保留宿主原样），计诊断。
             ctrl.diag.assemblySkips.push(`persona(${scope.scopeId}): ${error instanceof Error ? error.message : String(error)}`);
@@ -2404,6 +2609,17 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           try {
             const view = await resources.service.readCoreView();
             let coreText = view?.text ?? "";
+            if (typeof resources.service.captureEditBaseline === "function") {
+              try {
+                resources.service.captureEditBaseline({
+                  editor: { actor: "dsh", sessionId: identity.sessionId },
+                  kind: "core",
+                  key: null,
+                  baseRevision: view?.revision ?? null,
+                  text: typeof view?.body === "string" ? view.body : coreText,
+                });
+              } catch { /* 基准记录失败不阻断提示词装配 */ }
+            }
             const hardCap = settings.budgets.core.hardCapChars;
             if (coreText.length > hardCap) {
               const lastvalid = await state.projectionStore.loadL1(scope.scopeId);
@@ -2879,6 +3095,13 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       sessionSections.delete(identity.sessionId);
       return next();
     }
+    const liveGrantSpark = await evaluateLiveDshGrant({ scopeId: scope.scopeId, workspace: policyCtx.workspace });
+    if (!liveGrantSpark.allowed) {
+      turnSnapshot.invalidateSession({ sessionId: identity.sessionId, storeId: identity.storeId });
+      sessionSections.delete(identity.sessionId);
+      ctrl.sectionCache.delete(scope.scopeId);
+      return next();
+    }
     // 仅扫描可信新的人类用户输入：source.kind=user 且 role=user；不扫历史 /
     // 插件附件 / tool / subagent 报告 / 心跳注入。稳定原始 eventId = Message.id。
     const human = (Array.isArray(payload?.messages) ? payload.messages : [])
@@ -3211,6 +3434,117 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
   // 评估只读（HOST_LOCKED 也允许——只读宿主「不执行 auto，评估只读展示」）；
   // 执行/撤销经 assertWritableForAuto（座位守卫）+ service.mutate（CAS + journal
   // operationId 幂等）。诊断汇只更新 ctrl.auto / ctrl.diag，绝不外溢打断主流程。
+  // 0.7 后台任务租约：transaction 模式下为 autoEngine 接入可持久化任期护栏，
+  // 同一物理库上多默认实例仅单方执行、旧任期失约后禁止续写或提交；stop() 时释放活动租约。
+  const taskLeaseStore = (settings.writeMode !== "seat" && typeof settings.dataRoot === "string" && settings.dataRoot.length > 0 && !isInert)
+    ? createTaskLeaseStore({ dataRoot: settings.dataRoot, now: () => now().getTime() })
+    : null;
+  const bgLeaseInstanceId = `dsh-${settings.ownerId}-${process.pid}-${randomUUID().slice(0, 8)}`;
+  const autoLeaseContext = new AsyncLocalStorage();
+  const activeBgLeases = new Map();
+
+  async function releaseActiveBgLeases(reason = "controller-stop") {
+    if (!taskLeaseStore || activeBgLeases.size === 0) return;
+    const entries = [...activeBgLeases.values()];
+    activeBgLeases.clear();
+    for (const held of entries) {
+      try {
+        await taskLeaseStore.releaseLease({
+          taskId: held.taskId,
+          instanceId: bgLeaseInstanceId,
+          term: held.term,
+          reason,
+        });
+      } catch { /* 停机释放时租约可能已过期或被接管，忽略即可 */ }
+    }
+  }
+
+  async function withAutoTaskLease(scopeId, fn) {
+    if (!taskLeaseStore || typeof scopeId !== "string" || scopeId.length === 0) return fn();
+    if (!ctrl.started || (ctrl.readonlyGuard?.status?.().writable ?? true) !== true) return fn();
+    if (autoLeaseContext.getStore()) return fn();
+    const taskId = buildTaskKey({
+      dataRoot: settings.dataRoot,
+      scopeId,
+      taskType: "forgetting",
+      windowKey: "auto-forgetting",
+    });
+    const acquired = await taskLeaseStore.acquireLease({
+      taskId,
+      scopeId,
+      taskType: "forgetting",
+      instanceId: bgLeaseInstanceId,
+      leaseTtlMs: 60_000,
+    });
+    if (!acquired || acquired.acquired !== true) {
+      fail("LEASE_UNAVAILABLE", `background auto task lease is held by another instance (${acquired?.reason ?? "already-leased"})`, {
+        taskId,
+        scopeId,
+        reason: acquired?.reason ?? "already-leased",
+        holderInstanceId: acquired?.holderInstanceId ?? null,
+      });
+    }
+    const held = { taskId, scopeId, term: acquired.term };
+    activeBgLeases.set(taskId, held);
+    try {
+      return await autoLeaseContext.run(held, fn);
+    } finally {
+      if (activeBgLeases.get(taskId) === held) activeBgLeases.delete(taskId);
+      try {
+        await taskLeaseStore.releaseLease({
+          taskId: held.taskId,
+          instanceId: bgLeaseInstanceId,
+          term: held.term,
+          reason: "auto-op-complete",
+        });
+      } catch { /* 已被接管或过期时由 assertTermActive 拦截，释放失败忽略 */ }
+    }
+  }
+
+  const autoLeaseGuard = taskLeaseStore
+    ? async (_kind, info) => {
+        const held = autoLeaseContext.getStore();
+        if (held) {
+          const check = await taskLeaseStore.assertTermActive({
+            taskId: held.taskId,
+            instanceId: bgLeaseInstanceId,
+            term: held.term,
+          });
+          return check === true || check?.active === true;
+        }
+        const scopeId = typeof info?.scopeId === "string" && info.scopeId.length > 0 ? info.scopeId : NULL_PERSONA_SCOPE;
+        const taskId = buildTaskKey({
+          dataRoot: settings.dataRoot,
+          scopeId,
+          taskType: "forgetting",
+          windowKey: "auto-forgetting",
+        });
+        const acquired = await taskLeaseStore.acquireLease({
+          taskId,
+          scopeId,
+          taskType: "forgetting",
+          instanceId: bgLeaseInstanceId,
+          leaseTtlMs: 60_000,
+        });
+        if (!acquired || acquired.acquired !== true) return false;
+        try {
+          const check = await taskLeaseStore.assertTermActive({
+            taskId,
+            instanceId: bgLeaseInstanceId,
+            term: acquired.term,
+          });
+          return check === true || check?.active === true;
+        } finally {
+          await taskLeaseStore.releaseLease({
+            taskId,
+            instanceId: bgLeaseInstanceId,
+            term: acquired.term,
+            reason: "auto-guard-check",
+          }).catch(() => {});
+        }
+      }
+    : null;
+
   const autoReplaySource = createAutoReplaySource({ dataRoot: settings.dataRoot, stateRoot: settings.stateRoot });
   const autoEngine = createAutoEngine({
     nowIso,
@@ -3227,6 +3561,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     store: state.autoStore ?? null,
     isStarted: () => ctrl.started,
     readonlyGuard: () => ctrl.readonlyGuard,
+    ...(autoLeaseGuard ? { leaseGuard: autoLeaseGuard } : {}),
     // L1 软水位（§11.2.1 辅助入口）：读水位采样侧表最新一条，l1Chars 逼近
     // softChars 即武装。只触发分析，绝不缩短 S、绝不降低冷却阈值。采样缺失
     // （低频节流）或读失败按未武装降级——水位是尽力而为的辅助信号。
@@ -3276,11 +3611,32 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     },
   });
 
+  if (taskLeaseStore) {
+    const rawEvaluate = autoEngine.evaluate.bind(autoEngine);
+    const rawApply = autoEngine.apply.bind(autoEngine);
+    const rawUndo = autoEngine.undo.bind(autoEngine);
+    autoEngine.evaluate = (args) => withAutoTaskLease(args?.scopeId, () => rawEvaluate(args));
+    autoEngine.apply = (args) => withAutoTaskLease(args?.scopeId, () => rawApply(args));
+    autoEngine.undo = (args) => withAutoTaskLease(args?.scopeId, () => rawUndo(args));
+  }
+
   // ── 0.7 · T27：面板后端（panelV07）可信注入面 ──────────────────────────
   // controller 已有资源在此集中交给 panel-v07 服务；服务只做入口守门、
   // 能力编排与用户提示，不开第二套持久化。
   let panelBindingStoreInstance = bindingStore ?? null;
   let panelConflictStoreInstance = conflictStore ?? null;
+
+  function ensureSharedConflictStore() {
+    if (panelConflictStoreInstance !== null) return panelConflictStoreInstance;
+    if (typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return null;
+    panelConflictStoreInstance = createConflictStore({
+      dataRoot: settings.dataRoot,
+      now: () => nowIso(),
+      authorize: panelConflictAuthorize,
+      verifyAdmin: panelConflictVerifyAdmin,
+    });
+    return panelConflictStoreInstance;
+  }
 
   async function getPanelBindingStore() {
     if (panelBindingStoreInstance !== null) return panelBindingStoreInstance;
@@ -3304,15 +3660,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   async function getPanelConflictStore() {
     if (panelConflictStoreInstance !== null) return panelConflictStoreInstance;
-    if (typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return null;
     if (!ctrl.started) return null;
-    panelConflictStoreInstance = createConflictStore({
-      dataRoot: settings.dataRoot,
-      now: () => nowIso(),
-      authorize: panelConflictAuthorize,
-      verifyAdmin: panelConflictVerifyAdmin,
-    });
-    return panelConflictStoreInstance;
+    return ensureSharedConflictStore();
   }
 
   async function getPanelAccessContext(rawTrustedContext) {
@@ -3377,48 +3726,147 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     try { return await state.diagnosticsStore.readRecords(scopeId); } catch { return []; }
   }
 
-  async function applyPanelResolvedContent({ scopeId, kind, target, merged, operationId }) {
-    if (!ctrl.started || typeof scopeId !== "string" || scopeId.length === 0) return;
-    const resources = ctrl.scopes.get(scopeId) ?? await resourcesFor(scopeId);
+  function extractRawRevisionFromToken(rev) {
+    if (typeof rev !== "string" || !rev.startsWith("shiori-r1.")) return rev ?? null;
+    const parts = rev.split(".");
+    if (parts.length !== 3) return rev;
+    try {
+      const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+      if (parsed && typeof parsed === "object" && Object.prototype.hasOwnProperty.call(parsed, "sourceRevision")) {
+        return parsed.sourceRevision ?? null;
+      }
+    } catch { /* 非法 token 按原串返回 */ }
+    return rev;
+  }
+
+  function conflictApplyOpIdFor(operationId) {
     const safeOp = String(operationId || "resolve").replace(/[^\x21-\x7e]/g, "_");
-    const applyOpId = `conflict-apply-${safeOp}`.slice(0, 128);
+    return `conflict-apply-${safeOp}`.slice(0, 128);
+  }
+
+  async function readPanelCurrentTarget({ scopeId, kind, target }) {
+    if (!ctrl.started || typeof scopeId !== "string" || scopeId.length === 0) return null;
+    const resources = ctrl.scopes.get(scopeId) ?? await resourcesFor(scopeId);
     if (kind === "persona") {
       const cur = await resources.personaAdapter.read();
-      await resources.personaAdapter.commit({
-        operationId: applyOpId,
-        changes: [{ kind: "persona", text: merged, expectedRevision: cur?.revision ?? null }],
-      });
-      return;
+      const exists = cur?.text !== null && cur?.text !== undefined;
+      return {
+        exists,
+        body: exists ? cur.text : "",
+        revision: cur?.revision ?? null,
+        rawRevision: cur?.revision ?? null,
+        commitRevision: cur?.revision ?? null,
+      };
     }
     if (kind === "core") {
       const cur = await resources.service.readCore();
-      await resources.service.mutate({
-        operationId: applyOpId,
-        changes: [{ kind: "core", text: merged, expectedRevision: cur?.revision ?? null }],
-      });
-      return;
+      const rawRev = extractRawRevisionFromToken(cur?.revision ?? null);
+      const exists = rawRev !== null || (typeof cur?.text === "string" && cur.text.length > 0);
+      return {
+        exists,
+        body: typeof cur?.text === "string" ? cur.text : "",
+        revision: rawRev ?? cur?.revision ?? null,
+        rawRevision: rawRev,
+        commitRevision: cur?.revision ?? null,
+      };
     }
     if (kind === "topic") {
       const topicKey = typeof target === "string" && target.startsWith("topic:") ? target.slice(6) : String(target || "");
-      if (!topicKey) return;
-      const cur = await resources.service.readTopic(topicKey);
-      await resources.service.mutate({
+      if (!topicKey) {
+        return { exists: false, body: "", revision: null, rawRevision: null, commitRevision: null };
+      }
+      try {
+        const cur = await resources.service.readTopic(topicKey);
+        const rawRev = extractRawRevisionFromToken(cur?.revision ?? null);
+        return {
+          exists: true,
+          body: typeof cur?.body === "string" ? cur.body : "",
+          revision: rawRev ?? cur?.revision ?? null,
+          rawRevision: rawRev,
+          commitRevision: cur?.revision ?? null,
+          topicMeta: cur,
+        };
+      } catch (error) {
+        if (error?.code === "NOT_FOUND") {
+          return { exists: false, body: "", revision: null, rawRevision: null, commitRevision: null };
+        }
+        throw error;
+      }
+    }
+    return null;
+  }
+
+  async function hasAppliedConflictOp({ scopeId, kind, operationId }) {
+    if (typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return false;
+    const applyOpId = conflictApplyOpIdFor(operationId);
+    if (kind === "persona") {
+      const opFile = join(settings.dataRoot, "persona", ".ops", scopeId, `${applyOpId}.json`);
+      return (await readFileOrNull(opFile)) !== null;
+    }
+    try {
+      const journals = await listJournals(settings.dataRoot);
+      if (journals.some((j) => !j.corrupted && j.operationId === applyOpId && j.phase === "committed")) {
+        return true;
+      }
+    } catch { /* ignore */ }
+    const receiptFile = join(settings.dataRoot, ".tx-receipts", scopeId, `${applyOpId}.json`);
+    return (await readFileOrNull(receiptFile)) !== null;
+  }
+
+  async function applyPanelResolvedContent({ scopeId, kind, target, merged, operationId, expectedRevision, liveTarget }) {
+    if (!ctrl.started || typeof scopeId !== "string" || scopeId.length === 0) return null;
+    const resources = ctrl.scopes.get(scopeId) ?? await resourcesFor(scopeId);
+    const applyOpId = conflictApplyOpIdFor(operationId);
+    const casRevision = expectedRevision !== undefined
+      ? expectedRevision
+      : (liveTarget ? (liveTarget.commitRevision ?? null) : null);
+    if (kind === "persona") {
+      const commit = await resources.personaAdapter.commit({
+        operationId: applyOpId,
+        changes: [{ kind: "persona", text: merged, expectedRevision: casRevision }],
+      });
+      return {
+        resultRevision: commit?.changes?.[0]?.afterRevision ?? sha256Buffer(Buffer.from(merged, "utf8")),
+      };
+    }
+    if (kind === "core") {
+      const commit = await resources.service.mutate({
+        operationId: applyOpId,
+        changes: [{ kind: "core", text: merged, expectedRevision: casRevision }],
+      });
+      return {
+        resultRevision: commit?.changes?.[0]?.afterRevision ?? sha256Buffer(Buffer.from(merged, "utf8")),
+      };
+    }
+    if (kind === "topic") {
+      const topicKey = typeof target === "string" && target.startsWith("topic:") ? target.slice(6) : String(target || "");
+      if (!topicKey) fail("NOT_FOUND", `topic target "${String(target)}" is invalid`, { target });
+      const cur = liveTarget?.topicMeta ?? await resources.service.readTopic(topicKey);
+      const commit = await resources.service.mutate({
         operationId: applyOpId,
         changes: [{
           kind: "topic",
           key: topicKey,
           text: merged,
-          ...(cur?.title !== undefined ? { title: cur.title } : {}),
-          ...(cur?.summary !== undefined ? { summary: cur.summary } : {}),
-          ...(Array.isArray(cur?.group) ? { group: cur.group } : {}),
-          ...(typeof cur?.pinned === "boolean" ? { pinned: cur.pinned } : {}),
-          ...(cur?.retention !== undefined ? { retention: cur.retention } : {}),
-          ...(cur?.archivedAt !== undefined ? { archivedAt: cur.archivedAt } : {}),
-          expectedRevision: cur?.revision ?? null,
+          expectedRevision: casRevision,
+          topic: {
+            ...(cur?.title !== undefined ? { title: cur.title } : {}),
+            ...(cur?.summary !== undefined ? { summary: cur.summary } : {}),
+            ...(Array.isArray(cur?.group) ? { group: cur.group } : {}),
+            ...(typeof cur?.pinned === "boolean" ? { pinned: cur.pinned } : {}),
+            ...(cur?.retention !== undefined ? { retention: cur.retention } : {}),
+            ...(cur?.archivedAt !== undefined ? { archivedAt: cur.archivedAt } : {}),
+          },
         }],
       });
+      return {
+        resultRevision: commit?.changes?.[0]?.afterRevision ?? sha256Buffer(Buffer.from(merged, "utf8")),
+      };
     }
+    return null;
   }
+  applyPanelResolvedContent.readCurrentTarget = readPanelCurrentTarget;
+  applyPanelResolvedContent.hasAppliedOp = hasAppliedConflictOp;
 
   let groupingBusy = false;
   const { management: managementFacade } = createManagement({
@@ -3454,6 +3902,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     getRecallStats: (args) => panelRecallStats(args),
     getSemanticStatus: (scopeId) => semanticDiagnostics(scopeId),
     getSemanticConfig: () => settings.semantic,
+    maxCharsFor: (kind) => (kind === "persona"
+      ? settings.budgets.persona.maxChars
+      : (kind === "core" ? settings.budgets.core.hardCapChars : null)),
     applyResolvedContent: applyPanelResolvedContent,
     notificationProbe,
     now: () => now(),
@@ -4214,6 +4665,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     }
     // 5) P-C：撤严格描述符（withdraw → 下代干净重注册；stop→再启窗口内
     //    gateway 报 definition-unavailable，与「服务不在场」同窗，见 REPORT）。
+    await releaseActiveBgLeases(`controller-${phase}`);
     if (ctrl.typertRpc?.disposer) {
       try {
         ctrl.typertRpc.disposer();

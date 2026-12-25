@@ -748,6 +748,26 @@ export function createPanelV07Service(options = {}) {
     }
   }
 
+  function extractRawRevision(rev) {
+    if (typeof rev !== "string" || !rev.startsWith("shiori-r1.")) return rev ?? null;
+    const parts = rev.split(".");
+    if (parts.length !== 3) return rev;
+    try {
+      const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+      if (parsed && typeof parsed === "object" && Object.prototype.hasOwnProperty.call(parsed, "sourceRevision")) {
+        return parsed.sourceRevision ?? null;
+      }
+    } catch { /* 非法 token 按原串比对 */ }
+    return rev;
+  }
+
+  function revisionsMatch(left, right) {
+    const a = left ?? null;
+    const b = right ?? null;
+    if (a === b) return true;
+    return extractRawRevision(a) === extractRawRevision(b);
+  }
+
   async function resolveConflict(trustedContext, payload) {
     validatePanelV07Payload("resolveConflict", payload);
     const trusted = readTrustedEnvelope(trustedContext);
@@ -762,14 +782,6 @@ export function createPanelV07Service(options = {}) {
     } catch (error) {
       throw friendlyStoreError(error);
     }
-    if ((detail.currentRevision ?? null) !== (payload.expectedRev ?? null)) {
-      return {
-        ok: false,
-        status: "stale",
-        staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
-        latestCandidate: conflictView(detail),
-      };
-    }
     const storeResolution = payload.resolution === "manual-merge" ? "manual" : payload.resolution;
     let maxChars;
     if (typeof deps.maxCharsFor === "function") {
@@ -778,6 +790,151 @@ export function createPanelV07Service(options = {}) {
         if (Number.isSafeInteger(value) && value > 0) maxChars = value;
       } catch { /* 长度上限不可用时交给核心默认值 */ }
     }
+    const readCurrentTarget = typeof deps.readCurrentTarget === "function"
+      ? deps.readCurrentTarget
+      : (typeof deps.applyResolvedContent?.readCurrentTarget === "function" ? deps.applyResolvedContent.readCurrentTarget : null);
+    const hasAppliedOp = typeof deps.hasAppliedOp === "function"
+      ? deps.hasAppliedOp
+      : (typeof deps.applyResolvedContent?.hasAppliedOp === "function" ? deps.applyResolvedContent.hasAppliedOp : null);
+
+    // 已裁决候选：仅同 operationId 重放/冲突交给冲突库严格判定，其余立即返回 stale（避免重读最新磁盘误判）。
+    if (detail.status === "resolved") {
+      if (detail.resolutionOperationId !== payload.operationId) {
+        return {
+          ok: false,
+          status: "stale",
+          staleMessage: resolveStaleMessage("candidate-already-resolved"),
+          latestCandidate: conflictView(detail),
+        };
+      }
+      let replayResult;
+      try {
+        replayResult = await store.resolveCandidate({
+          scopeId,
+          candidateId: payload.candidateId,
+          resolution: storeResolution,
+          ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
+          latestCurrent: detail.current,
+          latestRevision: detail.currentRevision ?? null,
+          ...(maxChars !== undefined ? { maxChars } : {}),
+          operationId: payload.operationId,
+          actor: ctx.actor,
+          access,
+        });
+      } catch (error) {
+        const code = error && typeof error.code === "string" ? error.code : null;
+        if (code === "OPERATION_CONFLICT") {
+          throw panelError("OPERATION_CONFLICT", "这次操作先前已经提交过，但处理方式不同；请刷新页面后重新确认。");
+        }
+        throw friendlyStoreError(error);
+      }
+      const resolutionLabel = RESOLUTION_LABELS[payload.resolution] ?? null;
+      return {
+        ok: true,
+        status: "resolved",
+        candidateId: payload.candidateId,
+        scopeId,
+        resolution: payload.resolution,
+        resolutionLabel,
+        merged: replayResult.merged,
+        resultRevision: replayResult.resultRevision ?? null,
+        resolvedAt: replayResult.resolvedAt ?? null,
+        frozen: replayResult.frozen === true,
+        unfreeze: replayResult.unfreeze === true,
+      };
+    }
+
+    if (!revisionsMatch(detail.currentRevision ?? null, payload.expectedRev ?? null)) {
+      return {
+        ok: false,
+        status: "stale",
+        staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
+        latestCandidate: conflictView(detail),
+      };
+    }
+
+    // 提交前从真实磁盘目标重读正文与版本：目标已变更返回最新差异，目标消失拒绝结案。
+    let liveTarget = null;
+    let alreadyAppliedOnDisk = false;
+    if (readCurrentTarget !== null) {
+      try {
+        liveTarget = await readCurrentTarget({ scopeId, kind: detail.kind, target: detail.target });
+      } catch (error) {
+        throw friendlyStoreError(error);
+      }
+      if (liveTarget !== null && typeof liveTarget === "object") {
+        if (liveTarget.exists === false && ((detail.currentRevision ?? null) !== null || (payload.expectedRev ?? null) !== null)) {
+          throw panelError("NOT_FOUND", "要处理的目标内容已不存在，冲突记录保持待处理，请刷新后核对。");
+        }
+        const liveRev = liveTarget.revision ?? null;
+        const liveMatchesExpected = revisionsMatch(liveRev, payload.expectedRev ?? null)
+          && revisionsMatch(liveRev, detail.currentRevision ?? null);
+        if (!liveMatchesExpected) {
+          // 崩溃恢复：若正文已由同 operationId 成功落盘但在写裁决账本前中断，允许幂等续完。
+          if (storeResolution !== "keep-current" && storeResolution !== "defer" && hasAppliedOp !== null) {
+            let planned = null;
+            try {
+              planned = resolveCoreConflict({
+                kind: detail.kind,
+                base: detail.base,
+                current: detail.current,
+                proposed: detail.proposed,
+                latestCurrent: detail.current,
+                maxChars: maxChars ?? null,
+                resolution: storeResolution,
+                ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
+              });
+            } catch { planned = null; }
+            if (
+              planned?.status === "resolved"
+              && typeof planned.merged === "string"
+              && liveTarget.body === planned.merged
+              && await hasAppliedOp({ scopeId, kind: detail.kind, target: detail.target, operationId: payload.operationId })
+            ) {
+              alreadyAppliedOnDisk = true;
+            }
+          }
+          if (!alreadyAppliedOnDisk) {
+            const view = conflictView(detail);
+            return {
+              ok: false,
+              status: "stale",
+              staleMessage: "内容在你确认期间又有更新，已为你取回最新版本；请重新确认后再决定。",
+              latestCandidate: {
+                ...view,
+                current: typeof liveTarget.body === "string" ? liveTarget.body : view.current,
+                currentRev: liveRev,
+                sourceA: { label: "目前保存的内容", text: typeof liveTarget.body === "string" ? liveTarget.body : view.current },
+              },
+            };
+          }
+        }
+      }
+    }
+
+    const shouldApplyWrite = typeof deps.applyResolvedContent === "function"
+      && storeResolution !== "keep-current"
+      && storeResolution !== "defer";
+    const applyWrite = shouldApplyWrite
+      ? async (mergedText, meta) => {
+          if (alreadyAppliedOnDisk) {
+            return { resultRevision: liveTarget?.rawRevision ?? liveTarget?.revision ?? null };
+          }
+          return deps.applyResolvedContent({
+            scopeId,
+            kind: detail.kind,
+            target: detail.target,
+            merged: mergedText,
+            resolution: payload.resolution,
+            operationId: payload.operationId,
+            expectedRevision: liveTarget ? (liveTarget.commitRevision ?? null) : (detail.currentRevision ?? null),
+            liveTarget,
+            detail,
+            meta,
+          });
+        }
+      : undefined;
+
     let result;
     try {
       result = await store.resolveCandidate({
@@ -785,9 +942,10 @@ export function createPanelV07Service(options = {}) {
         candidateId: payload.candidateId,
         resolution: storeResolution,
         ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
-        latestCurrent: detail.current,
-        latestRevision: detail.currentRevision ?? null,
+        latestCurrent: alreadyAppliedOnDisk ? detail.current : (liveTarget && typeof liveTarget.body === "string" ? liveTarget.body : detail.current),
+        latestRevision: alreadyAppliedOnDisk ? (detail.currentRevision ?? null) : (liveTarget ? (liveTarget.revision ?? null) : (detail.currentRevision ?? null)),
         ...(maxChars !== undefined ? { maxChars } : {}),
+        ...(applyWrite ? { applyWrite } : {}),
         operationId: payload.operationId,
         actor: ctx.actor,
         access,
@@ -800,7 +958,20 @@ export function createPanelV07Service(options = {}) {
         return { ok: false, status: "stale", staleMessage: resolveStaleMessage(reason), latestCandidate: latest };
       }
       if (code === "REVISION_CONFLICT" || (code === "INVALID_STATE" && reason === "revision-mismatch")) {
-        const latest = await refreshConflictView(store, scopeId, payload.candidateId, access);
+        let latest = await refreshConflictView(store, scopeId, payload.candidateId, access);
+        if (latest && readCurrentTarget !== null) {
+          try {
+            const fresh = await readCurrentTarget({ scopeId, kind: detail.kind, target: detail.target });
+            if (fresh && fresh.exists !== false) {
+              latest = {
+                ...latest,
+                current: typeof fresh.body === "string" ? fresh.body : latest.current,
+                currentRev: fresh.revision ?? latest.currentRev,
+                sourceA: { label: "目前保存的内容", text: typeof fresh.body === "string" ? fresh.body : latest.current },
+              };
+            }
+          } catch { /* 刷新最新磁盘内容失败时保留冲突库快照 */ }
+        }
         return { ok: false, status: "stale", staleMessage: resolveStaleMessage(reason), latestCandidate: latest };
       }
       if (code === "OPERATION_CONFLICT") {
@@ -810,26 +981,6 @@ export function createPanelV07Service(options = {}) {
     }
     const resolutionLabel = RESOLUTION_LABELS[payload.resolution] ?? null;
     if (result && result.status === "resolved") {
-      if (
-        typeof deps.applyResolvedContent === "function"
-        && typeof result.merged === "string"
-        && payload.resolution !== "keep-current"
-      ) {
-        try {
-          await deps.applyResolvedContent({
-            scopeId,
-            kind: detail.kind,
-            target: detail.target,
-            merged: result.merged,
-            resolution: payload.resolution,
-            operationId: payload.operationId,
-            detail,
-            result,
-          });
-        } catch (error) {
-          throw friendlyStoreError(error);
-        }
-      }
       return {
         ok: true,
         status: "resolved",
@@ -1006,10 +1157,46 @@ export function createPanelV07Service(options = {}) {
         }
       } else if (payload.action === "toggle-grant") {
         if (payload.granted === true) {
-          const grantPatch = { personaId: payload.personaId, granted: true, actorId };
-          if (payload.hosts !== undefined) grantPatch.hosts = payload.hosts;
-          if (payload.workspaces !== undefined) grantPatch.workspaces = payload.workspaces;
-          await store.setGrant(grantPatch);
+          if (payload.workspaces === undefined) {
+            const grantPatch = {
+              personaId: payload.personaId,
+              granted: true,
+              preserveWorkspaces: true,
+              actorId,
+            };
+            if (payload.hosts !== undefined) grantPatch.hosts = payload.hosts;
+            await store.setGrant(grantPatch);
+          } else if (
+            Array.isArray(payload.workspaces)
+            && payload.workspaces.length > 0
+            && Array.isArray(payload.hosts)
+            && payload.hosts.length === 1
+            && typeof store.patchGrant === "function"
+          ) {
+            await store.patchGrant({
+              personaId: payload.personaId,
+              addHosts: payload.hosts,
+              restoreWorkspaces: payload.workspaces,
+              actorId,
+            });
+          } else {
+            const grantPatch = {
+              personaId: payload.personaId,
+              granted: true,
+              workspaces: payload.workspaces,
+              actorId,
+            };
+            if (payload.hosts !== undefined) grantPatch.hosts = payload.hosts;
+            await store.setGrant(grantPatch);
+          }
+        } else if (Array.isArray(payload.workspaces) && payload.workspaces.length > 0) {
+          for (const ws of payload.workspaces) {
+            await store.revokeGrant({ personaId: payload.personaId, workspacePath: ws, actorId });
+          }
+        } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
+          for (const host of payload.hosts) {
+            await store.revokeGrant({ personaId: payload.personaId, host, actorId });
+          }
         } else {
           await store.revokeGrant({ personaId: payload.personaId, actorId });
         }

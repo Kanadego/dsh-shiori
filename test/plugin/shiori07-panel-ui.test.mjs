@@ -1713,6 +1713,53 @@ test("R6 R2 原生设置七子页在只读访问下全部锁定写入", async t 
   assert.equal(configRequests.length, 0, "只读设置七子页不得写配置");
   assert.equal(requests.filter(r => ["executeTool", "recordTemperatureChange", "destroyData"].includes(r.method)).length, 0, "只读设置不得发写入 RPC");
 });
+
+test("V07 写接口返回 UNAVAILABLE 时严格 fail-closed：不报成功、保留草稿/冲突状态/权限与向导弹窗", async t => {
+  const unavailableError = () => Object.assign(new Error("面板服务不可用"), { code: "UNAVAILABLE" });
+
+  // 1) 冲突页：defer 与 apply 返回 UNAVAILABLE 时保留 pending 与手工草稿，不报成功
+  const cfCtx = fixture();
+  const cfMount = await mountPanel(t, cfCtx, {
+    tab: "conflicts",
+    handlers: {
+      resolveConflict: async () => { throw unavailableError(); },
+    },
+  });
+  await tap(cfMount.panel, "[data-choose-plan=\"manual-merge\"]");
+  await fill(cfMount.panel, "#txtInlineMerge", "未保存的手工合并草稿");
+  await tap(cfMount.panel, "[data-resolve-defer=\"1\"]");
+  assert.match(textOf(cfMount.panel), /暂存冲突失败/);
+  assert.ok(!textOf(cfMount.panel).includes("已先放着这条冲突"), "UNAVAILABLE 时不得提示已暂存");
+  assert.equal(cfMount.panel.find("#txtInlineMerge").attributes.value, "未保存的手工合并草稿", "失败后必须保留手工草稿");
+
+  await tap(cfMount.panel, "#btnApplyConflict");
+  assert.match(textOf(cfMount.panel), /保存冲突处理失败/);
+  assert.ok(!textOf(cfMount.panel).includes("保存冲突处理结果"), "UNAVAILABLE 时不得提示已保存");
+  assert.match(textOf(cfMount.panel), /2 条待处理/, "UNAVAILABLE 时不得在本地把冲突标为已解决");
+  assert.equal(cfMount.panel.find("#txtInlineMerge").attributes.value, "未保存的手工合并草稿", "保存失败后手工草稿不得丢失");
+
+  // 2) 共享页：toggle-grant 与向导保存返回 UNAVAILABLE 时保留原授权状态与弹窗，不报已停用/已保存
+  const shCtx = fixture();
+  const shMount = await mountPanel(t, shCtx, {
+    tab: "sharing",
+    handlers: {
+      updateSharingAccess: async () => { throw unavailableError(); },
+    },
+  });
+  const toggleSel = "[data-toggle-grant=\"amber:0\"]";
+  assert.match(shMount.panel.textOf(toggleSel), /停用授权/);
+  await tap(shMount.panel, toggleSel);
+  assert.match(textOf(shMount.panel), /调整授权失败/);
+  assert.ok(!textOf(shMount.panel).includes("已停用「琥珀」"), "UNAVAILABLE 时不得提示已停用");
+  assert.match(shMount.panel.textOf(toggleSel), /停用授权/, "UNAVAILABLE 时按钮状态必须保持原状");
+
+  await tap(shMount.panel, "#btnOpenWizardInline");
+  assert.ok(shMount.panel.find(".si-dialog"), "向导弹窗应打开");
+  await tap(shMount.panel, "#btnSaveWizard");
+  assert.match(textOf(shMount.panel), /保存共享选择失败/);
+  assert.ok(!textOf(shMount.panel).includes("已保存共享选择"), "UNAVAILABLE 时不得提示已保存共享选择");
+  assert.ok(shMount.panel.find(".si-dialog"), "UNAVAILABLE 时不得关闭共享向导弹窗");
+});
 function harnessChange(el, value) {
   if (el && typeof el.onchange === "function") el.onchange({ target: { value } });
   else if (el && typeof el.oninput === "function") el.oninput({ target: { value } });

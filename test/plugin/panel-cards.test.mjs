@@ -51,7 +51,7 @@ test("选卡只预览，创建和保存按面板版本校验，绑定及工具�
 
 test("搜索包含正文与归档闪回，不跨卡，不把派生目录当成核心命中", async t => {
   const { tool, view } = await panel(t);
-  await tool("soul_update", { content: "测试关键词" });
+  await tool("soul_update", { content: "测试关键词", expectedRevision: null });
   await tool("core_write", { content: "测试关键词", expectedRevision: (await view({})).l1.revision });
   await tool("soul_update", { content: "不可见的关键词", expectedRevision: null }, { createCard: "mori" });
   const spark = await tool("spark_save", {
