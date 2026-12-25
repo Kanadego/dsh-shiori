@@ -369,9 +369,53 @@ export function createPersonaAdapter({ dir, scopeId, maxChars, lockTimeoutMs = 1
     });
   }
 
+  /**
+   * 仅回滚本轮新建人设卡（expectedRevision === null）留下的主文件、有效副本和操作回执。
+   * 在目录锁内逐项核对哈希与 operationId，绝不误删并发新写入或历史有效备份。
+   */
+  async function rollbackCreate({ operationId, expectedRevision } = {}) {
+    if (typeof operationId !== "string" || operationId.length === 0) {
+      return { rolledBackCard: false, rolledBackLastValid: false, rolledBackOp: false };
+    }
+    if (typeof expectedRevision !== "string" || !HEX64.test(expectedRevision)) {
+      return { rolledBackCard: false, rolledBackLastValid: false, rolledBackOp: false };
+    }
+    return withDirLock(async () => {
+      let rolledBackCard = false;
+      let rolledBackLastValid = false;
+      let rolledBackOp = false;
+
+      const current = await readCurrent();
+      if (current.present && current.hash === expectedRevision) {
+        await fsp.rm(cardFile, { force: true });
+        rolledBackCard = true;
+      }
+
+      const lastvalid = await readLastValid();
+      if (lastvalid !== null && lastvalid.hash === expectedRevision && lastvalid.operationId === operationId) {
+        await fsp.rm(lastvalidFile, { force: true });
+        rolledBackLastValid = true;
+      }
+
+      const opFile = opFileFor(operationId);
+      const opBytes = await readFileOrNull(opFile);
+      if (opBytes !== null) {
+        try {
+          const parsed = JSON.parse(opBytes.toString("utf8"));
+          if (parsed?.operationId === operationId && parsed?.expectedRevision === null && parsed?.newHash === expectedRevision) {
+            await fsp.rm(opFile, { force: true });
+            rolledBackOp = true;
+          }
+        } catch { /* 非法或无关操作文件不碰 */ }
+      }
+
+      return { rolledBackCard, rolledBackLastValid, rolledBackOp };
+    });
+  }
+
   function diagnostics() {
     return { kind: "persona-adapter", scopeId, maxChars, ...structuredClone(stats) };
   }
 
-  return { read, commit, probe, diagnostics };
+  return { read, commit, probe, rollbackCreate, diagnostics };
 }

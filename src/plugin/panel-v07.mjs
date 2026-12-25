@@ -834,13 +834,21 @@ export function createPanelV07Service(options = {}) {
       }
       let replayResult;
       try {
+        const useReviewedReplay = typeof detail.reviewedRevision === "string"
+          && detail.reviewedRevision.length > 0
+          && typeof detail.reviewedCurrent === "string"
+          && revisionsMatch(detail.reviewedRevision, payload.expectedRev ?? null);
         replayResult = await store.resolveCandidate({
           scopeId,
           candidateId: payload.candidateId,
           resolution: storeResolution,
           ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
-          latestCurrent: detail.current,
-          latestRevision: detail.currentRevision ?? null,
+          latestCurrent: useReviewedReplay ? detail.reviewedCurrent : detail.current,
+          latestRevision: useReviewedReplay ? detail.reviewedRevision : (detail.currentRevision ?? null),
+          ...(useReviewedReplay ? {
+            reviewedRevision: detail.reviewedRevision,
+            reviewedCurrent: detail.reviewedCurrent,
+          } : {}),
           ...(maxChars !== undefined ? { maxChars } : {}),
           operationId: payload.operationId,
           actor: ctx.actor,
@@ -1265,8 +1273,14 @@ export function createPanelV07Service(options = {}) {
             await store.revokeGrant({ personaId: payload.personaId, workspacePath: ws, actorId });
           }
         } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
+          const seedLocal = payload.hosts.length === 1 && payload.hosts[0] === "antigravity" ? "dsh" : null;
           for (const host of payload.hosts) {
-            await store.revokeGrant({ personaId: payload.personaId, host, actorId });
+            await store.revokeGrant({
+              personaId: payload.personaId,
+              host,
+              ...(seedLocal ? { seedLocalHostIfAbsent: seedLocal } : {}),
+              actorId,
+            });
           }
         } else {
           await store.revokeGrant({ personaId: payload.personaId, actorId });

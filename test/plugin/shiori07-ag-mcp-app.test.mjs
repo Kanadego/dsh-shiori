@@ -885,8 +885,96 @@ test("panel.html CSP 约束、脚本文法与启动回执/多分组静态断言"
   assert.match(html, /legacyPersonas/);
   assert.match(html, /isFullSnapshot/);
   assert.match(html, /changedSinceConflict/);
+  assert.match(html, /expectedLibraryId/);
+  assert.match(html, /syncSettingsDependentUi/);
   assert.match(html, /切换记忆库目录后将自动读取目标库自身默认人设/);
   assert.match(html, /仅未打开文件夹的对话使用全局默认人设/);
+});
+
+test("0.7 三轮复审回归（Q1/Q4）：跨面板与同后端切库拦截 LIBRARY_CHANGED、同库正常写、AG 漂移裁决重试幂等", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-round3-ag-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const sharedEnv = {
+    PLUGIN_DATA: base,
+    SHIORI_AG_CONFIG: path.join(base, "shared-conf.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "shared-state"),
+  };
+  const libA = path.join(base, "lib-a");
+  const libB = path.join(base, "lib-b");
+  const envInitB = {
+    PLUGIN_DATA: path.join(base, "init-b"),
+    SHIORI_AG_CONFIG: path.join(base, "b.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "state-b"),
+  };
+
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const { createConflictStore } = await import("../../src/storage/conflict-store.mjs");
+  const panel1 = createAppBackend({ env: sharedEnv });
+  const initA = await panel1.handleAction("initLibrary", { dataRoot: libA, defaultPersona: "alpha", writeMode: "controlled" });
+  const initB = await createAppBackend({ env: envInitB }).handleAction("initLibrary", { dataRoot: libB, defaultPersona: "alpha", writeMode: "controlled" });
+  assert.notEqual(initA.snapshot.libraryId, initB.snapshot.libraryId);
+
+  // 第二个共享配置面板切到 B
+  const panel2 = createAppBackend({ env: sharedEnv });
+  const sw = await panel2.handleAction("saveSettings", { dataRoot: libB, writeMode: "controlled" });
+  assert.equal(sw.snapshot.libraryId, initB.snapshot.libraryId);
+
+  // Q1：panel1（无论带 A 的 expectedLibraryId 还是旧客户端不带）都不能改写 B 的正文、专题、授权或设置
+  const revA = initA.snapshot.personas.find((p) => p.id === "alpha").revision;
+  await assert.rejects(
+    panel1.handleAction("savePersona", { personaId: "alpha", content: "for-A", expectedRevision: revA, expectedLibraryId: initA.snapshot.libraryId }),
+    { code: "LIBRARY_CHANGED" },
+  );
+  await assert.rejects(
+    panel1.handleAction("createTopic", { scopeId: "alpha", key: "from-a", title: "from-a", summary: "s", content: "c" }),
+    { code: "LIBRARY_CHANGED" },
+  );
+  await assert.rejects(
+    panel1.handleAction("updateSharing", { action: "toggle-grant", personaId: "alpha", granted: false, expectedLibraryId: initA.snapshot.libraryId }),
+    { code: "LIBRARY_CHANGED" },
+  );
+  await assert.rejects(
+    panel1.handleAction("saveSettings", { writeMode: "read-only", expectedLibraryId: initA.snapshot.libraryId }),
+    { code: "LIBRARY_CHANGED" },
+  );
+  // 同后端单实例上携带过期 expectedLibraryId 同样被拒
+  await assert.rejects(
+    panel2.handleAction("savePersona", { personaId: "alpha", content: "stale-tab", expectedRevision: revA, expectedLibraryId: initA.snapshot.libraryId }),
+    { code: "LIBRARY_CHANGED" },
+  );
+  // 正确携带当前 B 的 expectedLibraryId 可正常保存（证明非全拒过测）
+  const okSave = await panel2.handleAction("savePersona", {
+    personaId: "alpha", content: "valid-for-B", expectedRevision: initB.snapshot.personas.find((p) => p.id === "alpha").revision,
+    expectedLibraryId: initB.snapshot.libraryId,
+  });
+  assert.equal(okSave.ok, true);
+  assert.equal(okSave.snapshot.personas.find((p) => p.id === "alpha").content, "valid-for-B");
+
+  // Q4（AG 侧）：漂移到 C 后手工合并，相同 operationId 原样重试幂等成功，异正文抛 OPERATION_CONFLICT
+  const allow = () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true });
+  const csB = createConflictStore({ dataRoot: libB, authorize: allow, verifyAdmin: allow });
+  const coreA = (await panel2.handleAction("saveCore", { scopeId: "alpha", content: "A", expectedLibraryId: initB.snapshot.libraryId })).snapshot.core;
+  const cand = await csB.recordCandidate({
+    scopeId: "alpha", operationId: "ag-q4-cand", actor: "dsh",
+    kind: "core", target: "core", base: "base", current: "A", proposed: "B",
+    currentRevision: coreA.revision, reason: "concurrent",
+  });
+  await panel2.handleAction("saveCore", { scopeId: "alpha", content: "C", expectedRevision: coreA.revision, expectedLibraryId: initB.snapshot.libraryId });
+  const snapC = await panel2.handleAction("getSnapshot", { scopeId: "alpha" });
+  const revC = snapC.conflicts.find((c) => c.id === cand.candidateId).currentRevision;
+  const agArgs = {
+    scopeId: "alpha", candidateId: cand.candidateId, resolution: "manual-merge",
+    expectedRev: revC, manualBody: "ag-merged", operationId: "ag-q4-op", expectedLibraryId: initB.snapshot.libraryId,
+  };
+  const r1 = await panel2.handleAction("resolveConflict", agArgs);
+  assert.equal(r1.result.status, "resolved");
+  const r2 = await panel2.handleAction("resolveConflict", agArgs);
+  assert.equal(r2.result.status, "resolved");
+  await assert.rejects(
+    panel2.handleAction("resolveConflict", { ...agArgs, manualBody: "changed" }),
+    { code: "OPERATION_CONFLICT" },
+  );
 });
 
 test("0.7 二轮复审回归（R4/R5）：切库只读与可写均保目标库默认卡、同库只读禁改默认卡、冲突漂移 C→D 与复核结案", async (t) => {

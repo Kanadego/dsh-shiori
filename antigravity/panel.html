@@ -549,20 +549,51 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     return null;
   }
 
+  var LIBRARY_BOUND_ACTIONS = {
+    createPersona: true,
+    savePersona: true,
+    saveCore: true,
+    createTopic: true,
+    saveTopic: true,
+    archiveTopic: true,
+    createGroup: true,
+    saveSpark: true,
+    updateSpark: true,
+    linkSpark: true,
+    unlinkSpark: true,
+    resolveConflict: true,
+    updateSharing: true,
+    saveSettings: true
+  };
+
   function rpc(action, payload) {
+    var body = payload && typeof payload === "object" ? Object.assign({}, payload) : {};
+    if (LIBRARY_BOUND_ACTIONS[action] && body.expectedLibraryId === undefined && state.snapshot && state.snapshot.libraryId) {
+      body.expectedLibraryId = state.snapshot.libraryId;
+    }
     return sendRequest("tools/call", {
       name: "shiori_app_rpc",
-      arguments: { action: action, payload: payload || {} }
+      arguments: { action: action, payload: body }
     }, 15000).then(function (res) {
       var data = extractToolPayload(res);
       if (res && res.isError) {
+        var errCode = data && data.error && data.error.code;
+        if (errCode === "LIBRARY_CHANGED") {
+          state.libraryChangedWarning = "当前连接的记忆库已切换，您未保存的草稿已保留；请刷新面板确认目标库后再操作。";
+        }
         var errMsg = (data && ((data.error && data.error.message) || data.message)) ||
           (res.content && res.content[0] && res.content[0].text) || "服务返回错误";
         throw new Error(humanizeError(errMsg));
       }
       if (data && data.ok === false) {
+        if (data.error && data.error.code === "LIBRARY_CHANGED") {
+          state.libraryChangedWarning = "当前连接的记忆库已切换，您未保存的草稿已保留；请刷新面板确认目标库后再操作。";
+        }
         var msg = (data.error && data.error.message) || data.message || "操作失败";
         throw new Error(humanizeError(msg));
+      }
+      if (action === "getSnapshot" || action === "saveSettings" || action === "initLibrary" || action === "upgradeCopy") {
+        state.libraryChangedWarning = "";
       }
       return data || { ok: true };
     });
@@ -1168,10 +1199,17 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   }
 
   function adoptSnapshot(raw) {
+    var prevLibId = state.snapshot ? state.snapshot.libraryId : "";
     var snap = normalizeSnapshot(raw);
+    if (prevLibId && snap.libraryId && prevLibId !== snap.libraryId) {
+      state.conflictManualDrafts = {};
+      state.selectedConflictId = "";
+      state.selectedTopicKey = "";
+    }
     state.snapshot = snap;
     state.loading = false;
     state.bootError = "";
+    state.libraryChangedWarning = "";
     hasSnapshot = true;
 
     if (snap.needsInit && !state.initForm.dataRoot) {
@@ -3176,10 +3214,41 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       { id: "lite", title: "精简模式（lite）", desc: "仅保留基础读取与检索，节省对话工具开销" }
     ];
 
-    var nextRootTrim = String(sf.dataRoot || "").trim();
     var origRootTrim = String(snap.dataRoot || "").trim();
-    var rootSwitching = nextRootTrim.length > 0 && nextRootTrim.toLowerCase() !== origRootTrim.toLowerCase();
-    var defaultDisabled = rootSwitching || sf.writeMode === "read-only";
+    function isRootSwitchingNow() {
+      var nextRootTrim = String(sf.dataRoot || "").trim();
+      return nextRootTrim.length > 0 && nextRootTrim.toLowerCase() !== origRootTrim.toLowerCase();
+    }
+    var defaultDisabled = isRootSwitchingNow() || sf.writeMode === "read-only";
+    var defaultCtrl = snap.personas.length > 0
+      ? el("select", {
+          value: sf.defaultPersona,
+          disabled: defaultDisabled,
+          onChange: function (e) { sf.defaultPersona = e.target.value; }
+        },
+          el("option", { value: "", selected: !sf.defaultPersona }, "无（空白）"),
+          snap.personas.map(function (p) {
+            return el("option", { value: p.id, selected: p.id === sf.defaultPersona }, p.name);
+          })
+        )
+      : el("input", { type: "text", value: sf.defaultPersona, disabled: defaultDisabled, onInput: function (e) { sf.defaultPersona = e.target.value; } });
+    var defaultHint = el("small", {});
+    function syncSettingsDependentUi() {
+      var switching = isRootSwitchingNow();
+      var ro = sf.writeMode === "read-only";
+      defaultCtrl.disabled = switching || ro;
+      if (switching) {
+        defaultHint.textContent = "切换记忆库目录后将自动读取目标库自身默认人设，不会改写目标库。";
+        defaultHint.style.display = "";
+      } else if (ro) {
+        defaultHint.textContent = "仅只读模式下不可修改目标库的默认人设。";
+        defaultHint.style.display = "";
+      } else {
+        defaultHint.textContent = "";
+        defaultHint.style.display = "none";
+      }
+    }
+    syncSettingsDependentUi();
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
@@ -3194,7 +3263,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             type: "text",
             className: "mono",
             value: sf.dataRoot,
-            onInput: function (e) { sf.dataRoot = e.target.value; render(); }
+            onInput: function (e) {
+              sf.dataRoot = e.target.value;
+              syncSettingsDependentUi();
+            }
           }),
           el("small", {}, snap.configPath ? "本地配置文件：" + snap.configPath : "切换目录后如遇 0.6 旧库，系统会自动引导安全复制升级。")
         ),
@@ -3203,7 +3275,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             el("label", {}, "写入模式"),
             el("select", {
               value: sf.writeMode,
-              onChange: function (e) { sf.writeMode = e.target.value; render(); }
+              onChange: function (e) {
+                sf.writeMode = e.target.value;
+                syncSettingsDependentUi();
+              }
             },
               el("option", { value: "controlled", selected: sf.writeMode === "controlled" }, "受控双向写入（允许通过面板和工具写入记忆）"),
               el("option", { value: "read-only", selected: sf.writeMode === "read-only" }, "仅只读（禁止写入，仅读取与召回）")
@@ -3211,21 +3286,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           ),
           el("div", { className: "si-field", style: { flex: "1 1 180px" } },
             el("label", {}, "默认人设卡（无目录空白对话生效）"),
-            snap.personas.length > 0
-              ? el("select", {
-                  value: sf.defaultPersona,
-                  disabled: defaultDisabled,
-                  onChange: function (e) { sf.defaultPersona = e.target.value; }
-                },
-                  el("option", { value: "", selected: !sf.defaultPersona }, "无（空白）"),
-                  snap.personas.map(function (p) {
-                    return el("option", { value: p.id, selected: p.id === sf.defaultPersona }, p.name);
-                  })
-                )
-              : el("input", { type: "text", value: sf.defaultPersona, disabled: defaultDisabled, onInput: function (e) { sf.defaultPersona = e.target.value; } }),
-            rootSwitching
-              ? el("small", {}, "切换记忆库目录后将自动读取目标库自身默认人设，不会改写目标库。")
-              : (sf.writeMode === "read-only" ? el("small", {}, "仅只读模式下不可修改目标库的默认人设。") : null)
+            defaultCtrl,
+            defaultHint
           )
         ),
         el("label", { className: "si-check-row" },
@@ -3376,6 +3438,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           }
         },
           state.busy && state.busyText ? el("div", { className: "si-banner good", style: { marginBottom: "10px" } }, el("span", {}, state.busyText)) : null,
+          state.libraryChangedWarning
+            ? el("div", { className: "si-banner warn", style: { marginBottom: "10px" } },
+                el("span", {}, state.libraryChangedWarning),
+                btn("立即刷新", function () { state.libraryChangedWarning = ""; refreshSnapshot(); }, "si-btn sm")
+              )
+            : null,
           renderActiveView(snap)
         )
       ));

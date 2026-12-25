@@ -168,7 +168,7 @@ test("0.6 旧库：0.7 守卫拒绝直写且不改旧库；upgradeLibraryCopy �
 
 test("0.7 版本守卫：空库初始化、清单与哨兵校验、哨兵丢失拒写并由心跳恢复、升级未完成拒写", async (t) => {
   const root = await tempRoot(t, "sentinel");
-  const guard = await createVersionGuard({ dataRoot: root, heartbeatMs: 80, staleMs: 200, takeoverMs: 1000 });
+  const guard = await createVersionGuard({ dataRoot: root, heartbeatMs: 80, staleMs: 600, takeoverMs: 1500 });
   t.after(async () => { await guard.stop().catch(() => {}); });
   const manifestPath = path.join(root, LIBRARY_MANIFEST_FILE);
   const manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));

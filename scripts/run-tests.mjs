@@ -53,6 +53,7 @@ const SERIAL_POOL_FILES = [
   "acceptance/loopback-capture.test.mjs",
   "acceptance/matrix.test.mjs",
   "semantic/daemon.test.mjs",
+  "semantic/shiori07-daemon-bridge.test.mjs",
   "release/stage-regression.test.mjs",
 ];
 

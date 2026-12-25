@@ -7,6 +7,7 @@
 // - 写动作全部经过 0.7 版本守卫与短事务锁，变更配置或初始化后热重载实时 MCP adapter。
 
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
@@ -118,6 +119,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // 维护一份可变 env 副本：当面板显式修改设置/初始化/升级时，清除旧的 env 覆盖，使新配置立刻生效。
   const runtimeEnv = { ...env };
   const modCache = new Map();
+  const actionLibraryContext = new AsyncLocalStorage();
+  // 记录本后端实例最近一次确认过的 0.7 记忆库标识，防止共享配置被另一窗口切换后旧草稿误写进目标库。
+  let observedLibraryId = null;
 
   async function loadMod(relPath) {
     if (modCache.has(relPath)) return modCache.get(relPath);
@@ -239,8 +243,36 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     return inspected.root;
   }
 
-  async function runShortTx(dataRoot, fn) {
+  async function verifyTargetLibraryId(realRoot, expectedLibraryId) {
+    const { computeLibraryId } = await loadMod("src/host/dsh-access.mjs");
+    const actualLibraryId = await computeLibraryId(realRoot);
+    if (expectedLibraryId !== undefined && expectedLibraryId !== null) {
+      if (typeof expectedLibraryId !== "string" || expectedLibraryId.trim().length === 0) {
+        throw makeAppError("INVALID_INPUT", "expectedLibraryId 必须是非空字符串。");
+      }
+      if (actualLibraryId !== expectedLibraryId) {
+        throw makeAppError(
+          "LIBRARY_CHANGED",
+          "当前连接的记忆库已切换为另一份库，本次修改已拦截且未写入目标库；请刷新面板核对当前库后再操作。",
+          { expectedLibraryId, actualLibraryId },
+        );
+      }
+    } else if (observedLibraryId !== null && actualLibraryId !== observedLibraryId) {
+      throw makeAppError(
+        "LIBRARY_CHANGED",
+        "当前连接的记忆库已被其他窗口切换，本次修改已拦截且未写入目标库；请刷新面板核对当前库后再操作。",
+        { expectedLibraryId: observedLibraryId, actualLibraryId },
+      );
+    }
+    return actualLibraryId;
+  }
+
+  async function runShortTx(dataRoot, fn, { expectedLibraryId } = {}) {
     const realRoot = await ensureWritableV07(dataRoot);
+    const effectiveExpected = expectedLibraryId !== undefined
+      ? expectedLibraryId
+      : actionLibraryContext.getStore()?.expectedLibraryId;
+    const actualLibraryId = await verifyTargetLibraryId(realRoot, effectiveExpected);
     const [{ openTxCoordinator }, { createWriteCoordinator }] = await Promise.all([
       loadMod("src/storage/tx-coordinator.mjs"),
       loadMod("src/host/write-coordinator.mjs"),
@@ -248,7 +280,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     await openTxCoordinator({ root: realRoot });
     const coordinator = await createWriteCoordinator({ dataRoot: realRoot });
     try {
-      return await coordinator.runTransaction(async (txCtx) => fn(realRoot, txCtx));
+      const out = await coordinator.runTransaction(async (txCtx) => fn(realRoot, txCtx));
+      observedLibraryId = actualLibraryId;
+      return out;
     } finally {
       await coordinator.stop();
     }
@@ -773,6 +807,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const reader = createAntigravityReader({ dataRoot, now });
     const meta = await reader.inspectMeta();
     const libraryId = meta.libraryId ?? null;
+    observedLibraryId = libraryId;
     const personaIds = await listPersonaIdsReadOnly(dataRoot);
     const sharing = await readSharingReadOnly(dataRoot, libraryId, personaIds);
 
@@ -995,6 +1030,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     await ensureGroupsFile({ dataRoot: targetRoot, scopeId: defaultPersona });
 
     const libraryId = await computeLibraryId(targetRoot);
+    observedLibraryId = libraryId;
     const bindingStore = createBindingStore({ libraryId, dataRoot: targetRoot, nowIso: () => now().toISOString() });
     const actorId = "antigravity-panel";
     await bindingStore.setGrant({
@@ -1069,6 +1105,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       now: () => now().getTime(),
     });
     await openTxCoordinator({ root: upgraded.targetRoot });
+
+    const upgradedLibraryId = await computeLibraryId(upgraded.targetRoot);
+    observedLibraryId = upgradedLibraryId;
 
     const personaIds = await listPersonaIdsReadOnly(upgraded.targetRoot);
     const nonGlobalPersonas = personaIds.filter((id) => id.toLowerCase() !== "global");
@@ -1742,6 +1781,34 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       const access = adminAccess();
       const detail = await conflictStore.readCandidateDetail({ scopeId, candidateId, access });
 
+      // 已裁决候选：同 operationId 幂等重放（含漂移复核场景），异 payload 仍由冲突库拒为 OPERATION_CONFLICT
+      if (detail.status === "resolved" && nonEmptyString(payload.operationId) && detail.resolutionOperationId === payload.operationId) {
+        const expectedComp = payload.expectedRev !== undefined ? extractComparableRevision(payload.expectedRev) : null;
+        const reviewedComp = detail.reviewedRevision ? extractComparableRevision(detail.reviewedRevision) : null;
+        const useReviewedReplay = reviewedComp !== null
+          && typeof detail.reviewedCurrent === "string"
+          && (expectedComp === null || expectedComp === reviewedComp);
+        const replayMaxChars = detail.kind === "persona"
+          ? DEFAULT_CONFIG.persona.maxChars
+          : (detail.kind === "core" ? DEFAULT_CONFIG.core.hardCapChars : null);
+        return conflictStore.resolveCandidate({
+          scopeId,
+          candidateId,
+          resolution: storeResolution,
+          ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
+          latestCurrent: useReviewedReplay ? detail.reviewedCurrent : detail.current,
+          latestRevision: useReviewedReplay ? reviewedComp : extractComparableRevision(detail.currentRevision ?? null),
+          ...(useReviewedReplay ? {
+            reviewedRevision: reviewedComp,
+            reviewedCurrent: detail.reviewedCurrent,
+          } : {}),
+          ...(replayMaxChars !== null ? { maxChars: replayMaxChars } : {}),
+          operationId: payload.operationId,
+          actor: "antigravity-panel",
+          access,
+        });
+      }
+
       // 1) 从真实磁盘目标重读最新正文与版本，绝不盲信冲突记录中的旧快照
       let live;
       if (detail.kind === "persona") {
@@ -2091,7 +2158,6 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       patch.minSimilarity = payload.minSimilarity;
     }
 
-    // 若目标配置为 controlled 写模式且指向未升级 0.6 库，提前 fail-closed 拦截。
     const effectiveSettings = currentRuntimeSettings();
     const targetRoot = patch.dataRoot ?? effectiveSettings.dataRoot;
     const targetWriteMode = patch.writeMode ?? normalizeWriteModeFlag(effectiveSettings);
@@ -2102,6 +2168,37 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
     };
     const rootChanged = patch.dataRoot !== undefined && !samePath(effectiveSettings.dataRoot, patch.dataRoot);
+
+    // 核对当前来源库身份：防止旧面板或跨窗口配置已被切换时盲目切库或改写设置。
+    if (effectiveSettings.dataRoot) {
+      const [{ inspectLibrary }, { computeLibraryId }] = await Promise.all([
+        loadMod("src/storage/version-guard.mjs"),
+        loadMod("src/host/dsh-access.mjs"),
+      ]);
+      let inspectedCurrent = null;
+      try { inspectedCurrent = await inspectLibrary(effectiveSettings.dataRoot); } catch { inspectedCurrent = null; }
+      if (inspectedCurrent?.kind === "v07") {
+        const currentLibId = await computeLibraryId(inspectedCurrent.root);
+        if (payload.expectedLibraryId !== undefined && payload.expectedLibraryId !== null) {
+          if (typeof payload.expectedLibraryId !== "string" || payload.expectedLibraryId.trim().length === 0) {
+            throw makeAppError("INVALID_INPUT", "expectedLibraryId 必须是非空字符串。");
+          }
+          if (currentLibId !== payload.expectedLibraryId) {
+            throw makeAppError(
+              "LIBRARY_CHANGED",
+              "当前连接的记忆库已切换为另一份库，本次设置修改已拦截；请刷新面板核对当前库后再操作。",
+              { expectedLibraryId: payload.expectedLibraryId, actualLibraryId: currentLibId },
+            );
+          }
+        } else if (observedLibraryId !== null && currentLibId !== observedLibraryId) {
+          throw makeAppError(
+            "LIBRARY_CHANGED",
+            "当前连接的记忆库已被其他窗口切换，本次设置修改已拦截；请刷新面板核对当前库后再操作。",
+            { expectedLibraryId: observedLibraryId, actualLibraryId: currentLibId },
+          );
+        }
+      }
+    }
 
     let inspectedTarget = null;
     if (targetRoot) {
@@ -2148,6 +2245,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       patch.defaultPersona = targetGlobalDefault;
       if (!changedKeys.includes("defaultPersona")) changedKeys.push("defaultPersona");
       const saved = await writeConfigFile(patch);
+      if (inspectedTarget?.kind === "v07") {
+        const { computeLibraryId } = await loadMod("src/host/dsh-access.mjs");
+        observedLibraryId = await computeLibraryId(inspectedTarget.root);
+      } else {
+        observedLibraryId = null;
+      }
       await triggerReload(changedKeys);
       return { ok: true, snapshot: await getSnapshot({ scopeId: saved.defaultPersona ?? undefined }) };
     }
@@ -2227,44 +2330,46 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       throw makeAppError("INVALID_INPUT", "操作参数 payload 必须是 JSON 对象。");
     }
 
-    switch (action) {
-      case "getSnapshot":
-        return getSnapshot(body);
-      case "initLibrary":
-        return initLibrary(body);
-      case "upgradeCopy":
-        return upgradeCopy(body);
-      case "createPersona":
-        return mutatePersona(body, { createOnly: true });
-      case "savePersona":
-        return mutatePersona(body, { createOnly: false });
-      case "saveCore":
-        return saveCore(body);
-      case "createTopic":
-        return createTopic(body);
-      case "saveTopic":
-        return saveTopic(body);
-      case "archiveTopic":
-        return archiveTopic(body);
-      case "createGroup":
-        return createGroup(body);
-      case "saveSpark":
-        return saveSpark(body);
-      case "updateSpark":
-        return updateSpark(body);
-      case "linkSpark":
-        return linkSpark(body);
-      case "unlinkSpark":
-        return unlinkSpark(body);
-      case "resolveConflict":
-        return resolveConflict(body);
-      case "updateSharing":
-        return updateSharing(body);
-      case "saveSettings":
-        return saveSettings(body);
-      default:
-        throw makeAppError("INVALID_INPUT", `未知的面板操作：${action}`);
-    }
+    return actionLibraryContext.run({ expectedLibraryId: body.expectedLibraryId }, () => {
+      switch (action) {
+        case "getSnapshot":
+          return getSnapshot(body);
+        case "initLibrary":
+          return initLibrary(body);
+        case "upgradeCopy":
+          return upgradeCopy(body);
+        case "createPersona":
+          return mutatePersona(body, { createOnly: true });
+        case "savePersona":
+          return mutatePersona(body, { createOnly: false });
+        case "saveCore":
+          return saveCore(body);
+        case "createTopic":
+          return createTopic(body);
+        case "saveTopic":
+          return saveTopic(body);
+        case "archiveTopic":
+          return archiveTopic(body);
+        case "createGroup":
+          return createGroup(body);
+        case "saveSpark":
+          return saveSpark(body);
+        case "updateSpark":
+          return updateSpark(body);
+        case "linkSpark":
+          return linkSpark(body);
+        case "unlinkSpark":
+          return unlinkSpark(body);
+        case "resolveConflict":
+          return resolveConflict(body);
+        case "updateSharing":
+          return updateSharing(body);
+        case "saveSettings":
+          return saveSettings(body);
+        default:
+          throw makeAppError("INVALID_INPUT", `未知的面板操作：${action}`);
+      }
+    });
   }
 
   return Object.freeze({

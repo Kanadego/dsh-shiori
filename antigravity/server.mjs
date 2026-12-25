@@ -85,6 +85,7 @@ const FRIENDLY_APP_ERROR_BY_CODE = Object.freeze({
   CONFLICT_LOCKED: "该人设存在未处理的并发冲突并已冻结，请先完成冲突裁决。",
   PERSONA_FROZEN: "该人设已冻结，请先完成冲突裁决后再编辑。",
   REVISION_CONFLICT: "内容刚刚被其他端更新过，请刷新后重试。",
+  LIBRARY_CHANGED: "当前连接的记忆库已切换为另一份库，本次修改已拦截且未写入目标库；请刷新面板核对当前库后再操作。",
   ALREADY_EXISTS: "同名项目已存在，请更换标识或直接编辑。",
   BUDGET_REJECTED: "内容超出容量上限，请精简后再保存。",
   BUDGET_EXCEEDED: "内容超出容量上限，请精简后再保存。",

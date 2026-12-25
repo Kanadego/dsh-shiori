@@ -664,12 +664,21 @@ export function createBindingStore({
     });
   }
 
-  async function revokeGrant({ personaId, host = null, workspacePath = null, actorId = "trusted-admin" } = {}) {
+  async function revokeGrant({
+    personaId,
+    host = null,
+    workspacePath = null,
+    seedLocalHostIfAbsent = null,
+    actorId = "trusted-admin",
+  } = {}) {
     validatePersonaId(personaId);
     if (RESERVED_PROTO_KEYS.has(personaId)) {
       throw invalidInput(`personaId "${personaId}" is a reserved property name`, { personaId });
     }
     if (host !== null && host !== undefined) validateHostName(host);
+    if (seedLocalHostIfAbsent !== null && seedLocalHostIfAbsent !== undefined) {
+      validateHostName(seedLocalHostIfAbsent);
+    }
     const canonicalWs = workspacePath !== null && workspacePath !== undefined
       ? normalizeWorkspacePath(workspacePath, "workspacePath")
       : null;
@@ -677,7 +686,8 @@ export function createBindingStore({
 
     return withSharedLock(async () => {
       const doc = await readGrantsDoc();
-      const prev = hasOwnKey(doc.personas, personaId) ? doc.personas[personaId] : {
+      const hadEntry = hasOwnKey(doc.personas, personaId);
+      const prev = hadEntry ? doc.personas[personaId] : {
         granted: false,
         epoch: 0,
         hosts: [],
@@ -693,7 +703,12 @@ export function createBindingStore({
       const revokedWsSet = new Set(prev.revokedWorkspaces);
       let nextGranted = prev.granted;
 
-      if (host === null && canonicalWs === null) {
+      if (!hadEntry && seedLocalHostIfAbsent !== null && host !== null && host !== seedLocalHostIfAbsent && canonicalWs === null) {
+        // 首次启用共享时，原本地可用且尚无授权记录的卡仅关闭另一宿主（如 antigravity），
+        // 明确建立本地宿主（如 dsh）授权，避免把未勾选本地卡误判为两端全停。
+        nextGranted = true;
+        nextHosts = [seedLocalHostIfAbsent];
+      } else if (host === null && canonicalWs === null) {
         nextGranted = false;
       } else {
         if (host !== null && host !== undefined) {

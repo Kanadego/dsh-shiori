@@ -1720,3 +1720,140 @@ test("0.7 二轮复审回归（R1/R2/R3/R6）：向导保限制、三态宿主�
     await controller.stop();
   }
 });
+
+test("0.7 三轮复审回归（Q2/Q3/Q4）：首次共享三态保留本地卡、建卡授权失败彻底回滚含显式 opId、漂移合并重试幂等", async (t) => {
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-round3-dsh-"));
+  t.after(() => rm(roots, RM_OPTS));
+  const dataRoot = path.join(roots, "data");
+  const stateRoot = path.join(roots, "state");
+  const wsA = path.join(roots, "ws-a");
+  const wsB = path.join(roots, "ws-b");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+  await mkdir(wsA, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+
+  const ownerCtx = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r3", header: {} } };
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+
+  // Q2a：首次全不选 + 部分选 → 原本地卡保留 DSH-only；已明确禁用 DSH 的卡绝不被复活且保留工作区限制
+  const ctrl1 = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await ctrl1.start();
+  const libId = await computeLibraryId(dataRoot);
+  const bStore = createBindingStore({ libraryId: libId, dataRoot });
+  try {
+    await mkdir(path.join(dataRoot, "persona"), { recursive: true });
+    await writeFile(path.join(dataRoot, "persona", "alpha.md"), "alpha-local", "utf8");
+    await ctrl1.management.executeTool(ownerCtx, {
+      name: "soul_update", args: { content: "beta-local", expectedRevision: null }, createCard: "beta",
+    });
+    // 首次全不选：两张卡都没有旧授权记录，关闭 antigravity 后均保留仅 DSH 授权
+    await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["antigravity"],
+    });
+    await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "beta", granted: false, hosts: ["antigravity"],
+    });
+    assert.deepEqual((await bStore.getGrant("alpha")).hosts, ["dsh"]);
+    assert.deepEqual((await bStore.getGrant("beta")).hosts, ["dsh"]);
+
+    // 已明确禁用 DSH 的卡 + 工作区限制：关闭 antigravity 后 DSH 不复活且白名单/排除项保留
+    await bStore.setGrant({ personaId: "agonly", granted: true, hosts: ["antigravity"], workspaces: [wsA] });
+    await bStore.revokeGrant({ personaId: "agonly", workspacePath: wsB });
+    const beforeAgOnly = await bStore.getGrant("agonly");
+    await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "agonly", granted: false, hosts: ["antigravity"],
+    });
+    const afterAgOnly = await bStore.getGrant("agonly");
+    assert.equal(afterAgOnly.granted, false);
+    assert.deepEqual(afterAgOnly.hosts, []);
+    assert.deepEqual(afterAgOnly.workspaces, beforeAgOnly.workspaces);
+    assert.deepEqual(afterAgOnly.revokedWorkspaces, beforeAgOnly.revokedWorkspaces);
+
+    // Q4：冲突后正文漂移到 C，手工合并后原样重试返回 resolved，同 opId 改正文仍抛 OPERATION_CONFLICT
+    await mkdir(path.join(dataRoot, "scopes", "alpha"), { recursive: true });
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "A", "utf8");
+    const revA = createHash("sha256").update("A", "utf8").digest("hex");
+    const cStore = createConflictStore({
+      dataRoot,
+      authorize: () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true }),
+      verifyAdmin: () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true }),
+    });
+    const cand = await cStore.recordCandidate({
+      scopeId: "alpha", operationId: "q4-cand", actor: "dsh",
+      kind: "core", target: "core", base: "base", current: "A", proposed: "B",
+      currentRevision: revA, reason: "concurrent",
+    });
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "newer C", "utf8");
+    const listed = await ctrl1.management.listConflicts(ownerCtx, { scopeId: "alpha" });
+    const curRevC = listed.conflicts.find((x) => x.candidateId === cand.candidateId).currentRev;
+    const resolvePayload = {
+      scopeId: "alpha", candidateId: cand.candidateId, resolution: "manual-merge",
+      expectedRev: curRevC, manualBody: "merged-CB", operationId: "q4-op-1",
+    };
+    const first = await ctrl1.management.resolveConflict(ownerCtx, resolvePayload);
+    assert.equal(first.status, "resolved");
+    const retry = await ctrl1.management.resolveConflict(ownerCtx, resolvePayload);
+    assert.equal(retry.status, "resolved");
+    await expectRejectCode(
+      ctrl1.management.resolveConflict(ownerCtx, { ...resolvePayload, manualBody: "different" }),
+      "OPERATION_CONFLICT",
+    );
+  } finally {
+    await ctrl1.stop();
+  }
+
+  // Q3：建卡时授权写失败，彻底清理主文件 + .state/*.lastvalid.json + .ops + .tx-receipts；同 opId 重启后可原名重建
+  let failOnce = true;
+  const flakyStore = {
+    ...bStore,
+    setGrant: async (opts) => {
+      if (failOnce && opts.personaId === "newcard") {
+        failOnce = false;
+        throw new Error("simulated grant failure");
+      }
+      return bStore.setGrant(opts);
+    },
+  };
+  const createPayload = {
+    name: "soul_update",
+    args: { content: "newcard-body", expectedRevision: null, operationId: "q3-fixed-op" },
+    createCard: "newcard",
+  };
+  const ctrlFail = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings(), bindingStore: flakyStore });
+  await ctrlFail.start();
+  try {
+    await assert.rejects(ctrlFail.management.executeTool(ownerCtx, createPayload), /simulated grant failure/);
+    const { readdir } = await import("node:fs/promises");
+    const stateEntries = await readdir(path.join(dataRoot, "persona", ".state")).catch(() => []);
+    assert.equal(stateEntries.includes("newcard.lastvalid.json"), false, "失败建卡不得残留 lastvalid 快照");
+    assert.equal(await bStore.getGrant("newcard"), null);
+  } finally {
+    await ctrlFail.stop();
+  }
+
+  const ctrlRetry = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await ctrlRetry.start();
+  try {
+    await ctrlRetry.management.executeTool(ownerCtx, createPayload);
+    assert.equal(await readFile(path.join(dataRoot, "persona", "newcard.md"), "utf8"), "newcard-body");
+    assert.deepEqual((await bStore.getGrant("newcard")).hosts, ["dsh"]);
+  } finally {
+    await ctrlRetry.stop();
+  }
+});

@@ -429,6 +429,8 @@ function detailOf(candidate, state, scopeId) {
     resultRevision: candidate.resultRevision ?? null,
     resolvedBody: candidate.resolvedBody ?? null,
     resolutionOperationId: candidate.resolutionOperationId ?? null,
+    reviewedRevision: candidate.reviewedRevision ?? null,
+    reviewedCurrent: candidate.reviewedCurrent ?? null,
   };
 }
 
@@ -1192,6 +1194,7 @@ export function createConflictStore(options = {}) {
       candidate.resolutionOperationId = operationId;
       if (hasReviewed) {
         candidate.reviewedRevision = reviewedRevisionInput;
+        candidate.reviewedCurrent = reviewedCurrentInput;
       }
 
       const personaFrozenBefore = candidate.kind === 'persona' && state.freeze.frozen === true && state.freeze.candidateId === candidateId;

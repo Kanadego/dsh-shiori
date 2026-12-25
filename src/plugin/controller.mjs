@@ -2257,7 +2257,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           await resources.service.readTopic(result.topic, { actor: "dsh", sessionId: scope.sessionId ?? null });
         } catch { /* 新建专题的基准镜像失败不阻断返回 */ }
       }
-      if (WRITE_TOOL_NAMES.has(name)) {
+      if (WRITE_TOOL_NAMES.has(name) && internalOptions?.createCard !== true) {
         await state.toolOpStore.record(scope.scopeId, name, operationId, fingerprintPayload(), result);
       }
       return result;
@@ -3812,7 +3812,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         return true;
       }
     } catch { /* ignore */ }
-    const receiptFile = join(settings.dataRoot, ".tx-receipts", scopeId, `${applyOpId}.json`);
+    const encScope = Buffer.from(String(scopeId), "utf8").toString("base64url");
+    const encOp = Buffer.from(String(applyOpId), "utf8").toString("base64url");
+    const receiptFile = join(settings.dataRoot, ".tx-receipts", encScope, "receipts", `${encOp}.json`);
     return (await readFileOrNull(receiptFile)) !== null;
   }
 
@@ -3935,7 +3937,28 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
             });
           } catch (grantError) {
             try {
-              await fsp.rm(join(settings.dataRoot, "persona", `${scope.scopeId}.md`), { force: true });
+              const createdOpId = typeof result?.operationId === "string" ? result.operationId : null;
+              const createdRev = typeof result?.revision === "string"
+                ? result.revision
+                : (typeof result?.changes?.[0]?.afterRevision === "string" ? result.changes[0].afterRevision : null);
+              if (typeof resources.personaAdapter.rollbackCreate === "function") {
+                await resources.personaAdapter.rollbackCreate({
+                  operationId: createdOpId,
+                  expectedRevision: createdRev,
+                });
+              } else {
+                await fsp.rm(join(settings.dataRoot, "persona", `${scope.scopeId}.md`), { force: true });
+              }
+              if (createdOpId) {
+                const encScope = Buffer.from(String(scope.scopeId), "utf8").toString("base64url");
+                const encOp = Buffer.from(String(createdOpId), "utf8").toString("base64url");
+                await fsp.rm(join(settings.dataRoot, ".tx-receipts", encScope, "receipts", `${encOp}.json`), { force: true });
+                await fsp.rm(join(settings.dataRoot, ".tx-receipts", encScope, "effects", `${encOp}.json`), { force: true });
+              }
+              ctrl.scopes.delete(scope.scopeId);
+              if (typeof resources.sparkStore?.close === "function") {
+                await resources.sparkStore.close().catch(() => {});
+              }
             } catch { /* 清理失败保留原始错误 */ }
             throw grantError;
           }
