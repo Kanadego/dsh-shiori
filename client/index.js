@@ -10869,12 +10869,72 @@ window.__ModuleLoader__.load({
         S.diag.lowUse = (Array.isArray(deliveryDiag.highDeliveryLowUsage) ? deliveryDiag.highDeliveryLowUsage : Array.isArray(deliveryDiag.lowUse) ? deliveryDiag.lowUse : []).map(function (x) { return { id: String(x.id || x.sparkId || ""), title: x.title || "闪回卡片", deliveries: Number(x.deliveries || x.delivered || 0), reason: x.reason || "弹出过多次但没有被继续使用" }; });
         var timeline = results[4].ok ? v07Unwrap(results[4].value) || {} : {};
         var tlItems = Array.isArray(timeline) ? timeline : Array.isArray(timeline.items) ? timeline.items : Array.isArray(timeline.entries) ? timeline.entries : [];
+        var TL_KIND_LABELS = {
+          "core.write": "核心写入",
+          "topic.write": "专题更新",
+          "persona.write": "人设更新",
+          "soul.write": "人设更新",
+          "spark.save": "闪回新增",
+          "spark.update": "闪回修改",
+          "spark.archive": "闪回归档",
+          "spark.supersede": "闪回替换",
+          "spark.feedback": "闪回反馈",
+          "spark.links": "闪回连线",
+          "spark.retire": "闪回升华专题",
+        };
+        function fmtTlTime(rawAt) {
+          if (typeof rawAt === "number") return new Date(rawAt).toISOString().slice(0, 16).replace("T", " ");
+          var str = String(rawAt || "");
+          if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(str)) {
+            var dt = new Date(str);
+            if (!isNaN(dt.getTime())) {
+              var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+              return dt.getFullYear() + "-" + pad(dt.getMonth() + 1) + "-" + pad(dt.getDate()) + " " + pad(dt.getHours()) + ":" + pad(dt.getMinutes());
+            }
+          }
+          return str;
+        }
+        function fmtTlTarget(it) {
+          var raw = it.target;
+          if (raw && typeof raw === "object") {
+            if (raw.type === "core") return "核心记忆";
+            if (raw.type === "topic") {
+              var tp = S.topics.find(function (x) { return x.id === String(raw.id || ""); });
+              return (tp && tp.title) || raw.title || raw.id || "专题记忆";
+            }
+            if (raw.type === "spark") {
+              var sp = S.sparks.find(function (x) { return x.id === String(raw.id || ""); });
+              return raw.title || (sp && sp.title) || raw.id || "闪回卡片";
+            }
+            return String(raw.title || raw.label || raw.id || "记忆");
+          }
+          return String(raw || it.targetLabel || it.title || it.cardRef || it.topicKey || "记忆");
+        }
+        function fmtTlDetail(it, targetLabel) {
+          if (typeof it.detail === "string" && it.detail.trim()) return it.detail.trim();
+          if (typeof it.summary === "string" && it.summary.trim()) return it.summary.trim();
+          var act = String(it.action || "");
+          if (act === "core.write") return "已更新当前人设的核心记忆";
+          if (act === "topic.write") return "已写入或更新专题「" + targetLabel + "」";
+          if (act === "persona.write" || act === "soul.write") return "已更新人设卡「" + targetLabel + "」";
+          if (act === "spark.save") return "已保存闪回卡片「" + targetLabel + "」";
+          if (act === "spark.update") return "已更新闪回卡片「" + targetLabel + "」";
+          if (act === "spark.archive") return "已归档闪回卡片「" + targetLabel + "」";
+          if (act === "spark.supersede") return "已替换闪回卡片「" + targetLabel + "」";
+          if (act === "spark.links") return "已更新 " + Number((it.detail && it.detail.changedItems) || 1) + " 张闪回卡片的关联连线";
+          if (act === "spark.retire") return "已将闪回合并沉淀至专题「" + targetLabel + "」";
+          if (act === "spark.feedback") return "已记录闪回使用反馈";
+          return "";
+        }
         S.history = tlItems.map(function (it, i) {
           var runId = it.runId || it.run_id || it.autoRunId || null;
           var at = it.at || it.time || it.createdAt || it.timestamp || "";
-          var when = typeof at === "number" ? new Date(at).toISOString().slice(0, 16).replace("T", " ") : String(at);
-          var kind = it.kind || it.type || it.category || (it.action ? String(it.action) : "记忆变更");
-          return { id: String(it.id || ("tl-" + i)), time: when, host: it.host || "DSH 端", kind: kind, target: String(it.target || it.targetLabel || it.title || it.cardRef || it.topicKey || "记忆"), detail: String(it.detail || it.summary || it.action || ""), status: it.undoneAt || it.undone ? "已撤销" : "已生效", canUndo: !!runId, undone: !!(it.undoneAt || it.undone), runId: runId };
+          var when = fmtTlTime(at);
+          var act = it.action ? String(it.action) : "";
+          var kind = it.kind || it.type || it.category || TL_KIND_LABELS[act] || (act || "记忆变更");
+          var targetLabel = fmtTlTarget(it);
+          var detailText = fmtTlDetail(it, targetLabel);
+          return { id: String(it.id || ("tl-" + i)), time: when, _sortKey: String(at || when), host: it.host || "DSH 端", kind: kind, target: targetLabel, detail: detailText, status: it.undoneAt || it.undone ? "已撤销" : "已生效", canUndo: !!runId, undone: !!(it.undoneAt || it.undone), runId: runId };
         });
         var auto = results[5].ok ? v07Unwrap(results[5].value) || {} : {};
         (Array.isArray(auto.runs) ? auto.runs : []).forEach(function (run) {
@@ -10884,7 +10944,7 @@ window.__ModuleLoader__.load({
           var at = run.at || run.createdAt || run.time || "";
           S.history.push({ id: "run-" + runId, time: typeof at === "number" ? new Date(at).toISOString().slice(0, 16).replace("T", " ") : String(at), host: "DSH 端", kind: "自动整理", target: run.target || "专题记忆", detail: run.summary || run.detail || "按自动整理规则执行", status: run.undoneAt || run.undone ? "已撤销" : "已生效", canUndo: !run.undoneAt && !run.undone, undone: !!(run.undoneAt || run.undone), runId: runId });
         });
-        S.history.sort(function (a, b) { return String(b.time).localeCompare(String(a.time)); });
+        S.history.sort(function (a, b) { return String(b._sortKey || b.time).localeCompare(String(a._sortKey || a.time)); });
         S.conflicts = [];
         if (results[0] && results[0].ok && results[0].value) {
           var pctx = v07Unwrap(results[0].value);
@@ -12446,6 +12506,29 @@ window.__ModuleLoader__.load({
             renderPager(rounds.length, pgR, perR, "diagRounds")
           );
         }
+        var semDiag = S.rawStatus && S.rawStatus.diagnostics && S.rawStatus.diagnostics.semantic && typeof S.rawStatus.diagnostics.semantic === "object"
+          ? S.rawStatus.diagnostics.semantic
+          : null;
+        var semLabel = "正常共用中", semCls = "big good", semHint = "DSH 与 Antigravity 正共用 1 份模型内存";
+        if (semDiag) {
+          if (semDiag.provider === "none" || semDiag.enabled === false) {
+            semLabel = "未启用";
+            semCls = "big";
+            semHint = "当前仅按关键词触发，可在设置 → 向量召回开启语义匹配";
+          } else if (semDiag.ready === true) {
+            semLabel = "正常共用中";
+            semCls = "big good";
+            semHint = "DSH 与 Antigravity 正共用 1 份模型内存";
+          } else if (semDiag.modelInstalled === false) {
+            semLabel = "未安装模型";
+            semCls = "big goldtext";
+            semHint = "请先到设置 → 向量召回下载本地语义模型";
+          } else {
+            semLabel = "待加载";
+            semCls = "big goldtext";
+            semHint = "模型已安装，触发语义召回或重建向量时自动加载";
+          }
+        }
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" }, h("h2", null, "召回诊断"), small("只用大白话看运行状态，技术细节默认收起。")),
           h("div", { className: "si-paper" },
@@ -12453,7 +12536,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "health-grid" },
               h("div", { className: "health-tile" }, small("记忆召回成功率"), h("strong", { className: "big good" }, delivered + " / " + total + " 次"), small("有主动召回并送出卡片的轮次")),
               h("div", { className: "health-tile" }, small("快速兜底与待确认"), h("strong", { className: "big goldtext" }, fallback + " 次兜底"), small("另有 " + unconfirmed + " 次待确认")),
-              h("div", { className: "health-tile" }, small("本地语义模型"), h("strong", { className: "big good" }, "正常共用中"), small("DSH 与 Antigravity 正共用 1 份模型内存"))
+              h("div", { className: "health-tile" }, small("本地语义模型"), h("strong", { className: semCls }, semLabel), small(semHint))
             )
           ),
           h("div", { className: "si-settings-seg" },

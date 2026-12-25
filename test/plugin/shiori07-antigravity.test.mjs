@@ -527,6 +527,7 @@ test("T07 真实 0.6 控制器单写 + Antigravity 只读侧同库读取（无�
     dshController = await createShioriPluginController(fakeCtx(), {
       mode: "active",
       allowActive: true,
+      writeMode: "seat",
       toolMode: "standard",
       dataRoot,
       stateRoot,

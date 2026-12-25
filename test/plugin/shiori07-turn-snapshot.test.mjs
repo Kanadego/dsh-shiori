@@ -157,6 +157,10 @@ test('T08：同轮冻结 L0/L1、同轮工具往返不重复投递 Spark、下�
   await mkdir(path.join(dataRoot, 'persona'), { recursive: true });
   await mkdir(stateRoot, { recursive: true });
   await writeFile(path.join(dataRoot, 'persona', 'alpha.md'), '# Alpha V1\n\n最初的人设正文 V1。\n', 'utf8');
+  await writeFile(path.join(dataRoot, '.shiori-library.json'), `${JSON.stringify({
+    schema: 'shiori-library', productVersion: '0.7', formatVersion: 2,
+    state: 'ready', origin: 'fresh', createdAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:00:00.000Z',
+  }, null, 2)}\n`, 'utf8');
 
   const host = createTurnHost();
   const policy = createMutablePolicy({ scopeBySession: { 's-freeze': 'alpha' } });
@@ -248,6 +252,10 @@ test('T08：两个会话严格隔离 & 缺可信轮次证据时记录受限能�
   await mkdir(stateRoot, { recursive: true });
   await writeFile(path.join(dataRoot, 'persona', 'alpha.md'), '# Alpha Base\n\nAlpha 内容。\n', 'utf8');
   await writeFile(path.join(dataRoot, 'persona', 'beta.md'), '# Beta Base\n\nBeta 内容。\n', 'utf8');
+  await writeFile(path.join(dataRoot, '.shiori-library.json'), `${JSON.stringify({
+    schema: 'shiori-library', productVersion: '0.7', formatVersion: 2,
+    state: 'ready', origin: 'fresh', createdAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:00:00.000Z',
+  }, null, 2)}\n`, 'utf8');
 
   let clock = 1000;
   const host = createTurnHost();

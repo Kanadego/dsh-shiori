@@ -230,6 +230,8 @@ export function coreBudgetsOf(budgets) {
 export const Config = z.object({
   toolMode: z.union([z.const("full"),z.const("standard"),z.const("lite")]).default("full").volatile()
     .description("模型工具模式，重启 DSH 后生效。完整 19，标准 12，轻量 10。"),
+  writeMode: z.union([z.const("transaction"), z.const("seat")]).default("transaction")
+    .description("写权协调模式：transaction=0.7 短事务（默认，支持多端并发写）；seat=0.6 长期占座回退模式"),
   mode: z.union([z.const("shadow"), z.const("active")]).default("shadow").volatile().description("shadow 只读影子（默认，不写业务数据）；active 显式启用完整工具与写入"),
   allowActive: z.boolean().default(false).volatile().description("显式允许 active；mode=active 时必须为 true"),
   dataRoot: nullableString().default(null).description("业务数据根目录（绝对路径）；缺省（null）时插件加载阶段自动解析为 <DSH_HOME>/shiori-data 并自动创建目录（DSH_HOME 取环境变量 DSH_HOME，未设置时为 ~/.dsh）"),
@@ -324,7 +326,7 @@ export const Config = z.object({
 // ---------------------------------------------------------------------------
 
 const TOP_LEVEL_KEYS = new Set([
-  "toolMode",
+  "toolMode", "writeMode",
   "mode", "allowActive", "dataRoot", "stateRoot", "ownerId", "defaultPersona",
   "sessionPersonas", "workspacePersonas", "budgets", "l2", "organize", "forgetting",
   "semantic", "temperature", "ui",
@@ -727,6 +729,11 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
   const toolModeRaw = unwrapVolatile(raw.toolMode);
   const toolMode = toolModeRaw === undefined ? "full" : toolModeRaw;
   if (!TOOL_MODES.includes(toolMode)) fail("invalid toolMode");
+  const writeModeRaw = unwrapVolatile(raw.writeMode);
+  const writeMode = writeModeRaw === undefined ? "transaction" : writeModeRaw;
+  if (writeMode !== "transaction" && writeMode !== "seat") {
+    fail(`writeMode must be "transaction" or "seat", got ${String(writeMode)}`);
+  }
   const modeRaw = unwrapVolatile(raw.mode);
   const mode = modeRaw === undefined ? "shadow" : modeRaw;
   if (mode !== "shadow" && mode !== "active") fail(`mode must be "shadow" or "active", got ${String(mode)}`);
@@ -807,6 +814,7 @@ export function normalizePluginConfig(raw, { profileRoot } = {}) {
 
   return deepFreeze({
     toolMode,
+    writeMode,
     mode,
     allowActive,
     dataRoot,

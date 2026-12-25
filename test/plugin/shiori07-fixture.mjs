@@ -344,6 +344,19 @@ async function writeSeedFiles(dataRoot) {
     `${JSON.stringify(sparkSeedDb(), null, 2)}\n`,
     "utf8",
   );
+  await writeFile(
+    path.join(dataRoot, ".shiori-library.json"),
+    `${JSON.stringify({
+      schema: "shiori-library",
+      productVersion: "0.7",
+      formatVersion: 2,
+      state: "ready",
+      origin: "fresh",
+      createdAt: FIXED_NOW,
+      updatedAt: FIXED_NOW,
+    }, null, 2)}\n`,
+    "utf8",
+  );
 }
 
 async function fileExists(target) {
@@ -397,6 +410,19 @@ async function writeFilesToRoot(root, files) {
     await mkdir(path.dirname(abs), { recursive: true });
     await writeFile(abs, files[rel], "utf8");
   }
+  await writeFile(
+    path.join(root, ".shiori-library.json"),
+    `${JSON.stringify({
+      schema: "shiori-library",
+      productVersion: "0.7",
+      formatVersion: 2,
+      state: "ready",
+      origin: "fresh",
+      createdAt: FIXED_NOW,
+      updatedAt: FIXED_NOW,
+    }, null, 2)}\n`,
+    "utf8",
+  );
 }
 
 function cloneFiles(files) {

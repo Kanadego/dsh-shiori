@@ -69,6 +69,10 @@ test("真实宿主：preset-minimal 的 complete persona 不误杀 L0/L1，globa
   await mkdir(path.join(dataRoot, "scopes", "amber"), { recursive: true });
   await writeFile(path.join(dataRoot, "persona", "amber.md"), CARD_TEXT, "utf8");
   await writeFile(path.join(dataRoot, "scopes", "amber", "core.md"), CORE_TEXT, "utf8");
+  await writeFile(path.join(dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
 
   // 0.7-08 基线修复（二）：当前宿主 @deepseek-ai/dsh-system-prompt 的 registry
   // 形态升级为 ScopedLayers：layers.global.sections 与 layers.merge(scope, pick)

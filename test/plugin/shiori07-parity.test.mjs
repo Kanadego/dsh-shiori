@@ -714,6 +714,10 @@ async function fixture(extra = {}, { seed = true, ctx = null } = {}) {
   await mkdir(stateRoot, { recursive: true });
   await writeFile(path.join(dataRoot, "persona", "amber.md"), PERSONA_AMBER, "utf8");
   await writeFile(path.join(dataRoot, "persona", "cobalt.md"), PERSONA_COBALT, "utf8");
+  await writeFile(path.join(dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
   const bindings = captureBindings();
   const controller = await createShioriPluginController(ctx ?? fakeCtx(), {
     mode: "active", allowActive: true, dataRoot, stateRoot, ownerId: "local", defaultPersona: "amber",

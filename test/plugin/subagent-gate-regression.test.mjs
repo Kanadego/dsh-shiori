@@ -104,6 +104,10 @@ async function setup(t) {
   t.after(roots.cleanup);
   await mkdir(path.join(roots.dataRoot, "persona"), { recursive: true });
   await writeFile(path.join(roots.dataRoot, "persona", "amber.md"), PERSONA_TEXT, "utf8");
+  await writeFile(path.join(roots.dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
   const bindings = gateBindingsFactory();
   const controller = await createShioriPluginController(fakeCtx(), {
     mode: "active", allowActive: true,
@@ -305,6 +309,10 @@ test("e) 门控不晚于 L2 账本写入：子代理 pre-step 后 <stateRoot>/l2
   t.after(roots.cleanup);
   await mkdir(path.join(roots.dataRoot, "persona"), { recursive: true });
   await writeFile(path.join(roots.dataRoot, "persona", "amber.md"), PERSONA_TEXT, "utf8");
+  await writeFile(path.join(roots.dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
 
   const sharedSettings = {
     mode: "active", allowActive: true,

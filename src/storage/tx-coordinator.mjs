@@ -108,6 +108,23 @@ function validateState(raw, where) {
     throw new Error(`${where}: 状态文件 JSON 损坏 (${err.message})`);
   }
   if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error(`${where}: 状态不是对象`);
+  // 0.7 双向兼容：若 write-coordinator 先初始化了 .shiori-tx/state.json，按其只读规范校验并归一化，
+  // 任何非 ready 状态或字段异常一律 fail-closed 拒绝。
+  if (s.schema === 'shiori-write-coordination') {
+    if (s.formatVersion !== 1) throw new Error(`${where}: write-coordinator formatVersion 不支持 (${String(s.formatVersion)})`);
+    if (s.writeMode !== 'transaction') throw new Error(`${where}: write-coordinator writeMode 非法 (${String(s.writeMode)})`);
+    if (!Number.isInteger(s.generation) || s.generation < 1) throw new Error(`${where}: write-coordinator generation 非法`);
+    if (typeof s.updatedAt !== 'string' || s.updatedAt.length === 0) throw new Error(`${where}: 缺少 updatedAt`);
+    if (s.state !== 'ready') throw new Error(`${where}: write-coordinator state 非 ready (${String(s.state)})`);
+    return {
+      version: TX_STATE_VERSION,
+      seq: s.generation - 1,
+      status: 'idle',
+      operationId: null,
+      updatedAt: s.updatedAt,
+      _fromWriteCoord: true,
+    };
+  }
   if (s.version !== TX_STATE_VERSION) throw new Error(`${where}: version 不支持 (${String(s.version)})`);
   if (!Number.isInteger(s.seq) || s.seq < 0) throw new Error(`${where}: seq 非法`);
   if (!STATUS_SET.has(s.status)) throw new Error(`${where}: status 非法 (${String(s.status)})`);
@@ -250,7 +267,15 @@ export function createTxCoordinator({ root, rootReal: providedRootReal, beforeCo
     if (st !== null) {
       // 已有协调目录：绝不自动修复缺失/损坏的状态，直接校验并 fail-closed。
       await assertDirectory(txDir);
-      await readState();
+      const state = await readState();
+      if (state._fromWriteCoord === true) {
+        const rStat = await lstatOrNull(receiptsDir);
+        if (rStat === null) {
+          try { await fsp.mkdir(receiptsDir); } catch (err) {
+            if (err?.code !== 'EEXIST') throw txUnavailable(rootReal, 'init', '无法创建 receipts 目录', err);
+          }
+        }
+      }
       await assertReceiptDir();
       return;
     }

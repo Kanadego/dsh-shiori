@@ -105,7 +105,12 @@ function journalEntries(journal) {
   for (const change of changes) {
     if (change === null || typeof change !== "object" || Array.isArray(change)) continue;
     if (change.kind !== "core" && change.kind !== "topic") continue;
-    if (typeof change.key !== "string" || change.key.length === 0) continue;
+    // 真实 storage/store.mjs 写核心记忆（kind="core"）的 journal 条目不带 key 字段；
+    // 缺省时归一化为 "CORE"，避免真实 core 写入被静默过滤。
+    const key = typeof change.key === "string" && change.key.length > 0
+      ? change.key
+      : (change.kind === "core" ? "CORE" : null);
+    if (key === null) continue;
     entries.push({
       atMs: Date.parse(at),
       item: {
@@ -113,7 +118,7 @@ function journalEntries(journal) {
         action: `${change.kind}.write`,
         source: "journal",
         scope: journal.scopeId,
-        target: { type: change.kind, id: change.key, title: null },
+        target: { type: change.kind, id: key, title: null },
         detail: { operationId: journal.operationId },
       },
     });

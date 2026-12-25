@@ -58,6 +58,7 @@ import { createTopicActivityLedger } from "../storage/topic-activity.mjs";
 // 0.5 批次 4 · B 线：热度参数热读（liveRefs.temperature → normalize；失败回落冻结快照）。
 import { normalizeTemperatureParams, validateTemperatureParams } from "../forgetting/params.mjs";
 import { createSeatGuard } from "../host/seat.mjs";
+import { createVersionGuard } from "../storage/version-guard.mjs";
 import { createSparkTools } from "../sparks/tools.mjs";
 import { createAutoLinker } from "../sparks/auto-link.mjs";
 import { createCompressProbe } from "../host/compress-probe.mjs";
@@ -407,6 +408,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     createDownloader = createLocalModelDownloader,
     // S5 复审：座位守卫工厂（默认真实实现；测试注入只读/可写桩，不占真实座位）。
     createSeatGuardFactory = createSeatGuard,
+    // 0.7：库版本守卫工厂（默认真实实现；writeMode=transaction 时在 start 先验库版本、初始化 .shiori-library.json 并挂 0.7 哨兵）。
+    createVersionGuardFactory = createVersionGuard,
     // 0.4 收尾（reviewer attempt-1 必修 2）：embedding provider 工厂 seam，与
     // createDownloader 同款——缺省真实实现（生产行为零变化）；测试注入计数桩，
     // 使 force/增量分叉的断言与可选依赖（@huggingface/transformers）装没装彻底解耦。
@@ -560,7 +563,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     /** 完成状态句柄（compress 探针持久化；单插件级锁，不按会话开）。 */
     completion: null,
     probe: null,
-    /** F7 座位守卫（占座 + 只读判定；active 态 start 时创建；inert/shadow 恒 null）。 */
+    /** 0.7 库格式版本守卫（writeMode=transaction 时 start 创建；inert/shadow/seat 恒 null）。 */
+    versionGuard: null,
+    /** F7 座位守卫 / 0.7 短事务写权协调器（active 态 start 时创建；inert/shadow 恒 null）。 */
     seatGuard: null,
     /** 工具层守门的合流入口（= seatGuard.guard；只读态抛 HOST_LOCKED）。 */
     readonlyGuard: null,
@@ -3557,7 +3562,14 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 语义。焚毁 dataRoot 后，缓存的 scope 资源全部指向已删目录；不清掉，后续
     // 访问会拿到旧缓存（内存里还有已焚毁的卡片记录，甚至写回旧数据）。下一次
     // 访问按需重建空资源。
-    invalidateScopeResources: () => closeAllScopes(),
+    invalidateScopeResources: async () => {
+      const vg = ctrl.versionGuard;
+      ctrl.versionGuard = null;
+      if (vg !== null && typeof vg.stop === "function") {
+        try { await vg.stop(); } catch { /* dataRoot already purged */ }
+      }
+      return closeAllScopes();
+    },
   });
 
   // M4-drain：management 数据方法全部纳入在途排空——stop 等待收场（带上限），
@@ -3896,11 +3908,17 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       ctrl.probe = createCompressProbe({ now: nowIso, sink: ctrl.completion.sink });
       checkNotStopped("completion-state");
 
-      // F7：座位心跳判据。先启动的宿主持写权，后启动的（更早的活座位存在）
-      // 一律只读。只读判定必须落在工具层——面板置灰挡不住模型。
-      // 座位目录不可写时 fail-open 保持可写（见 host/seat.mjs 顶部取舍说明），
-      // 原因留在 diagnostics.readonly.seat.degraded / lastError。
-      ctrl.seatGuard = await createSeatGuardFactory({ dataRoot: settings.dataRoot });
+      // 0.7 库格式版本守卫：在 writeMode=transaction 时先于写协调器运行，确保空库
+      // 自动落盘 .shiori-library.json（format v2）与 .shiori-seats 0.7 哨兵，且未升级的
+      // 0.6 老库在任何触盘写入前即明确报 UPGRADE_REQUIRED（零改写老库）。
+      if (settings.writeMode !== "seat" && typeof createVersionGuardFactory === "function") {
+        ctrl.versionGuard = await createVersionGuardFactory({ dataRoot: settings.dataRoot });
+        checkNotStopped("version-guard");
+      }
+
+      // 写权协调：0.7 默认 transaction（短事务，多端并发写不互锁）；显式 writeMode="seat"
+      // 回退 0.6 长期占座与只读滞回守卫。
+      ctrl.seatGuard = await createSeatGuardFactory({ dataRoot: settings.dataRoot, writeMode: settings.writeMode });
       ctrl.readonlyGuard = ctrl.seatGuard.guard;
       checkNotStopped("readonly-seat");
 
@@ -4176,7 +4194,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       }
       ctrl.readonlyGuard = null;
     }
-    // 让座：删座位文件（删不掉也不报错，其他宿主靠心跳老化自愈）。
+    // 让座 / 关闭短事务写权协调器。
     if (ctrl.seatGuard !== null) {
       try {
         await ctrl.seatGuard.stop();
@@ -4184,6 +4202,15 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
         errors.push(`seat.withdraw (${phase}): ${error instanceof Error ? error.message : String(error)}`);
       }
       ctrl.seatGuard = null;
+    }
+    // 0.7 版本守卫：撤回本进程 0.7 哨兵并清心跳定时器。
+    if (ctrl.versionGuard !== null) {
+      try {
+        await ctrl.versionGuard.stop();
+      } catch (error) {
+        errors.push(`version-guard.stop (${phase}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+      ctrl.versionGuard = null;
     }
     // 5) P-C：撤严格描述符（withdraw → 下代干净重注册；stop→再启窗口内
     //    gateway 报 definition-unavailable，与「服务不在场」同窗，见 REPORT）。
@@ -4273,8 +4300,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       bindings: bindings.diagnostics,
       probe: ctrl.probe?.diagnostics() ?? null,
       completion: ctrl.completion?.diagnostics?.() ?? { status: "not-open" },
-      /** F7 只读状态（writable/readonly + 持有者 + 座位心跳细节）；未启动恒 null。 */
+      /** F7 只读状态 / 0.7 短事务写协调状态；未启动恒 null。 */
       readonly: ctrl.seatGuard?.status() ?? null,
+      writeMode: settings.writeMode,
+      versionGuard: ctrl.versionGuard?.status?.() ?? null,
       counters: { ...ctrl.diag },
       // 0.5-2B：topic-activity 账本诊断（appended/failed/lastError/pending；
       // null = 无账本——inert 直构或 stateRoot 未配置）。写失败只进这里的诊断，

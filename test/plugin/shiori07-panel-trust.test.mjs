@@ -73,6 +73,10 @@ async function seedEnv(t) {
   await mkdir(projB, { recursive: true });
   await writeFile(path.join(dataRoot, "persona", "jia.md"), "# 甲人设\n合成人设甲\n", "utf8");
   await writeFile(path.join(dataRoot, "persona", "yi.md"), "# 乙人设\n合成人设乙\n", "utf8");
+  await writeFile(path.join(dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
   const store = createBindingStore({ libraryId: LIB_ID, dataRoot, bindingRoot: path.join(base, "binding-store") });
   const policy = createBindingPolicy({ store });
   await store.setGrant({ personaId: "jia", granted: true, hosts: ["dsh"], workspaces: null, actorId: "panel-owner" });

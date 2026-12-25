@@ -77,7 +77,7 @@ const isPlainRecord = (v) =>
  *  属 0.5 批次 4 扩展，非历史 §2 原生键。"ui" 是 #0cf9c4 侧边栏入口开关的
  *  扩展项（与 config.mjs 的 Config/TOP_LEVEL_KEYS 同步；白名单经评审追加）。 */
 const SETTINGS_KEYS = [
-  "toolMode",
+  "toolMode", "writeMode",
   "mode", "allowActive", "dataRoot", "stateRoot", "rootsSource", "ownerId",
   "defaultPersona", "sessionPersonas", "workspacePersonas",
   "budgets", "semantic", "l2", "organize", "forgetting",
@@ -411,8 +411,12 @@ export function validateControllerSettings(raw) {
 
   const toolMode = raw.toolMode === undefined ? "full" : raw.toolMode;
   if (!TOOL_MODES.includes(toolMode)) fail("INVALID_INPUT","invalid toolMode",{});
+  const writeMode = raw.writeMode === undefined ? "transaction" : raw.writeMode;
+  if (writeMode !== "transaction" && writeMode !== "seat") {
+    fail("INVALID_INPUT", `writeMode must be "transaction" or "seat", got ${String(writeMode)}`, {});
+  }
   return Object.freeze({
-    mode, toolMode,
+    mode, toolMode, writeMode,
     allowActive,
     dataRoot,
     stateRoot,

@@ -116,6 +116,10 @@ async function setup(t, { extraPersonas = [], sessionPersonas = [], l2 = true } 
   const stateRoot = path.join(base, "state");
   await mkdir(path.join(dataRoot, "persona"), { recursive: true });
   await writeFile(path.join(dataRoot, "persona", "amber.md"), PERSONA_TEXT, "utf8");
+  await writeFile(path.join(dataRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
   for (const name of extraPersonas) {
     await writeFile(path.join(dataRoot, "persona", `${name}.md`), `${PERSONA_TEXT}（${name}）`, "utf8");
   }

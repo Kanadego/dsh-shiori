@@ -337,6 +337,19 @@ test("timeline：scope 过滤只出本 scope（journal 与 spark 库双向隔离
   assert.deepEqual(beni.items.map((it) => it.detail.operationId), ["op-b-2", "op-b-1"]);
 });
 
+test("timeline：真实 core 写入 journal 缺失 key 字段时归一化为 target.id=CORE 不被静默丢弃", async (t) => {
+  const base = await setup(t);
+  await writeJournal(base, "op-real-core", committedJournal({
+    operationId: "op-real-core", scopeId: "amber", at: iso(15),
+    changes: [{ kind: "core" }],
+  }));
+  const reader = createTimelineReader({ dataRoot: base });
+  const res = await reader.read({ scope: "amber" });
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].action, "core.write");
+  assert.deepEqual(res.items[0].target, { type: "core", id: "CORE", title: null });
+});
+
 // ── 损坏记录跳过 + 非内容写排除 + 空根目录 ────────────────────
 
 test("timeline：损坏 journal 计入 skippedCorrupted 不炸视图；delivery-hit/organize-bind 不上时间线；空根返回空", async (t) => {

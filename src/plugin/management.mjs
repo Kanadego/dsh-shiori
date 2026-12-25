@@ -1805,7 +1805,22 @@ export function createManagement(deps) {
       validateManagementPayload("destroyData", payload);
       requireConfigured();                    // inert → NOT_CONFIGURED
       requireActiveDataAccess("destroyData"); // shadow → UNSUPPORTED；未 start → INVALID_STATE
-      assertHostWritable("destroyData");      // F7 只读宿主 → HOST_LOCKED（与写工具同口径）
+      try {
+        assertHostWritable("destroyData");    // F7 只读宿主 → HOST_LOCKED（与写工具同口径）
+      } catch (error) {
+        // 0.7 短事务模式下，首次 destroyData 已把 dataRoot 连同 .shiori-tx 一起删净；
+        // 幂等重删时若 dataRoot 本身已 ENOENT，则放行进入后续权限/confirm 核验并返回
+        // { deleted: false }；若 dataRoot 仍在而 .shiori-tx 缺失，仍按 fail-closed 上抛。
+        const coordMissing = error?.code === "WRITE_COORDINATION_UNAVAILABLE" && error?.details?.reason === "coord-missing";
+        if (!coordMissing) throw error;
+        let rootMissing = false;
+        try {
+          await fsp.lstat(settings.dataRoot);
+        } catch (statError) {
+          if (statError?.code === "ENOENT") rootMissing = true;
+        }
+        if (!rootMissing) throw error;
+      }
       // 权限：面板 RPC 授权只认 owner（与 Q 层同口径的二次核验，fail-closed；
       // 直调/嵌入方绕过 Q 时在这里拦下），且拒绝子代理/伪造身份。
       sessionEvidenceFromRpc(trustedContext);

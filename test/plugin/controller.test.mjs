@@ -224,7 +224,7 @@ test("F7 座位：active start 占座并上报诊断，stop 后让座", async (t
   const roots = await tempRoots();
   t.after(roots.cleanup);
   const bindings = fakeBindingsFactory();
-  const controller = await createShioriPluginController(fakeCtx(), activeSettings(roots), { bindings });
+  const controller = await createShioriPluginController(fakeCtx(), { ...activeSettings(roots), writeMode: "seat" }, { bindings });
   await controller.start();
 
   const readonly = controller.diagnostics().readonly;
@@ -1365,11 +1365,18 @@ test("S5 复审：取消收场后立刻再次下载能发起（单飞锁已释�
 
 /** 写齐期望模型文件（真下载收尾「文件齐全」契约的桩替身）。 */
 async function installFakeModelFiles(dataRoot) {
-  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { existsSync, mkdirSync, writeFileSync } = await import("node:fs");
   const modelDir = path.join(dataRoot, "models", "Xenova", "bge-small-zh-v1.5");
   mkdirSync(path.join(modelDir, "onnx"), { recursive: true });
   for (const rel of ["config.json", "tokenizer.json", "onnx/model_quantized.onnx"]) {
     writeFileSync(path.join(modelDir, ...rel.split("/")), "x");
+  }
+  const manifestPath = path.join(dataRoot, ".shiori-library.json");
+  if (!existsSync(manifestPath)) {
+    writeFileSync(manifestPath, `${JSON.stringify({
+      schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+      state: "ready", origin: "fresh", createdAt: "2026-12-21T00:00:00.000Z", updatedAt: "2026-12-21T00:00:00.000Z",
+    }, null, 2)}\n`, "utf8");
   }
 }
 

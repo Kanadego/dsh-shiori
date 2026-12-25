@@ -515,6 +515,10 @@ test('真实 DSH 注册表 + 可替换 bindingPolicy：切卡、撤权即时阻�
   await mkdir(stateRoot, { recursive: true });
   await writeFile(path.join(personaDir, 'jia.md'), '# 甲人设\n\n我是甲。\n', 'utf8');
   await writeFile(path.join(personaDir, 'yi.md'), '# 乙人设\n\n我是乙。\n', 'utf8');
+  await writeFile(path.join(dataRoot, '.shiori-library.json'), `${JSON.stringify({
+    schema: 'shiori-library', productVersion: '0.7', formatVersion: 2,
+    state: 'ready', origin: 'fresh', createdAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:00:00.000Z',
+  }, null, 2)}\n`, 'utf8');
 
   // 验证三档工具模式保留（full=19, standard=12, lite=10）
   for (const [mode, expectCount] of [['full', 19], ['standard', 12], ['lite', 10]]) {
@@ -802,6 +806,10 @@ test('R1 & R2：工作目录异常/不可用/多根无效拒以 none 拿全局�
   await mkdir(path.join(dataRoot, 'scopes', 'global', 'topics'), { recursive: true });
   await mkdir(stateRoot, { recursive: true });
   await writeFile(path.join(dataRoot, 'persona', 'jia.md'), '# 甲\n\nSYNTH-MAIN-JIA\n', 'utf8');
+  await writeFile(path.join(dataRoot, '.shiori-library.json'), `${JSON.stringify({
+    schema: 'shiori-library', productVersion: '0.7', formatVersion: 2,
+    state: 'ready', origin: 'fresh', createdAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:00:00.000Z',
+  }, null, 2)}\n`, 'utf8');
   // 写入与私有组同名的显式公开 Topic，以及私有 group（general + same-grp）
   await writeFile(path.join(dataRoot, 'scopes', 'global', 'topics', 'same-grp.md'), [
     '---',
@@ -1013,6 +1021,10 @@ test('T10（R1 公开兜底与子代理目录回归）：工作区抛错/缺失/
 
   await writeFile(path.join(dataRoot, 'personas', 'jia.md'), '---\nname: jia\n---\n\nPERSONA-JIA\n', 'utf8');
   await writeFile(path.join(dataRoot, 'personas', 'yi.md'), '---\nname: yi\n---\n\nPERSONA-YI\n', 'utf8');
+  await writeFile(path.join(dataRoot, '.shiori-library.json'), `${JSON.stringify({
+    schema: 'shiori-library', productVersion: '0.7', formatVersion: 2,
+    state: 'ready', origin: 'fresh', createdAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:00:00.000Z',
+  }, null, 2)}\n`, 'utf8');
   await writeFile(path.join(dataRoot, 'scopes', 'global', 'topics', 'gpub-only.md'), [
     '---',
     'key: gpub-only',
