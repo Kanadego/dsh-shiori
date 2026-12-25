@@ -7,7 +7,7 @@
 3. 当前大版本简介：读 [README.md](./README.md)；完整历史变更：读 [CHANGELOG.md](./CHANGELOG.md)。
 4. 本文专供 Coding Agent 快速定位源码与红线；**当前代码与测试优先于任何文档**。
 
-项目为纯 ESM `.mjs`、Node `>=24`、无构建步骤。DSH 入口 `index.mjs`（装配主流程 `src/plugin/controller.mjs`）；Antigravity 原生插件入口 `antigravity/{plugin.json,hooks.json,mcp_config.json,hook.mjs,server.mjs}`。`package.json` `files` 已包含 `antigravity`，受 `scripts/verify-package.mjs` 双交付包结构与隐私扫描校验。
+项目为纯 ESM `.mjs`、Node `>=24`、无构建步骤。DSH 入口 `index.mjs`（装配主流程 `src/plugin/controller.mjs`）；Antigravity 原生插件入口 `antigravity/{plugin.json,hooks.json,mcp_config.json,hook.mjs,server.mjs,app-backend.mjs,panel.html}`。`package.json` `files` 已包含 `antigravity`，受 `scripts/verify-package.mjs` 双交付包结构与隐私扫描校验。
 
 ## 1. 最短任务路由
 
@@ -32,7 +32,7 @@
 ## 2. 固定契约速查
 
 - **兼容范围**：Node `>=24`；DSH `>=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`。
-- **入口与模式**：DSH 默认 `shadow`，active 需 `mode=active` 且 `allowActive=true`。Antigravity 默认只读，`SHIORI_WRITE_MODE=controlled` 且提供 `SHIORI_DATA_ROOT` 才开启受控双向写。
+- **入口与模式**：DSH 默认 `shadow`，active 需 `mode=active` 且 `allowActive=true`（默认 `writeMode="transaction"`，启动先过 `createVersionGuard`）。Antigravity 支持独立零 DSH 运行（MCP App 入口 `ui://shiori/panel.html` + `shiori_open_panel` + 仅 UI 可见的 `shiori_app_rpc`）；底层 `createServerAdapterFromEnv` 无配置时默认只读，`SHIORI_WRITE_MODE=controlled` 或 `shiori-antigravity.json` 开启受控双向写并强制过 0.6 库拦截；多根工作区（`multi`）委托 `bindingPolicy` 仅在全部根目录一致授权同卡时放行。
 - **双根隔离**：`dataRoot`（共享正文、授权、`.shiori-tx`、`.shiori-conflicts`、`.shiori-bg-leases`、`.shiori-library.json`）与 `stateRoot`（运行账本、派生索引）真实路径不得相同或嵌套。
 - **wire 28**：`CONTRACT_METHODS` 与 `MANAGEMENT_METHODS` 冻结 **28 个**管理 RPC = 原 21 个 + 0.7 新增 7 个（`getPanelContext, listConflicts, resolveConflict, getSharingOverview, updateSharingAccess, mutateSparkLink, getRecallDiagnostics`）。改清单必须同步 `client-rpc.mjs`、`protocol.mjs`、`controller.mjs` 与 `client/index.js`。
 - **工具三档与宿主裁剪**：`full` **19** / `standard` **12** / `lite` **10**（11 L0/L1/L3 + 8 L2）。`projectHostTools` 按写开关、子代理（仅 `memory_read, memory_search`）、宿主禁表（Antigravity 禁 `group_manage, spark_forget, switch_persona, persona_switch, authorize, grant_access, revoke_access, resolve_conflict`）与人设冻结进一步裁剪。
@@ -74,9 +74,9 @@
 
 ```text
 index.mjs: F:接入 Cordis 生命周期 | R:code:src/plugin/config.mjs,code:src/plugin/controller.mjs | A:apply,buildLiveRefs | S:保留宿主活引用，卸载逆序释放 RPC→controller 并保留原异常。
-src/plugin/controller.mjs: F:装配 DSH 主记忆流程 | R:code:src/plugin/scope.mjs,code:src/plugin/tool-surface.mjs,code:src/sparks/budget-recall.mjs,code:src/sparks/delivery-ledger.mjs,code:src/storage/conflict-store.mjs | A:createShioriPluginController | S:shadow 不注册注入和工具；threshold 走 settings.semantic.minSimilarity（默认 0.60）。
-src/plugin/config.mjs: F:规范化并校验配置 | R:code:src/core/config.mjs,code:src/forgetting/params.mjs,code:index.mjs | A:Config,normalizePluginConfig,verifyPluginRoots | S:DEFAULT_SEMANTIC.minSimilarity 为 0.60，显式值（含 0.55）原样保留。
-src/plugin/scope.mjs: F:解析 DSH 记忆作用域 | R:code:src/plugin/controller.mjs,code:src/plugin/persona.mjs | A:personaForSession,scopeIdForPersona | S:显式 null 固定全局卡，删映射才恢复继承；勿凭 parentSession 判子代理。
+src/plugin/controller.mjs: F:装配 DSH 主记忆流程 | R:code:src/plugin/scope.mjs,code:src/plugin/tool-surface.mjs,code:src/storage/version-guard.mjs,code:src/sparks/budget-recall.mjs,code:src/sparks/delivery-ledger.mjs,code:src/storage/conflict-store.mjs | A:createShioriPluginController | S:shadow 不注册注入和工具；默认 writeMode="transaction" 下 start() 先过 createVersionGuard 再建短事务协调器，stop()/destroyData 同步停止 versionGuard；threshold 默认 0.60。
+src/plugin/config.mjs: F:规范化并校验配置 | R:code:src/core/config.mjs,code:src/forgetting/params.mjs,code:index.mjs | A:Config,normalizePluginConfig,verifyPluginRoots | S:writeMode 默认 "transaction"（支持 "seat" 回退）；DEFAULT_SEMANTIC.minSimilarity 为 0.60，显式值（含 0.55）原样保留。
+src/plugin/scope.mjs: F:解析 DSH 记忆作用域 | R:code:src/plugin/controller.mjs,code:src/plugin/persona.mjs | A:personaForSession,scopeIdForPersona,validateControllerSettings | S:SETTINGS_KEYS 放行 writeMode；显式 null 固定全局卡，删映射才恢复继承；勿凭 parentSession 判子代理。
 src/plugin/tool-surface.mjs: F:三档工具投影与宿主/角色裁剪 | R:code:src/host/tools.mjs,code:src/sparks/tools.mjs,code:src/host/antigravity-adapter.mjs | A:projectTools,projectHostTools,buildToolTrimReport,modelToolAllowed | S:projectHostTools 只能收窄不可放宽；面板复用原工具定义。
 src/plugin/protocol.mjs: F:冻结 28 个管理 RPC 契约 | R:code:src/plugin/client-rpc.mjs,code:src/plugin/panel-v07.mjs | A:MANAGEMENT_METHODS,MANAGEMENT_METHOD_NAMES,validateManagementPayload | S:顶层闭合拒未知键；后 7 项委托 validatePanelV07Payload。
 src/plugin/client-rpc.mjs: F:挂载 Typert 面板 RPC 服务 | R:code:src/plugin/protocol.mjs,code:src/plugin/management.mjs | A:CONTRACT_METHODS,mountShioriRpc | S:禁用 # 私有成员兼容 Cordis shadow proxy；仅 owner peer 可调；RemoteError details 必为对象。
@@ -86,7 +86,7 @@ src/host/access-policy.mjs: F:公共访问策略与权限矩阵 | R:code:src/sto
 src/host/dsh-access.mjs: F:DSH 身份边界与工具访问分类 | R:code:src/host/access-policy.mjs,code:src/storage/path-canon.mjs | A:computeLibraryId,resolveDshWorkspace,inspectDshIdentity,authorizeDshAccess,filterTopicsForSubject | S:拒绝伪造 rootSessionId/principal/agent 身份覆盖；子代理与未知身份在列表与搜索前过滤，禁泄私有标题/计数。
 src/host/binding.mjs: F:会话绑定与授权管理协调 | R:code:src/storage/binding-store.mjs,code:src/host/access-policy.mjs | A:createBindingPolicy,createBindingAdmin | S:首次绑卡按工作区默认；撤权重授推进 epoch，旧代次操作永不复活。
 src/storage/binding-store.mjs: F:物理库共享授权与会话绑定存储 | R:code:src/storage/path-canon.mjs,code:src/storage/lockfile.mjs | A:normalizeWorkspacePath,isPathWithinBoundary,VALID_HOSTS | S:grants.json 按真实物理 dataRoot 共享；损坏 JSON/UTF-8 fail-closed；无缓存绕过撤权。
-src/host/antigravity-adapter.mjs: F:Antigravity 宿主适配与运行态 | R:code:src/host/antigravity-reader.mjs,code:src/plugin/tool-surface.mjs,code:src/host/read-context.mjs,code:src/storage/conflict-store.mjs | A:createAntigravityAdapter,extractHookContext,extractMcpContext,assertCleanToolArgs | S:禁中途换卡；缺策略默认拒私有；按闭合键白名单与禁键拦截身份/路径/作用域伪造；并发授权变更统一回报 authorization-changed；只读为默认，受控写仍禁管理/销毁工具。
+src/host/antigravity-adapter.mjs: F:Antigravity 宿主适配与运行态 | R:code:src/host/antigravity-reader.mjs,code:src/plugin/tool-surface.mjs,code:src/host/read-context.mjs,code:src/storage/conflict-store.mjs | A:createAntigravityAdapter,extractHookContext,extractMcpContext,assertCleanToolArgs | S:禁中途换卡；多根工作区委托 bindingPolicy 仅在全部根一致授权同卡时放行；缺策略默认拒私有；按闭合键白名单与禁键拦截身份/路径/作用域伪造；并发授权变更统一回报 authorization-changed；只读为默认，受控写仍禁管理/销毁工具。
 src/host/antigravity-reader.mjs: F:Antigravity 只读库读取器 | R:code:src/host/antigravity-adapter.mjs | A:createAntigravityReader | S:只读不建席位，提供 inspectMeta 推导 libraryId。
 antigravity/hook.mjs: F:Antigravity 生命周期钩子入口与本地配置解析 | R:code:antigravity/hooks.json,code:src/host/antigravity-adapter.mjs | A:runHookStdin,loadPolicyFromEnv,createHookRuntimeFromEnv,readAntigravityConfig,resolveRuntimeSettings,resolveConfigPath,resolveSuggestedDataRoot | S:stdout 严格仅输出单个 JSON 对象；支持 shiori-antigravity.json 回退并在 .shiori-binding 存在时自动挂载真实授权策略，缺策略输出 {}。
 antigravity/server.mjs: F:Antigravity stdio MCP 服务与 MCP App 协议入口 | R:code:antigravity/mcp_config.json,code:antigravity/app-backend.mjs,code:antigravity/panel.html,code:src/host/antigravity-adapter.mjs | A:createMcpHandler,createServerAdapterFromEnv,createStandaloneMcpRuntime,startMcpServer | S:默认只读；SHIORI_WRITE_MODE=controlled 先走 0.6 版本守卫再接入 .shiori-tx；挂载 appBackend 时按 SEP-1865 暴露 ui://shiori/panel.html、shiori_open_panel（aux_pane/global）与仅 UI 可见的 shiori_app_rpc。
@@ -107,7 +107,8 @@ src/service/conflict-pipeline.mjs: F:冲突管线辅助与内存适配器 | R:co
 src/host/instance-context.mjs: F:多实例身份与存储来源脱敏 | R:code:src/storage/path-canon.mjs | A:createInstanceIdentity,logicalSessionKey | S:进程级随机熵保重启不复用；Web 多标签共享 instanceId 区分 channelId；返回值不透裸路径。
 src/storage/task-lease-store.mjs: F:后台任务递增任期租约账本 | R:code:src/storage/lockfile.mjs,code:src/storage/path-canon.mjs | A:createTaskLeaseStore,TASK_TYPES,DEFAULT_LEASE_TTL_MS,STALE_TERM,LEASE_UNAVAILABLE | S:落在 .shiori-bg-leases/state.json；时钟非法/回退或损坏即 fail-closed；timeline 仅记脱敏 instance 摘要。
 src/service/background-runner.mjs: F:后台任务领取与任期护栏编排 | R:code:src/storage/task-lease-store.mjs,code:src/forgetting/auto.mjs | A:createLeaseGuardChecker,createInMemoryTaskLeaseStore,isLeaseGuardError | S:护栏回调须严格返回 === true；旧任期禁续约或提交；不触发生成式模型。
-src/storage/version-guard.mjs: F:库格式版本与升级副本守卫 | R:code:src/host/seat.mjs,code:src/storage/path-canon.mjs | A:inspectLibrary,upgradeLibraryCopy,createVersionGuard,LIBRARY_FORMAT_VERSION | S:.shiori-library.json 为 format v2；识别含 persona/ 在内的 0.6 布局并对未知顶层 fail-closed（LIBRARY_STATE_UNKNOWN）；在 .shiori-seats 放高优先级哨兵降低 0.6 误写风险；禁覆盖唯一源库。
+src/storage/version-guard.mjs: F:库格式版本与升级副本守卫 | R:code:src/host/seat.mjs,code:src/storage/path-canon.mjs | A:inspectLibrary,upgradeLibraryCopy,createVersionGuard,LIBRARY_FORMAT_VERSION | S:.shiori-library.json 为 format v2；识别含 persona/ 与 models/ 在内的 0.6 布局并对未知顶层 fail-closed（LIBRARY_STATE_UNKNOWN）；在 .shiori-seats 放高优先级哨兵降低 0.6 误写风险；禁覆盖唯一源库。
+src/timeline/index.mjs: F:最近变更时间线双源只读归并 | R:code:src/storage/journal.mjs,code:src/sparks/store.mjs,code:src/plugin/management.mjs | A:createTimelineReader | S:按时间倒序合并 journal 与 spark 操作账并去重；真实 core 写入 journal 缺失 key 时归一化为 CORE 不静默丢弃。
 src/semantic/daemon/protocol.mjs: F:向量守护进程签名与帧协议 | R:code:src/semantic/daemon/server.mjs,code:src/semantic/daemon/client.mjs | A:normalizeConfig,modelSignature,compareModelConfigs,isIndexCompatible,createFrameDecoder | S:NDJSON 字节层按 LF 切帧；签名覆盖 model/dims/dtype/pooling/normalize；已撤权或归档索引不可命中。
 src/semantic/daemon/scheduler.mjs: F:前后台有界推理调度器 | R:code:src/semantic/daemon/server.mjs | A:createScheduler | S:前台优先选空闲槽不抢占在途推理；后台默认排队上限 64 超限抛 QUEUE_FULL。
 src/semantic/daemon/server.mjs: F:共享本地向量推理子进程 | R:code:src/semantic/daemon/protocol.mjs,code:src/semantic/daemon/scheduler.mjs | A:serve(CLI entrypoint) | S:仅监听 127.0.0.1；按签名复用；idleGraceMs 默认 120_000；退出前仅撤回自有 token 公告文件。

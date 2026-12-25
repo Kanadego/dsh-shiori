@@ -32,7 +32,7 @@
 
 **跨宿主协同与权限边界**
 
-- 新增 Antigravity 原生插件入口（`antigravity/plugin.json`、`hooks.json`、`mcp_config.json`、`hook.mjs`、`server.mjs`）：默认以只读方式接入，显式设置 `SHIORI_WRITE_MODE=controlled` 且提供 `SHIORI_DATA_ROOT` 时启用受控双向写。
+- 新增 Antigravity 原生插件包（`antigravity/plugin.json`、`hooks.json`、`mcp_config.json`、`hook.mjs`、`server.mjs`、`app-backend.mjs`、`panel.html`）：支持零 DSH 独立运行与双宿主共享；通过 SEP-1865 MCP App 协议在 Antigravity 侧边栏（`aux_pane`）与左侧全局栏（`global`）提供「Shiori 记忆」自包含管理面板，并通过 `visibility: ["app"]` 将管理通道与模型工具严格隔离。支持本地配置文件 `shiori-antigravity.json` 回退、自动挂载 `.shiori-binding/` 授权库、多根工作区一致授权核验与 0.6 旧库拦截。
 - 建立共享授权与会话绑定存储（物理库下独立维护授权与代次）：支持首次勾选允许共享的人设卡（「DSH + Antigravity 共享」或「仅限 DSH」），支持按宿主和工作区分别设置默认人设，无目录时回退全局默认人设（初装空白）。
 - 新增公共访问策略与 DSH 身份边界校验：主代理、子代理与未知身份分权处理；子代理仅可检索和读取明确公开的专题，禁止注入、私有读取、写入与裁决。撤权立即阻断后续私有操作与注入，重授推进授权代次，旧代次队列请求不可复活。
 - 工具表面新增按宿主与角色裁剪能力（`projectHostTools`）：在 19 / 12 / 10 三档模型工具基线上按只读、写开关、子代理、宿主禁表与人设冻结进一步收敛。
@@ -63,14 +63,14 @@
 ### 行为变化
 
 - Antigravity 已有会话禁用中途切换人设卡（界面隐藏/禁用且后端拒绝）；DSH 保留切卡能力。
-- 人设卡冲突冻结后，后续 `soul_update` 与跨端人设写入被拒绝，其他记忆与专题可继续读写，直到用户在可信 DSH 管理入口完成裁决。
+- 人设卡冲突冻结后，后续 `soul_update` 与跨端人设写入被拒绝，其他记忆与专题可继续读写，直到用户在 DSH 管理面板或 Antigravity「Shiori 记忆」原生面板中完成裁决。
 - 管理端打开时实时复核授权代次（`authGen` / `epoch`）；授权停用或更新后旧页面立即失效。
 - 默认写入协调由 0.6 的长期座位（`seat`）改为短事务（`transaction`）；仍可通过显式 `writeMode: "seat"` 回退旧行为。
 - 升级演练区分 0.5.3 旧脚本（`scripts/verify-upgrade.mjs`）与 0.6 -> 0.7 演练脚本（`scripts/verify-upgrade-07.mjs`）。
 
 ### 已知限制与升级注意事项
 
-- 跨端共享授权管理与人设卡冲突裁决仅限可信 DSH 管理入口；Antigravity 端仅展示状态或引导回 DSH 端操作。
+- 跨端共享授权管理与人设卡冲突裁决仅向用户亲自打开的 DSH 管理面板或 Antigravity「Shiori 记忆」原生面板（`visibility: ["app"]` 隐藏通道）开放；对话中的模型工具与未认证公开页面始终不可执行这些操作。
 - 桌面系统通知在不同宿主环境下可用性不一，因此冲突发现不依赖通知送达，面板内始终直接展示待处理数量与入口。
 - 升级前务必停止写入并备份完整双根与配置；回退时禁止直接用旧版覆盖 0.7 唯一副本。0.7 专有状态（授权、冲突账、短事务回执与任期租约）无法无损回迁到 0.6，需保留独立副本。
 

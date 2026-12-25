@@ -102,20 +102,21 @@ flowchart TB
 
 ## 3. 双宿主适配、工作区绑定与授权代次
 
-### 3.1 Antigravity 原生插件形态
+### 3.1 Antigravity 原生插件形态与零 DSH 独立运行
 
-`antigravity/` 目录提供完整原生插件清单：
+`antigravity/` 目录提供完整原生插件清单，支持与 DSH 双端互通，也支持仅安装 Antigravity 时独立运行：
 
-- `plugin.json`：声明插件 `shiori`（版本字段为 `0.7.0`），提供只读适配、生命周期钩子与 stdio MCP。
-- `hooks.json` / `hook.mjs`：挂载 `SessionStart` 与 `PreInvocation`，从 stdin 读取宿主 JSON，stdout 严格输出单个 JSON 对象（`{}` 或 `{ injectSteps: [...] }`），缺策略或凭据时 fail-closed 输出 `{}`。
-- `mcp_config.json` / `server.mjs`：以 stdio JSON-RPC 2.0 提供工具服务。缺省为只读模式；仅当环境变量显式配置 `SHIORI_WRITE_MODE=controlled` 且提供 `SHIORI_DATA_ROOT` 时，才装配受控双向写协调器。锁与短事务协调统一收敛在 `<dataRoot>/.shiori-tx/` 与 `<dataRoot>/.shiori-lock`（依托 `src/storage/lockfile.mjs` 的多锁路径 `AsyncLocalStorage` 重入栈避免嵌套死等；`.shiori-ag-tx` 仅保留空目录兼容旧诊断，不再用于持锁）。
+- `plugin.json`：声明插件 `shiori`（版本字段为 `0.7.0`），提供生命周期钩子、stdio MCP 与原生 MCP App 管理面板。
+- `hooks.json` / `hook.mjs`：挂载 `SessionStart` 与 `PreInvocation`，从 stdin 读取宿主 JSON，stdout 严格输出单个 JSON 对象（`{}` 或 `{ injectSteps: [...] }`）。配置解析优先级为环境变量 > 本地配置文件 `shiori-antigravity.json`（位于 `SHIORI_AG_CONFIG`、`PLUGIN_DATA` 或插件目录）；当 `<dataRoot>/.shiori-binding/` 存在时自动挂载真实 `createBindingStore` / `createBindingPolicy`，缺策略或凭据时 fail-closed 输出 `{}`。
+- `mcp_config.json` / `server.mjs`：以 stdio JSON-RPC 2.0 提供工具与 MCP App 服务。无独立面板后端时缺省为只读模式；显式配置 `SHIORI_WRITE_MODE=controlled`（或在独立面板中初始化启用）时，先经 `version-guard.mjs` 的 `inspectLibrary` 拦截未升级 0.6 库（抛 `UPGRADE_REQUIRED`），再装配短事务写协调器，锁与状态统一收敛在 `<dataRoot>/.shiori-tx/` 与 `<dataRoot>/.shiori-lock`（依托 `src/storage/lockfile.mjs` 的多锁路径 `AsyncLocalStorage` 重入栈避免嵌套死等；`.shiori-ag-tx` 仅保留空目录兼容旧诊断，不再用于持锁）。
+- `app-backend.mjs` / `panel.html`：遵循 SEP-1865 MCP Apps 与 Antigravity UI 扩展协议暴露 `ui://shiori/panel.html`（MIME `text/html;profile=mcp-app`）、入口工具 `shiori_open_panel`（挂载 `aux_pane` 侧边栏与 `global` 左侧全局栏，标题「Shiori 记忆」），以及声明 `visibility: ["app"]` 对模型完全不可见的管理通道 `shiori_app_rpc`。面板为单文件自包含 HTML（零外部资源、零 `innerHTML`/`eval`/`localStorage`，兼容严苛 CSP），支持零 DSH 首次初始化、0.6 副本复制升级、全量记忆/人设/闪回/冲突/授权/设置管理及实时适配器热重载。
 
 ### 3.2 工作区绑定与 `authGen` 撤权机制
 
 跨宿主授权与会话绑定由 `src/storage/binding-store.mjs`、`src/host/binding.mjs` 与 `src/host/access-policy.mjs` 协同实现：
 
-- **库标识**：DSH 侧 `computeLibraryId` 对真实 `dataRoot` 做 `SHA-256`，跨宿主核对是否指向同一物理库。
-- **工作区四态**：统一归一化为 `single`、`multi`、`none` 或 `unknown`。仅明确无目录时使用 `none` 并回落宿主全局默认人设（初装为空白）；路径歧义、别名冲突或缺失时归为 `unknown`，拒绝私有访问。
+- **库标识**：DSH 侧 `computeLibraryId` 与 Antigravity 侧 `inspectMeta` 均对真实 `dataRoot` 做 `SHA-256`，跨宿主核对是否指向同一物理库。
+- **工作区四态**：统一归一化为 `single`、`multi`、`none` 或 `unknown`。仅明确无目录时使用 `none` 并回落宿主全局默认人设（初装为空白）；多根工作区（`multi`）委托 `bindingPolicy` 逐根核验，仅当全部根目录一致映射到同一已授权人设卡时放行，含未映射目录或映射冲突一律拒绝；路径歧义、别名冲突或缺失时归为 `unknown`，拒绝私有访问。
 - **权限矩阵**：主代理按持久化绑定与实时授权判断；子代理与未知身份禁止注入、私有读、写入和裁决，只可读取或搜索明确标为 `public` 的 Topic；`manage` 动作永不通过普通会话 `authorize` 放行。
 - **授权代次（`authGen` / `epoch`）**：每次撤权与重授都会推进单调递增的代次整数。读写请求和延迟队列必须核对 `expectedEpoch`，因此撤权会立即阻断后续私有操作与追加注入，旧代次操作即使在重授后也不会复活。
 - **防伪造约束**：`access-policy.mjs`、`dsh-access.mjs` 与 `antigravity-adapter.mjs` 会按闭合参数白名单（`allowedKeysFor`）拦截未知键与身份/作用域/路径伪造字段（如 `scopeId`、`personaId`、`ownerId`、`rootSessionId`、`isAdmin` 等）；管理能力使用闭包 `WeakSet` 签发，无法通过 JSON 字段自证。写入中途若授权发生变化，统一返回 `"authorization-changed"` 原因并拒写。
@@ -157,7 +158,7 @@ flowchart TB
 
 ### 4.3 双端 4 组合亮暗色主题隔离
 
-`client/index.js` 的 0.7 面板将全部样式限定在 `.si-v07.si-theme-scope` 作用域内，通过显式 `data-theme="light"` 与 `data-theme="dark"` 定义完整色彩变量，确保无论 DSH 还是 Antigravity 宿主本身处于亮色或暗色，4 种「宿主主题 x 面板主题」组合都能保持独立对比度、表单可读性和状态提示色一致。
+DSH 面板（`client/index.js`）与 Antigravity 原生 MCP App 面板（`antigravity/panel.html`）均将全部样式限定在 `.si-v07.si-theme-scope` 作用域内，通过显式 `data-theme="light"` 与 `data-theme="dark"` 定义完整色彩变量，确保无论 DSH 还是 Antigravity 宿主本身处于亮色或暗色，4 种「宿主主题 x 面板主题」组合都能保持独立对比度、表单可读性和状态提示色一致。Antigravity 面板额外适配 `<= 760px` 窄侧边栏（`aux_pane`）自动折叠为紧凑横向导航栏。
 
 ---
 
@@ -165,9 +166,9 @@ flowchart TB
 
 ### 5.1 短事务写权协调（替代长期写席位）
 
-0.7 通过 `src/host/write-coordinator.mjs` 提供统一写权协调，支持两种模式：
+0.7 通过 `src/host/write-coordinator.mjs` 提供统一写权协调，并通过 `src/plugin/config.mjs` 与 `src/plugin/scope.mjs` 暴露 `writeMode` 配置，支持两种模式：
 
-- **`transaction`（0.7 默认）**：读取、模型思考、等待用户与向量推理期间不持有长期写席位；仅在真正落盘提交时通过 `runTransaction` 短暂获取 `<dataRoot>/.shiori-lock`，提交后立即释放。
+- **`transaction`（0.7 默认）**：读取、模型思考、等待用户与向量推理期间不持有长期写席位；仅在真正落盘提交时通过 `runTransaction` 短暂获取 `<dataRoot>/.shiori-lock`，提交后立即释放。DSH 侧 `controller.start()` 在默认 `transaction` 模式下会先执行 `createVersionGuard` 核验/初始化 `.shiori-library.json` 与 0.6 占位哨兵，再挂载短事务协调器；`stop()` 与 `destroyData` 会同步停止版本守卫防止哨兵心跳复活已删目录。
 - **`seat`（0.6 回退）**：委托 `src/host/seat.mjs` 的长期座位守卫，保留向后回退能力。
 
 短事务状态统一存放在 `<dataRoot>/.shiori-tx/`（`write-coordinator.mjs` 与 `tx-coordinator.mjs` 共用状态格式）：协调目录被文件/链接占用、不可写、`state.json` 损坏/缺失或存在恢复未完成标记（含 `recovery-incomplete.json`）时，协调器与 `src/sparks/store.mjs` 写入口**一律 fail-closed** 拒写，不触碰正文。底层 `src/storage/lockfile.mjs` 通过 `AsyncLocalStorage` 维护多锁路径重入栈，支持不同锁目录嵌套加锁并在同路径非栈顶重入时报错防死锁。
@@ -235,7 +236,7 @@ flowchart LR
 
 ### 7.1 0.6 -> 0.7 升级与回退策略
 
-`src/storage/version-guard.mjs` 维护库格式清单 `<dataRoot>/.shiori-library.json`（`LIBRARY_PRODUCT_VERSION = "0.7"`，`LIBRARY_FORMAT_VERSION = 2`），在识别真实 `0.6` 目录布局（包含 `persona/`、`scopes/`、`sparks/` 等）的同时对未知顶层内容保持 fail-closed（`LIBRARY_STATE_UNKNOWN`），并在旧版 `.shiori-seats/` 放置哨兵记录，降低 0.6 误写 0.7 副本的概率。
+`src/storage/version-guard.mjs` 维护库格式清单 `<dataRoot>/.shiori-library.json`（`LIBRARY_PRODUCT_VERSION = "0.7"`，`LIBRARY_FORMAT_VERSION = 2`），在识别真实 `0.6` 目录布局（包含 `persona/`、`scopes/`、`sparks/`、`models/` 等）的同时对未知顶层内容保持 fail-closed（`LIBRARY_STATE_UNKNOWN`），并在旧版 `.shiori-seats/` 放置哨兵记录，降低 0.6 误写 0.7 副本的概率。
 
 升级标准路径：
 
@@ -255,8 +256,8 @@ flowchart LR
 | 现象 | 优先检查 | 处理方向 |
 | --- | --- | --- |
 | 写入报 `WRITE_COORDINATION_UNAVAILABLE` | `<dataRoot>/.shiori-tx/`、目录权限、`recovery-incomplete.json` | 勿手动重置 `generation`；排除占用或不可写后完成恢复再继续 |
-| 人设写入报 `PERSONA_FROZEN` | `<dataRoot>/.shiori-conflicts/scopes/<scopeId>/state.json` | 属预期保护；引导用户在可信 DSH 管理入口完成裁决（`defer` 不会解冻） |
-| 面板报 `AUTH_STALE` / `ACCESS_REVOKED` | 授权代次 `epoch` 与 `expectedAuthGen` | 旧页面已失效；刷新页面或回 DSH「共享与授权」重新允许 |
+| 人设写入报 `PERSONA_FROZEN` | `<dataRoot>/.shiori-conflicts/scopes/<scopeId>/state.json` | 属预期保护；引导用户在 DSH 面板或 Antigravity 原生面板的「冲突处理」页完成裁决（`defer` 不会解冻） |
+| 面板报 `AUTH_STALE` / `ACCESS_REVOKED` | 授权代次 `epoch` 与 `expectedAuthGen` | 旧页面已失效；刷新页面或在 DSH / Antigravity 面板「共享与授权」重新允许 |
 | 后台任务报 `STALE_TERM` / `LEASE_UNAVAILABLE` | `<dataRoot>/.shiori-bg-leases/state.json` 与时钟 | 旧执行者被接管或时钟异常；检查系统时间与账本完整性 |
 | Antigravity 工具缺失写能力或拒换卡 | `SHIORI_WRITE_MODE`、宿主禁表与 `antigravity-adapter.mjs` | 缺省只读；即使开启受控写仍永久禁用中途换卡与管理类工具 |
 | 语义召回退回关键词 | `recallWithBudget` 时序快照、守护进程端点文件与模型签名 | 核对 150ms 预算是否超时、模型是否已下载、维度/精度是否与索引签名一致 |
@@ -264,5 +265,5 @@ flowchart LR
 
 ### 7.3 已知宿主边界
 
-- **管理入口限定**：跨端授权管理与人设冲突裁决仅在可信 DSH 管理入口开放；Antigravity 端只展示状态与限制说明，引导用户回 DSH 操作。
+- **模型工具与用户管理界面隔离**：DSH 管理面板（`dsh-admin`）与 Antigravity 原生 MCP App 用户面板（`visibility: ["app"]` 隐藏通道）均向用户本人开放完整记忆、冲突、授权与设置管理；对话中的模型工具与未认证公开页面仍严格隔离，无法代用户授权、裁决人设冲突或销毁数据。
 - **通知非强依赖**：桌面通知在不同宿主与系统环境下可用性不一致，因此冲突发现不依赖系统通知，面板侧栏徽标与列表始终可直接发现。
