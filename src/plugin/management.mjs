@@ -37,6 +37,7 @@ import { createForgetExecutor } from "../forgetting/executor.mjs";
 import { buildIndexProjection } from "../core/index-projection.mjs";
 import { evaluateMutation } from "../core/budget.mjs";
 import { validateManagementPayload } from "./protocol.mjs";
+import { createPanelV07Service } from "./panel-v07.mjs";
 import { reviewDirectory, semanticGroupIdeas } from "../organize/suggestions.mjs";
 import { adjustmentBinding, directoryForPanel, executeAdjustment, previewAdjustment } from "./group-adjustment.mjs";
 import { coreBudgetsOf } from "./config.mjs";
@@ -2415,5 +2416,90 @@ export function createManagement(deps) {
     },
   };
 
-  return { management, isInert };
+  // 0.7 · T27：挂载 panelV07 命名空间，并同步在 management 顶层暴露 7 个方法
+  // （wire 21 → 28 联调接线，使 mountShioriRpc 统一接管全部 28 方法）。
+  const panelV07 = createPanelV07Service({
+    settings,
+    dataRoot: deps.dataRoot ?? null,
+    now: deps.now ?? null,
+    bindingPolicy: deps.bindingPolicy ?? null,
+    bindingStore: deps.bindingStore ?? null,
+    conflictStore: deps.conflictStore ?? null,
+    notificationProbe: deps.notificationProbe ?? null,
+    getBindingPolicy: deps.getBindingPolicy ?? null,
+    getBindingStore: deps.getBindingStore ?? null,
+    getAccessContext: deps.getAccessContext ?? null,
+    getConflictStore: deps.getConflictStore ?? null,
+    getSparkStore: deps.getSparkStore ?? null,
+    listPersonaIds: deps.listPersonaIds ?? null,
+    getPersonaIds: deps.getPersonaIds ?? null,
+    readRecallDiagnostics: deps.readRecallDiagnostics ?? null,
+    getRecallRecords: deps.getRecallRecords ?? null,
+    getRecallStats: deps.getRecallStats ?? null,
+    getSemanticStatus: deps.getSemanticStatus ?? null,
+    getSemanticConfig: deps.getSemanticConfig ?? null,
+    getNotificationSupport: deps.getNotificationSupport ?? null,
+    maxCharsFor: deps.maxCharsFor ?? null,
+  });
+
+  // 当调用来自 DSH Gateway 认证的 owner panel-rpc 且调用方未显式覆写 panel 信封时，
+  // 补齐 DSH 宿主信封（绝不覆盖显式传入的 panel/entry/host，且不影响子代理/非 owner 守门）。
+  function panelRpcContext(trustedContext, { defaultAdminEntry = false } = {}) {
+    if (
+      !trustedContext || typeof trustedContext !== "object"
+      || trustedContext.source !== "panel-rpc"
+      || trustedContext.principal?.kind !== "owner"
+      || trustedContext.panel !== undefined
+      || trustedContext.entry !== undefined
+      || trustedContext.host !== undefined
+    ) {
+      return trustedContext;
+    }
+    let scopeId = null;
+    if (!deps.bindingPolicyPresent && !isInert) {
+      if (isStarted()) {
+        try {
+          const evidence = sessionEvidenceFromRpc(trustedContext);
+          const pinned = pinScope({
+            settings,
+            sessionId: evidence.sessionId,
+            workspace: deps.workspaceForAgent?.(evidence.agent) ?? null,
+            generation: generation(),
+            source: "panel-rpc",
+          });
+          scopeId = pinned?.scopeId ?? null;
+        } catch {
+          scopeId = settings.defaultPersona ?? "global";
+        }
+      } else {
+        scopeId = settings.defaultPersona ?? "global";
+      }
+    }
+    return {
+      ...trustedContext,
+      panel: {
+        host: "dsh",
+        ...(defaultAdminEntry ? { entry: "dsh-admin" } : {}),
+        ...(scopeId ? { scopeId } : {}),
+      },
+    };
+  }
+
+  management.getPanelContext = (trustedContext, payload) =>
+    panelV07.getPanelContext(panelRpcContext(trustedContext, { defaultAdminEntry: false }), payload);
+  management.listConflicts = (trustedContext, payload) =>
+    panelV07.listConflicts(panelRpcContext(trustedContext, { defaultAdminEntry: true }), payload);
+  management.resolveConflict = (trustedContext, payload) =>
+    panelV07.resolveConflict(panelRpcContext(trustedContext, { defaultAdminEntry: true }), payload);
+  management.getSharingOverview = (trustedContext, payload) =>
+    panelV07.getSharingOverview(panelRpcContext(trustedContext, { defaultAdminEntry: true }), payload);
+  management.updateSharingAccess = (trustedContext, payload) =>
+    panelV07.updateSharingAccess(panelRpcContext(trustedContext, { defaultAdminEntry: true }), payload);
+  management.mutateSparkLink = (trustedContext, payload) =>
+    panelV07.mutateSparkLink(panelRpcContext(trustedContext, { defaultAdminEntry: true }), payload);
+  management.getRecallDiagnostics = (trustedContext, payload) =>
+    panelV07.getRecallDiagnostics(panelRpcContext(trustedContext, { defaultAdminEntry: true }), payload);
+  management.panelV07 = panelV07;
+
+  return { management, isInert, panelV07 };
 }

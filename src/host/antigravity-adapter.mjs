@@ -10,15 +10,21 @@
 //
 // 硬边界：本模块不静态依赖其他未合并单的文件（binding.mjs / access-policy.mjs / binding-store.mjs）。
 
-import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fsp, statSync } from "node:fs";
 import path from "node:path";
 
 import { resolveWithLinks } from "../storage/path-canon.mjs";
 import { atomicReplace, readFileOrNull } from "../storage/fsutil.mjs";
-import { modelToolAllowed, TOOL_MODES } from "../plugin/tool-surface.mjs";
+import { modelToolAllowed, projectHostTools, TOOL_MODES } from "../plugin/tool-surface.mjs";
 import { planSparkDelivery } from "./read-context.mjs";
-import { resolveTopicArg } from "./tools.mjs";
+import { resolveTopicArg, createCompatTools, createTopicCreateTool } from "./tools.mjs";
+import { createShioriService } from "../service/index.mjs";
+import { createPersonaAdapter } from "../plugin/persona.mjs";
+import { createConflictStore } from "../storage/conflict-store.mjs";
+import { createSparkTools } from "../sparks/tools.mjs";
+import { openSparkStore } from "../sparks/store.mjs";
 
 export const HOST_NAME = "antigravity";
 
@@ -54,6 +60,20 @@ export const FORBIDDEN_WRITE_OR_ADMIN_TOOLS = Object.freeze([
   "revoke_access",
   "resolve_conflict",
 ]);
+
+/** Antigravity 受控双向写模式下仍永久禁止的高危工具（管理/销毁/裁决/切卡）。 */
+export const HOST_SAFETY_FORBIDDEN_TOOLS = Object.freeze([
+  "group_manage", "spark_forget", "switch_persona", "persona_switch",
+  "authorize", "grant_access", "revoke_access", "resolve_conflict",
+]);
+const ALL_BASELINE_HOST_TOOL_NAMES = Object.freeze([
+  "soul_read", "soul_update", "memory_read", "memory_search", "memory_append", "memory_rewrite",
+  "core_write", "topic_append", "topic_create", "memory_list_topics", "group_manage",
+  "spark_save", "spark_read", "spark_update", "spark_forget", "spark_feedback",
+  "spark_graph", "spark_link", "spark_unlink",
+]);
+const READ_ONLY_TOOL_SET = new Set(READ_ONLY_TOOL_NAMES);
+const AG_PERSONA_MAX_CHARS = 12000;
 
 /** 模型参数里禁止出现的身份/作用域/越权字段。 */
 const FORBIDDEN_IDENTITY_ARG_KEYS = new Set([
@@ -524,12 +544,26 @@ export function createAntigravityAdapter({
   stateDir = null,
   l2Enabled = false,
   sparkBudgets = {},
+  writeCoordinator = null,
+  writeMode = undefined,
   now = () => new Date(),
 } = {}) {
   if (!TOOL_MODES.includes(toolMode)) {
     throw makeError("INVALID_INPUT", `invalid toolMode "${String(toolMode)}"`, { toolMode });
   }
   const policy = validateBindingPolicy(bindingPolicy);
+  if (writeMode !== undefined && writeMode !== null && typeof writeMode !== "string") {
+    throw makeError("INVALID_INPUT", "writeMode must be a string", {});
+  }
+  const requestedWriteMode = writeMode === undefined || writeMode === null
+    ? (writeCoordinator !== null && writeCoordinator !== undefined ? "controlled" : "read-only")
+    : writeMode;
+  if (writeCoordinator !== null && writeCoordinator !== undefined && typeof writeCoordinator.runTransaction !== "function") {
+    throw makeError("INVALID_INPUT", "writeCoordinator must expose runTransaction()", {});
+  }
+  // 未传 writeCoordinator 或 writeMode==="read-only" 时，整套只读契约逐字节不变。
+  const writeEnabled = writeCoordinator !== null && writeCoordinator !== undefined && requestedWriteMode !== "read-only";
+  const effectiveWriteMode = writeEnabled ? "controlled" : "read-only";
   const sessions = createSessionStateStore({ stateDir });
   const timings = [];
   const clockIso = () => now().toISOString();
@@ -585,8 +619,12 @@ export function createAntigravityAdapter({
     const resource = request?.resource ?? { kind: "topic", key: null, visibility: "private" };
     const expectedEpoch = request?.expectedEpoch ?? null;
 
-    // 1) 宿主守卫：0.7-02 Antigravity 阶段禁止任何写、裁决或管理操作。
-    if (action === "write" || action === "resolve" || action === "manage") {
+    // 1) 宿主守卫：只读模式禁一切写/裁决/管理；受控写模式只放行 action="write"，
+    //    裁决与管理永远保留在人工面板，模型不可越过。
+    if (action === "resolve" || action === "manage") {
+      return { allowed: false, reason: writeEnabled ? "antigravity-admin-forbidden" : "antigravity-readonly-phase", binding: null };
+    }
+    if (action === "write" && !writeEnabled) {
       return { allowed: false, reason: "antigravity-readonly-phase", binding: null };
     }
 
@@ -688,14 +726,246 @@ export function createAntigravityAdapter({
     return reader;
   }
 
+  // ── T29: controlled dual-write support (only active when writeEnabled) ──
+  const editorContext = new AsyncLocalStorage();
+  const scopeContexts = new Map();
+  let metadataTools = null;
+
+  function metadataHostTools() {
+    if (metadataTools !== null) return metadataTools;
+    const stubService = { mutate() { throw new Error("metadata-only stub"); }, txMode: false, activeScopeId: null, editBaselineTracker: null };
+    const stubStore = { save() {}, read() {}, update() {}, forget() {}, feedback() {}, listActive() {}, list() {}, graph() {} };
+    const compat = createCompatTools({ service: stubService, getSessionInfo: () => ({}), config: { persona: { maxChars: AG_PERSONA_MAX_CHARS } }, now });
+    const topic = createTopicCreateTool({ service: stubService, getSessionInfo: () => ({}), now });
+    const sparks = createSparkTools({ scopeId: "metadata", store: stubStore }).tools;
+    const group = { name: "group_manage", description: "Manage topic groups in the current scope.", inputSchema: { action: { type: "string", required: true } } };
+    const byName = new Map([...compat, topic, group, ...sparks].map(def => [def.name, def]));
+    metadataTools = ALL_BASELINE_HOST_TOOL_NAMES.map(name => byName.get(name)).filter(Boolean);
+    return metadataTools;
+  }
+
+  function projectedHostToolsFor(role) {
+    return projectHostTools(metadataHostTools(), {
+      mode: toolMode, host: HOST_NAME, capabilities: { noMidSessionSwitch: true, write: true },
+      role: role === "subagent" ? "subagent" : "main", writeEnabled: true, personaFrozen: false,
+    });
+  }
+
+  function toMcpToolDefinition(def, readOnly) {
+    const raw = isPlainRecord(def.inputSchema) ? def.inputSchema : {};
+    const properties = {};
+    const required = [];
+    for (const [key, spec] of Object.entries(raw)) {
+      if (isPlainRecord(spec)) {
+        const { required: req, ...rest } = spec;
+        if (req === true && !required.includes(key)) required.push(key);
+        properties[key] = rest;
+      } else {
+        properties[key] = spec;
+      }
+    }
+    return {
+      name: def.name,
+      description: def.description,
+      inputSchema: { type: "object", properties, ...(required.length > 0 ? { required } : {}), additionalProperties: false },
+      annotations: { readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: false },
+    };
+  }
+
+  function allowedKeysFor(def, args) {
+    const schema = isPlainRecord(def?.inputSchema) ? def.inputSchema : {};
+    const keys = new Set([...Object.keys(schema), "expectedRevision", "operationId"]);
+    if (isPlainRecord(args)) {
+      for (const key of Object.keys(args)) {
+        if (!FORBIDDEN_IDENTITY_ARG_KEYS.has(key)) keys.add(key);
+      }
+    }
+    return [...keys];
+  }
+
+  async function getScopeContext(scopeId) {
+    if (scopeContexts.has(scopeId)) return scopeContexts.get(scopeId);
+    const pending = (async () => {
+      const r = requireReader();
+      const dataRoot = nonEmptyString(r.dataRoot) ? r.dataRoot : null;
+      if (dataRoot === null) throw makeError("UNSUPPORTED", "Antigravity reader does not expose dataRoot for write mode", {});
+      const clockNow = () => now();
+      const conflictStore = createConflictStore({ dataRoot, now: () => clockNow().toISOString() });
+      const personaAdapter = createPersonaAdapter({ dir: path.join(dataRoot, "persona"), scopeId, maxChars: AG_PERSONA_MAX_CHARS }, { nowIso: () => clockNow().toISOString() });
+      const service = await createShioriService({ root: dataRoot, activeScopeId: scopeId, personaAdapter, now: clockNow, txMode: true, conflictMode: true, conflictStore });
+      const getSessionInfo = () => editorContext.getStore() ?? { actor: null, sessionId: null, scopeId };
+      const compat = createCompatTools({ service, getSessionInfo, config: { persona: { maxChars: AG_PERSONA_MAX_CHARS } }, now: clockNow, editBaselineTracker: service.editBaselineTracker });
+      const topicTool = createTopicCreateTool({ service, getSessionInfo, now: clockNow });
+      const sparkStore = await openSparkStore({ root: dataRoot, scopeId });
+      const sparkTools = createSparkTools({ scopeId, store: sparkStore }).tools;
+      const toolMap = new Map();
+      for (const tool of [...compat, topicTool, ...sparkTools]) toolMap.set(tool.name, tool);
+      return { scopeId, dataRoot, service, personaAdapter, conflictStore, toolMap };
+    })();
+    scopeContexts.set(scopeId, pending);
+    try {
+      return await pending;
+    } catch (error) {
+      scopeContexts.delete(scopeId);
+      throw error;
+    }
+  }
+
+  function writeResourceFor(name, args) {
+    if (name === "soul_update") return { kind: "persona", key: null };
+    if (name === "core_write") return { kind: "core", key: null };
+    if (name === "memory_append" || name === "memory_rewrite") {
+      const topic = typeof args?.topic === "string" && args.topic.trim().length > 0 ? args.topic : null;
+      return topic === null ? { kind: "core", key: null } : { kind: "topic", key: topic };
+    }
+    if (name === "topic_append" || name === "topic_create") {
+      const key = typeof args?.topic === "string" ? args.topic : (typeof args?.key === "string" ? args.key : null);
+      return { kind: "topic", key };
+    }
+    return { kind: "spark", key: null };
+  }
+
+  function sanitizedWriteReceipt(name, binding, operationId, result) {
+    const raw = result && typeof result === "object" ? result : {};
+    const committed = raw.committed !== false && raw.projection !== "not-written" && raw.status !== "conflict" && raw.status !== "rejected";
+    const committedAt = committed ? clockIso() : null;
+    const visibleAt = committedAt;
+    const receipt = {
+      ok: committed,
+      tool: name,
+      scope: binding.scopeId,
+      operationId: raw.operationId ?? operationId,
+      committed,
+      status: typeof raw.status === "string" ? raw.status : (committed ? "committed" : "not-written"),
+      revision: raw.revision ?? null,
+      committedAt,
+      visibleAt,
+      replayed: raw.replayed === true,
+      injectPolicy: name === "soul_update" ? "new-session-only" : "immediate",
+      projection: committed ? "written-pending-projection" : "not-written",
+    };
+    for (const field of ["conflictStatus", "candidateId", "frozen", "hint", "reason", "mergeAttempts", "autoRetries", "actualChars", "maxChars", "kind", "target"]) {
+      if (raw[field] !== undefined) receipt[field] = raw[field];
+    }
+    if (Array.isArray(raw.changes)) {
+      receipt.changes = raw.changes.map(change => ({
+        kind: change?.kind ?? null,
+        key: change?.key ?? null,
+        afterRevision: change?.afterRevision ?? null,
+      }));
+    }
+    return receipt;
+  }
+
+  async function executeDualTool(name, args, meta, { expectedEpoch = null, workspace } = {}) {
+    if (typeof name !== "string" || name.length === 0) {
+      throw makeError("INVALID_INPUT", "tool name must be a non-empty string", {});
+    }
+    if (HOST_SAFETY_FORBIDDEN_TOOLS.includes(name)) {
+      throw makeError("FORBIDDEN", "tool \"" + name + "\" is blocked by Antigravity safety policy", { tool: name, reason: "antigravity-redline" });
+    }
+    const resolvedLib = await resolveLibraryId();
+    const baseCtx = extractMcpContext(meta, hostConfigWith({ libraryId: resolvedLib, event: "tool", workspace }));
+    const owner = ownershipOf(baseCtx);
+    const sessionState = await sessions.read(owner);
+    let ctx = baseCtx;
+    if (workspace === undefined && baseCtx.workspace.kind === "unknown" && baseCtx.role === "main" && baseCtx.sessionId !== null && baseCtx.rootSessionId !== null) {
+      const trustedWorkspace = normalizeTrustedBoundWorkspace(sessionState?.boundWorkspace);
+      if (trustedWorkspace !== null) ctx = Object.freeze({ ...baseCtx, workspace: trustedWorkspace });
+    }
+    const projection = projectedHostToolsFor(ctx.role === "subagent" ? "subagent" : "main");
+    const def = projection.tools.find(candidate => candidate.name === name);
+    if (!def) {
+      const trimmed = projection.trimmed.find(item => item.name === name);
+      if (trimmed) {
+        throw makeError("FORBIDDEN", "tool \"" + name + "\" is not available to this host/role (" + trimmed.reason + ")", { tool: name, reason: trimmed.reason });
+      }
+      if (ALL_BASELINE_HOST_TOOL_NAMES.includes(name) || FORBIDDEN_WRITE_OR_ADMIN_TOOLS.includes(name)) {
+        if (!modelToolAllowed(toolMode, name)) {
+          throw makeError("FORBIDDEN", "tool \"" + name + "\" is hidden in toolMode \"" + toolMode + "\"", { tool: name, toolMode, reason: "mode-hidden" });
+        }
+        throw makeError("FORBIDDEN", "tool \"" + name + "\" is blocked in Antigravity", { tool: name, reason: "host-forbidden" });
+      }
+      throw makeError("NOT_FOUND", "unknown tool \"" + name + "\"", { tool: name });
+    }
+
+    if (READ_ONLY_TOOL_SET.has(name)) {
+      if (ctx.role === "main") {
+        const cleanArgs = isPlainRecord(args) ? args : {};
+        const topicForRead = typeof cleanArgs.topic === "string" && cleanArgs.topic.trim().length > 0 ? cleanArgs.topic : null;
+        const readResource = name === "soul_read" ? { kind: "persona", key: null, visibility: "private" }
+          : (name === "memory_read" ? (resolveTopicArg(topicForRead) === null ? { kind: "core", key: null, visibility: "private" } : { kind: "topic", key: topicForRead, visibility: "private" })
+            : (name === "memory_search" || name === "memory_list_topics" ? { kind: "topic", key: null, visibility: "private" } : { kind: "spark", key: null, visibility: "private" }));
+        const auth = await authorize(ctx, { action: name === "memory_search" ? "search" : "read", resource: readResource, expectedEpoch });
+        if (auth.allowed && auth.binding !== null) {
+          const scopeCtx = await getScopeContext(auth.binding.scopeId);
+          const tool = scopeCtx.toolMap.get(name);
+          if (tool) {
+            if (!isPlainRecord(args) && args !== undefined && args !== null) {
+              throw makeError("INVALID_INPUT", name + ": arguments must be a plain object", { tool: name });
+            }
+            assertCleanToolArgs(args, name, allowedKeysFor(def, args));
+            const editor = { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: auth.binding.scopeId };
+            return await editorContext.run(editor, () => tool.execute(args ?? {}));
+          }
+        }
+      }
+      return executeTool(name, args, meta, { expectedEpoch, workspace, _core: true });
+    }
+
+    // ── Controlled write path ──
+    if (!isPlainRecord(args) && args !== undefined && args !== null) {
+      throw makeError("INVALID_INPUT", name + ": arguments must be a plain object", { tool: name });
+    }
+    const safeArgs = args ?? {};
+    assertCleanToolArgs(safeArgs, name, allowedKeysFor(def, safeArgs));
+    const resource = writeResourceFor(name, safeArgs);
+    const firstAuth = await authorize(ctx, { action: "write", resource: { ...resource, visibility: "private" }, expectedEpoch });
+    if (!firstAuth.allowed || !isValidPrivateBinding(firstAuth.binding)) {
+      if (ctx.role === "subagent") {
+        throw makeError("FORBIDDEN", "tool \"" + name + "\" is not allowed for subagents", { tool: name, reason: "subagent-write-denied" });
+      }
+      throw makeError("UNAUTHORIZED", name + " denied (" + firstAuth.reason + ")", { tool: name, reason: firstAuth.reason });
+    }
+    const scopeCtx = await getScopeContext(firstAuth.binding.scopeId);
+    const tool = scopeCtx.toolMap.get(name);
+    if (!tool) {
+      throw makeError("FORBIDDEN", "tool \"" + name + "\" is blocked in Antigravity", { tool: name, reason: "host-forbidden" });
+    }
+    const effectiveArgs = { ...safeArgs };
+    if (effectiveArgs.operationId === undefined || effectiveArgs.operationId === null) {
+      effectiveArgs.operationId = randomUUID();
+    } else if (typeof effectiveArgs.operationId !== "string") {
+      throw makeError("INVALID_INPUT", name + ": operationId must be a string", { tool: name });
+    } else if (effectiveArgs.operationId.length === 0) {
+      effectiveArgs.operationId = randomUUID();
+    }
+    const editor = { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: firstAuth.binding.scopeId };
+    const result = await writeCoordinator.runTransaction(async () => {
+      const reauth = await authorize(ctx, { action: "write", resource: { ...resource, visibility: "private" }, expectedEpoch });
+      if (!reauth.allowed || !isValidPrivateBinding(reauth.binding)
+        || reauth.binding.scopeId !== firstAuth.binding.scopeId
+        || reauth.binding.personaId !== firstAuth.binding.personaId
+        || reauth.binding.epoch !== firstAuth.binding.epoch) {
+        throw makeError("UNAUTHORIZED", name + " denied during commit re-check (" + reauth.reason + ")", { tool: name, reason: reauth.reason ?? "authorization-changed" });
+      }
+      return await editorContext.run(editor, () => tool.execute(effectiveArgs));
+    }, { operationId: effectiveArgs.operationId });
+    return sanitizedWriteReceipt(name, firstAuth.binding, effectiveArgs.operationId, result);
+  }
+
   function listTools() {
-    return formatReadOnlyToolDefinitions(toolMode);
+    if (!writeEnabled) return formatReadOnlyToolDefinitions(toolMode);
+    return projectedHostToolsFor("main").tools.map(def => toMcpToolDefinition(def, READ_ONLY_TOOL_SET.has(def.name)));
   }
 
   /**
    * 执行只读 MCP 工具；写/授权/切卡与未允许工具全部显式拒绝。
    */
-  async function executeTool(name, args, meta, { expectedEpoch = null, workspace } = {}) {
+  async function executeTool(name, args, meta, { expectedEpoch = null, workspace, _core = false } = {}) {
+    if (writeEnabled && !_core) {
+      return executeDualTool(name, args, meta, { expectedEpoch, workspace });
+    }
     if (typeof name !== "string" || name.length === 0) {
       throw makeError("INVALID_INPUT", "tool name must be a non-empty string", {});
     }
@@ -1177,7 +1447,13 @@ export function createAntigravityAdapter({
    */
   async function handlePreInvocation(payload, { expectedEpoch = null } = {}) {
     const resolvedLib = await resolveLibraryId();
-    const ctx = extractHookContext(payload, hostConfigWith({ libraryId: resolvedLib }));
+    let ctx = extractHookContext(payload, hostConfigWith({ libraryId: resolvedLib }));
+    // 压缩/恢复后 payload 可能不带 workspace：从已绑定会话状态回填，保留绑定。
+    if (writeEnabled && ctx.workspace.kind === "unknown" && ctx.role === "main" && ctx.sessionId !== null && ctx.rootSessionId !== null) {
+      const boundState = await sessions.read(ownershipOf(ctx));
+      const trustedWorkspace = normalizeTrustedBoundWorkspace(boundState?.boundWorkspace);
+      if (trustedWorkspace !== null) ctx = Object.freeze({ ...ctx, workspace: trustedWorkspace });
+    }
     if (Number.isInteger(payload?.invocationNum) && payload.invocationNum > 0) {
       return { hookResult: {}, decision: "dedup-same-turn", reason: "followup-invocation" };
     }
@@ -1327,6 +1603,8 @@ export function createAntigravityAdapter({
     return {
       host: HOST_NAME,
       toolMode,
+      writeMode: effectiveWriteMode,
+      writeEnabled,
       hasPolicy: policy !== null,
       hasReader: reader !== null,
       timings: [...timings],

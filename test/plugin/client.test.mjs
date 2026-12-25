@@ -64,7 +64,7 @@ function loadClientModule() {
 // bundle：形状、wire、CSS 一致性、安全约束
 // ---------------------------------------------------------------------------
 
-test("bundle：ModuleLoader 注册、导出 apply/inject、wire 冻结（0.5 批次 5 · B 线：bundle == wire 21 全集，auto 四方法已接线）", async () => {
+test("bundle：ModuleLoader 注册、导出 apply/inject、wire 冻结（0.7 T27：bundle == wire 28 全集，panelV07 七方法已接线）", async () => {
   const mod = loadClientModule();
   // R3（0.5 债）等价替换：新增 setSessionRetryClock 导出（重试 clock 注入入口），
   // 导出清单断言随之补入该项；其余四项与语义不变。
@@ -72,18 +72,16 @@ test("bundle：ModuleLoader 注册、导出 apply/inject、wire 冻结（0.5 批
   assert.deepEqual(mod.inject, ["remote", "slots", "configForms"]);
   assert.equal(mod.TYPERT_REMOTE.package, "dsh-shiori");
 
-  // wire 全集（服务端 21 个；0.5 批次 5 A 线并入 auto 四方法，B 线客户端镜像扩展）。
-  const expected = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"];
+  // wire 全集（服务端 28 个；0.7 T27 并入 panelV07 七方法，客户端镜像扩展）。
+  const expected = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
   const endpoints = Object.keys(mod.TYPERT_REMOTE.methods).sort();
-  // 5B 落地：恢复「bundle == wire 全集」断言（此前 5A 期间按评审拍板临时收窄为
-  // 差集恰为 auto 四方法——那条绊线已随 RPC_METHODS 扩到 21 而拆除）。
   assert.deepEqual(
     endpoints,
     expected.map((m) => `shiori/${m}`).sort(),
-    "bundle 端点必须与 wire 21 全集一一对应（不多不少）",
+    "bundle 端点必须与 wire 28 全集一一对应（不多不少）",
   );
-  // bundle 侧端点数随 5B 扩 RPC_METHODS 恢复为 21。
-  assert.equal(mod.TYPERT_REMOTE.descriptors.length, 21);
+  // bundle 侧端点数随 0.7 T27 扩 RPC_METHODS 同步为 28。
+  assert.equal(mod.TYPERT_REMOTE.descriptors.length, 28);
   // bundle 已知端点必须全部仍属于 wire 全集（客户端不得自行发明端点）。
   for (const endpoint of endpoints) {
     assert.ok(expected.includes(endpoint.slice("shiori/".length)), endpoint + " 必须在 wire 全集内");
@@ -258,6 +256,14 @@ export const MANAGEMENT_METHODS = {
   runAutoEvaluation: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
   applyAutoChanges: { inputSchema: { type: "object", required: ["operationId"] }, outputSchema: { type: "object" } },
   undoAutoRun: { inputSchema: { type: "object", required: ["runId"] }, outputSchema: { type: "object" } },
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入镜像）。
+  getPanelContext: { inputSchema: { type: "object", required: ["entry"] }, outputSchema: { type: "object" } },
+  listConflicts: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+  resolveConflict: { inputSchema: { type: "object", required: ["candidateId", "resolution", "expectedRev", "operationId"] }, outputSchema: { type: "object" } },
+  getSharingOverview: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+  updateSharingAccess: { inputSchema: { type: "object", required: ["action"] }, outputSchema: { type: "object" } },
+  mutateSparkLink: { inputSchema: { type: "object", required: ["action"] }, outputSchema: { type: "object" } },
+  getRecallDiagnostics: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
 };
 const ALLOWED = {
   getStatus: [], getMemoryView: [], getGraph: [], listCandidates: [],
@@ -278,6 +284,13 @@ const ALLOWED = {
   runAutoEvaluation: [],
   applyAutoChanges: ["operationId"],
   undoAutoRun: ["runId"],
+  getPanelContext: ["entry", "workspacePath", "expectedAuthGen", "personaId"],
+  listConflicts: ["scopeId", "kind", "status", "includeResolved"],
+  resolveConflict: ["candidateId", "resolution", "expectedRev", "operationId", "manualBody", "scopeId"],
+  getSharingOverview: ["workspacePath"],
+  updateSharingAccess: ["action", "personaIds", "personaId", "granted", "hosts", "workspaces", "host", "workspacePath"],
+  mutateSparkLink: ["action", "fromId", "toId", "rel", "expectedRevision", "operationId", "scopeId", "undoToken"],
+  getRecallDiagnostics: ["scopeId", "days", "page", "pageSize", "nextSemanticConfig"],
 };
 export function validateManagementPayload(name, payload) {
   if (!Object.prototype.hasOwnProperty.call(ALLOWED, name)) { const e = new Error("unknown method"); e.code = "INVALID_INPUT"; throw e; }
@@ -294,7 +307,7 @@ export async function createShioriPluginController(ctx, settings) {
   globalThis.__shioriQLastSettings = settings;
   const state = { created: true, started: 0, stopped: 0, settings };
   const management = {};
-  for (const method of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"]) {
+  for (const method of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"]) {
     management[method] = async (trustedContext, payload) => ({ method, trusted: { source: trustedContext.source, principal: trustedContext.principal.kind, sessionId: trustedContext.session && trustedContext.session.id, hasAgent: Boolean(trustedContext.agent), signalLike: Boolean(trustedContext.signal) }, payload });
   }
   return {
@@ -371,8 +384,8 @@ async function callAs(ctx, service, method, { principal = "owner", session = { i
 test("mountShioriRpc：真实 TypertRemoteService 挂载 + Remote 标记 + owner 授权 + trustedContext", async () => {
   const ctx = fakeCtx();
   const management = {};
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法并入 R2 夹具清单）。
-  for (const m of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"]) {
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入 R2 夹具清单）。
+  for (const m of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"]) {
     management[m] = async (trusted, payload) => ({ ok: true, method: m, trusted, payload });
   }
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
@@ -381,10 +394,10 @@ test("mountShioriRpc：真实 TypertRemoteService 挂载 + Remote 标记 + owner
 
   // 真实 Remote 标记（Gateway source-mode 发现路径）
   const markers = remoteMethods(service);
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法并入 Remote 标记断言）。
-  assert.equal(markers.length, 21);
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入 Remote 标记断言）。
+  assert.equal(markers.length, 28);
   assert.deepEqual(markers.map((m) => m.exportName ?? m.method).sort(),
-    ["analyze", "applyAutoChanges", "destroyData", "executePlan", "executeTool", "getAutoStatus", "getGraph", "getMemoryView", "getStatus", "getTemperatureSettings", "getTimeline", "listCandidates", "onboardingApply", "onboardingMark", "onboardingPreview", "previewPlan", "recordTemperatureChange", "reviewCandidate", "runAutoEvaluation", "simulateTemperature", "undoAutoRun"].sort());
+    ["analyze", "applyAutoChanges", "destroyData", "executePlan", "executeTool", "getAutoStatus", "getGraph", "getMemoryView", "getPanelContext", "getRecallDiagnostics", "getSharingOverview", "getStatus", "getTemperatureSettings", "getTimeline", "listCandidates", "listConflicts", "mutateSparkLink", "onboardingApply", "onboardingMark", "onboardingPreview", "previewPlan", "recordTemperatureChange", "resolveConflict", "reviewCandidate", "runAutoEvaluation", "simulateTemperature", "undoAutoRun", "updateSharingAccess"].sort());
 
   const out = await callAs(ctx, service, "getStatus");
   assert.equal(out.method, "getStatus");
@@ -401,7 +414,7 @@ test("授权：非 owner / 无 invocation / 非宿主 session 一律拒绝", asy
   const ctx = fakeCtx();
   const noop = async () => ({});
   const management = Object.fromEntries(
-    ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"].map((m) => [m, noop]),
+    ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"].map((m) => [m, noop]),
   );
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
   const service = ctx.get("shiori.panel");
@@ -416,7 +429,7 @@ test("code 透传：management 抛 INVALID_INPUT/REVISION_CONFLICT 时 RemoteErr
   const ctx = fakeCtx();
   const boom = (code) => async () => { const e = new Error("biz fail"); e.code = code; throw e; };
   const ok = async () => ({});
-  const methods = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"];
+  const methods = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
   const management = Object.fromEntries(methods.map((m) => [m, m === "reviewCandidate" ? boom("REVISION_CONFLICT") : ok]));
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
   const service = ctx.get("shiori.panel");
@@ -441,7 +454,7 @@ test("stop：禁新 → 排空在途；幂等；diagnostics 如实", async () =>
   const slow = async () => { await gate; return { slow: true }; };
   const ok = async () => ({});
   const management = Object.fromEntries(
-    ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"].map((m) => [m, m === "getGraph" ? slow : ok]),
+    ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"].map((m) => [m, m === "getGraph" ? slow : ok]),
   );
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
   const service = ctx.get("shiori.panel");
@@ -462,15 +475,15 @@ test("stop：禁新 → 排空在途；幂等；diagnostics 如实", async () =>
   assert.equal(diagnostics.namespace, "shiori");
   assert.equal(diagnostics.transport, "typert-gateway");
   assert.equal(diagnostics.ownerOnly, true);
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法并入）。
-  assert.equal(diagnostics.methods.length, 21);
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入）。
+  assert.equal(diagnostics.methods.length, 28);
 });
 
 test("diagnostics：宿主 typert 缺席时声明 UI unsupported（仅工具模式）", async () => {
   const ctx = fakeCtx({ typert: false });
   const ok = async () => ({});
   const management = Object.fromEntries(
-    ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"].map((m) => [m, ok]),
+    ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"].map((m) => [m, ok]),
   );
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
   const diagnostics = rpc.diagnostics();
@@ -481,7 +494,7 @@ test("diagnostics：宿主 typert 缺席时声明 UI unsupported（仅工具模�
 
 test("wire 契约校验：P protocol 方法集不一致或 management 缺方法时拒绝挂载", async () => {
   const ok = async () => ({});
-  const full = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"];
+  const full = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
   await assert.rejects(
     () => mountShioriRpc(fakeCtx(), { getStatus: ok }, {}),
     /management is missing methods/,
@@ -496,23 +509,28 @@ test("wire 契约校验：P protocol 方法集不一致或 management 缺方法�
   );
 });
 
-test("wire 17 方法（destroyData + 整理向导 + 热度参数）：真实 protocol 11..17 位、schema 闭合、CONTRACT_METHODS 逐字一致", async () => {
-  // 真实 P protocol（零依赖纯 JSON 模块，synthetic 环境可直接 import）
+test("wire 28 方法（含 destroyData + 整理向导 + 热度参数 + auto + 0.7 panelV07）：真实 protocol 顺序、schema 闭合、CONTRACT_METHODS 逐字一致", async () => {
+  // 真实 P protocol（纯 JSON 契约模块，synthetic 环境可直接 import）
   const protocol = await import(pathToFileURL(join(WORKQ, "src", "plugin", "protocol.mjs")).href);
   const names = Object.keys(protocol.MANAGEMENT_METHODS);
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 冷却/恢复四方法并入 wire）。
-  assert.equal(names.length, 21, "0.5 批次 5 起 wire 为 21 个方法（17 + auto 冷却/恢复四方法）");
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入 wire）。
+  assert.equal(names.length, 28, "0.7 T27 起 wire 为 28 个方法（21 + panelV07 七方法）");
   assert.equal(names[10], "destroyData", "destroyData 是 MANAGEMENT_METHODS 第 11 位");
   assert.equal(names[11], "onboardingPreview", "onboardingPreview 是 MANAGEMENT_METHODS 第 12 位");
   assert.equal(names[12], "onboardingApply", "onboardingApply 是 MANAGEMENT_METHODS 第 13 位");
   assert.equal(names[13], "onboardingMark", "onboardingMark 是 MANAGEMENT_METHODS 第 14 位");
   assert.equal(names[14], "getTemperatureSettings", "getTemperatureSettings 是 MANAGEMENT_METHODS 第 15 位");
   assert.equal(names[15], "simulateTemperature", "simulateTemperature 是 MANAGEMENT_METHODS 第 16 位");
-  assert.equal(names[16], "recordTemperatureChange", "recordTemperatureChange 是 MANAGEMENT_METHODS 第 17 位"); 
+  assert.equal(names[16], "recordTemperatureChange", "recordTemperatureChange 是 MANAGEMENT_METHODS 第 17 位");
   assert.equal(names[17], "getAutoStatus", "getAutoStatus 是 MANAGEMENT_METHODS 第 18 位");
   assert.equal(names[18], "runAutoEvaluation", "runAutoEvaluation 是 MANAGEMENT_METHODS 第 19 位");
   assert.equal(names[19], "applyAutoChanges", "applyAutoChanges 是 MANAGEMENT_METHODS 第 20 位");
   assert.equal(names[20], "undoAutoRun", "undoAutoRun 是 MANAGEMENT_METHODS 第 21 位");
+  assert.deepEqual(
+    names.slice(21),
+    ["getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"],
+    "0.7 面板七方法按固定顺序位于第 22..28 位",
+  );
   const schema = protocol.MANAGEMENT_METHODS.destroyData;
   // 输入闭合：{ confirm: string }，required + additionalProperties:false
   assert.deepEqual(schema.inputSchema.properties, { confirm: { type: "string" } });
@@ -536,19 +554,33 @@ test("wire 17 方法（destroyData + 整理向导 + 热度参数）：真实 pro
     () => protocol.validateManagementPayload("destroyData", {}),
     (e) => e.code === "INVALID_INPUT",
   );
+  // 0.7 七新方法 schema 闭合与闭包校验断言。
+  for (const name of ["getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"]) {
+    const s = protocol.MANAGEMENT_METHODS[name];
+    assert.ok(s, "missing method schema: " + name);
+    const branches = s.inputSchema.oneOf ?? [s.inputSchema];
+    for (const b of branches) {
+      assert.equal(b.type, "object", name + " input branch is object");
+      assert.equal(b.additionalProperties, false, name + " input branch closed");
+    }
+    assert.equal(s.outputSchema.additionalProperties, false, name + " output closed");
+    assert.ok(Array.isArray(s.outputSchema.required) && s.outputSchema.required.length > 0, name + " output required non-empty");
+  }
+  assert.throws(() => protocol.validateManagementPayload("getPanelContext", { entry: "dsh-admin", rogue: 1 }), (e) => e.code === "INVALID_INPUT");
+  assert.throws(() => protocol.validateManagementPayload("resolveConflict", { candidateId: "c1", resolution: "manual-merge", expectedRev: null, operationId: "op-1" }), (e) => e.code === "INVALID_INPUT");
+  assert.throws(() => protocol.validateManagementPayload("updateSharingAccess", { action: "toggle-grant", personaId: "a", granted: true, rogue: 1 }), (e) => e.code === "INVALID_INPUT");
+  assert.deepEqual(protocol.validateManagementPayload("getPanelContext", { entry: "full-page" }), { entry: "full-page" });
+
   // CONTRACT_METHODS（client-rpc 冻结清单）与 MANAGEMENT_METHODS 逐字一致：
-  // 用真实 protocol 走挂载闸——缺 destroyData 的 management 被点名拒绝，
-  // 全 17 方法挂载通过（不一致时 mountShioriRpc 的 methodSetMismatch 会先炸）。
   const { mountShioriRpc } = await import(pathToFileURL(join(WORKQ, "src", "plugin", "client-rpc.mjs")).href);
   const noop = async () => ({});
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法并入挂载镜像清单）。
-  const seventeen = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"];
+  const twentyEight = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
   await assert.rejects(
-    () => mountShioriRpc(fakeCtx(), Object.fromEntries(seventeen.filter((m) => m !== "destroyData").map((m) => [m, noop])), {}),
+    () => mountShioriRpc(fakeCtx(), Object.fromEntries(twentyEight.filter((m) => m !== "destroyData").map((m) => [m, noop])), {}),
     /management is missing methods: destroyData/,
   );
-  const rpc = await mountShioriRpc(fakeCtx(), Object.fromEntries(seventeen.map((m) => [m, noop])), {});
-  assert.deepEqual(rpc.diagnostics().methods, seventeen);
+  const rpc = await mountShioriRpc(fakeCtx(), Object.fromEntries(twentyEight.map((m) => [m, noop])), {});
+  assert.deepEqual(rpc.diagnostics().methods, twentyEight);
   await rpc.stop();
 });
 
@@ -693,7 +725,7 @@ const { Context: RealCordisContext } = cordisModule;
 function realCordisFixture(managementOverrides = {}) {
   const recorded = { signals: [], payloads: [], sessions: [] };
   const management = {};
-  for (const m of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"]) {
+  for (const m of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"]) {
     management[m] = async (trusted, payload) => {
       recorded.signals.push(trusted.signal);
       recorded.payloads.push(payload);
@@ -710,7 +742,7 @@ async function callViaCordisReceiver(ctx, method, { session = { id: "sess-real" 
   return Reflect.apply(Reflect.get(service, method), service, [session, payload, signal]);
 }
 
-test("R2 回归：真实 Cordis receiver 下全部 21 个方法可用（0.5 批次 5 A 线 wire 扩展，规格连带：wire 17→21），trustedContext 经 this.ctx 取得", async () => {
+test("R2 回归：真实 Cordis receiver 下全部 28 个方法可用（0.7 T27 wire 扩展 21→28），trustedContext 经 this.ctx 取得", async () => {
   const ctx = new RealCordisContext();
   const { management } = realCordisFixture();
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
@@ -728,11 +760,17 @@ test("R2 回归：真实 Cordis receiver 下全部 21 个方法可用（0.5 批�
     onboardingMark: { dismiss: true },
     simulateTemperature: { params: {} },
     recordTemperatureChange: { params: {}, operationId: "o1" },
-    // 规格连带：wire 17→21（auto 四方法的最小合法 payload，stub 协议闭键校验）。
     applyAutoChanges: { operationId: "o1" },
     undoAutoRun: { runId: "auto-1-abc" },
+    getPanelContext: { entry: "dsh-admin" },
+    listConflicts: {},
+    resolveConflict: { candidateId: "cf-1", resolution: "keep-current", expectedRev: null, operationId: "op-1" },
+    getSharingOverview: {},
+    updateSharingAccess: { action: "toggle-grant", personaId: "amber", granted: true },
+    mutateSparkLink: { action: "link", fromId: "a", toId: "b", operationId: "op-1" },
+    getRecallDiagnostics: {},
   };
-  for (const m of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"]) {
+  for (const m of ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"]) {
     const out = await callViaCordisReceiver(callContext, m, { payload: samplePayloads[m] ?? {}, signal });
     assert.equal(out.method, m, `method ${m} must pass the real Cordis receiver`);
     assert.equal(out.source, "panel-rpc");
@@ -2672,7 +2710,7 @@ function wireRoundTrip(error) {
   return JSON.parse(JSON.stringify(envelope)); // gateway → JSON over the wire
 }
 
-const RPC_METHODS = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"];
+const RPC_METHODS = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
 const NOOP_MANAGEMENT = () => Object.fromEntries(RPC_METHODS.map((m) => [m, async () => ({})]));
 const REVIEW_PAYLOAD = { candidateId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", decision: "reviewed", expectedQueueRevision: 5, operationId: "op-1" };
 

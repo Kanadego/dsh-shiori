@@ -7,6 +7,7 @@
 // - 缺策略或宿主凭据时默认拒绝私有访问，不回退模拟身份。
 
 import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -206,6 +207,40 @@ export async function createServerAdapterFromEnv(env = process.env) {
     : "standard";
 
   const bindingPolicy = await loadPolicyFromEnv(env);
+
+  // 0.7-02 缺省只读；环境开关显式要求时才装配受控双向写协调器。
+  const rawWriteMode = typeof env.SHIORI_WRITE_MODE === "string" && env.SHIORI_WRITE_MODE.trim().length > 0
+    ? env.SHIORI_WRITE_MODE.trim()
+    : (typeof env.SHIORI_AG_WRITE_MODE === "string" ? env.SHIORI_AG_WRITE_MODE.trim() : "");
+  const writeFlag = typeof env.SHIORI_WRITE_ENABLED === "string" ? env.SHIORI_WRITE_ENABLED.trim().toLowerCase() : "";
+  const WRITE_ON = new Set(["controlled", "dual", "write", "enabled", "on", "true", "1"]);
+  const WRITE_OFF = new Set(["read-only", "readonly", "off", "false", "0", ""]);
+  const writeModeNorm = rawWriteMode.toLowerCase();
+  if (writeModeNorm.length > 0 && !WRITE_ON.has(writeModeNorm) && !WRITE_OFF.has(writeModeNorm)) {
+    throw new Error("unsupported SHIORI_WRITE_MODE: " + rawWriteMode);
+  }
+  const writeRequested = WRITE_ON.has(writeModeNorm) || WRITE_ON.has(writeFlag);
+  let writeCoordinator = null;
+  let writeMode = "read-only";
+  if (writeRequested) {
+    if (dataRoot === null) {
+      throw new Error("SHIORI_WRITE_MODE=controlled requires SHIORI_DATA_ROOT");
+    }
+    // 外层受控写协调器锁专用目录 `.shiori-ag-tx`，不与服务内部的 `.shiori-lock`（dataRoot）
+    // 共用 ALS 键：人设提交会在 dataRoot/persona 下取锁并替换当前 ALS；若外层持 dataRoot 键，
+    // beforeCommit 再查冲突库（dataRoot 锁）会把外层误判成别人的锁而死等。
+    // 跨进程 AG 写者仍在同一专用锁上排队；与 DSH 的并发由服务内 CAS/冲突合并管线收敛。
+    const { withLock } = await import(resolveHostModule("src/storage/lockfile.mjs"));
+    const coordDir = path.join(dataRoot, ".shiori-ag-tx");
+    await mkdir(coordDir, { recursive: true });
+    const instance = "antigravity-mcp-" + process.pid;
+    writeCoordinator = {
+      async runTransaction(fn, opts = {}) {
+        return withLock(coordDir, { timeoutMs: opts.timeoutMs ?? 15000, retryMs: opts.retryMs ?? 50, owner: { app: "shiori", workspace: "antigravity-tx", instance } }, () => fn({ mode: "transaction", instance, dataRoot, operationId: opts.operationId ?? null }));
+      },
+    };
+    writeMode = "controlled";
+  }
   return createAntigravityAdapter({
     bindingPolicy,
     reader,
@@ -213,6 +248,8 @@ export async function createServerAdapterFromEnv(env = process.env) {
     libraryId,
     storeId,
     stateDir,
+    writeCoordinator,
+    writeMode,
   });
 }
 

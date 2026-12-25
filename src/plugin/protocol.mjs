@@ -14,7 +14,10 @@
 // - Error.code 词表：INVALID_INPUT / NOT_CONFIGURED / UNSUPPORTED /
 //   UNAUTHORIZED / NOT_FOUND / REVISION_CONFLICT / BUDGET_EXCEEDED。
 
+import { PANEL_V07_METHODS, validatePanelV07Payload } from "./panel-v07.mjs";
+
 const HEX64 = /^[0-9a-f]{64}$/;
+const PANEL_V07_METHOD_SET = new Set(PANEL_V07_METHODS);
 
 function failInvalid(message, details) {
   const error = new Error(message);
@@ -1293,6 +1296,284 @@ export const MANAGEMENT_METHODS = Object.freeze({
       required: ["runId", "replay", "undoneAt", "reverted", "alreadyUndone", "skipped", "failed", "ops"],
     },
   },
+
+  // ── 0.7 · T27（wire 22..28）：面板可信后端七方法 ────────────────────────────
+  // 校验单一真源：validateManagementPayload 对以下 7 个方法直接复用
+  // ./panel-v07.mjs 的 validatePanelV07Payload；此处同步声明闭合 JSON Schema。
+  getPanelContext: {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        entry: { enum: ["full-page", "session-sidebar", "model-tool", "historical-receipt", "dsh-admin"] },
+        workspacePath: { type: "string" },
+        expectedAuthGen: { type: "integer", minimum: 0 },
+        personaId: nonEmptyString,
+      },
+      required: ["entry"],
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        entry: { enum: ["full-page", "session-sidebar", "model-tool", "historical-receipt", "dsh-admin"] },
+        host: { oneOf: [{ enum: ["dsh", "antigravity"] }, { type: "null" }] },
+        allowed: { type: "boolean" },
+        code: nonEmptyString,
+        message: { type: "string" },
+        publicOnly: { type: "boolean" },
+        trustedAdmin: { type: "boolean" },
+        currentAccess: { type: "boolean" },
+        grantsCurrentAccess: { type: "boolean" },
+        authGen: { oneOf: [{ type: "integer", minimum: 0 }, { type: "null" }] },
+        expectedAuthGen: { oneOf: [{ type: "integer", minimum: 0 }, { type: "null" }] },
+        reVerifiedAt: nonEmptyString,
+        restrictions: { type: "array", items: { type: "string" } },
+        hostCapabilities: { type: "object", additionalProperties: true },
+        receiptSnapshot: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }] },
+        forbiddenActions: { type: "array", items: nonEmptyString },
+      },
+      required: [
+        "ok", "entry", "host", "allowed", "code", "message", "publicOnly",
+        "trustedAdmin", "currentAccess", "grantsCurrentAccess", "authGen",
+        "expectedAuthGen", "reVerifiedAt", "restrictions", "hostCapabilities",
+      ],
+    },
+  },
+
+  listConflicts: {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        scopeId: nonEmptyString,
+        kind: { enum: ["topic", "core", "persona"] },
+        status: { enum: ["pending", "deferred", "resolved"] },
+        includeResolved: { type: "boolean" },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        scopeId: nonEmptyString,
+        conflicts: { type: "array", items: { type: "object", additionalProperties: true } },
+        total: { type: "integer", minimum: 0 },
+      },
+      required: ["ok", "scopeId", "conflicts", "total"],
+    },
+  },
+
+  resolveConflict: {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        candidateId: nonEmptyString,
+        resolution: { enum: ["keep-current", "accept-proposed", "reject-both", "manual-merge", "defer"] },
+        expectedRev: { oneOf: [nonEmptyString, { type: "null" }] },
+        operationId: nonEmptyString,
+        manualBody: { type: "string" },
+        scopeId: nonEmptyString,
+      },
+      required: ["candidateId", "resolution", "expectedRev", "operationId"],
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        status: { enum: ["resolved", "deferred", "stale", "too-long"] },
+        candidateId: nonEmptyString,
+        scopeId: nonEmptyString,
+        resolution: { enum: ["keep-current", "accept-proposed", "reject-both", "manual-merge", "defer"] },
+        resolutionLabel: { oneOf: [{ type: "string" }, { type: "null" }] },
+        merged: { type: "string" },
+        resultRevision: { oneOf: [{ type: "string" }, { type: "null" }] },
+        resolvedAt: { oneOf: [{ type: "string" }, { type: "null" }] },
+        deferredAt: { oneOf: [{ type: "string" }, { type: "null" }] },
+        frozen: { type: "boolean" },
+        unfreeze: { type: "boolean" },
+        staleMessage: { type: "string" },
+        latestCandidate: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }] },
+        code: { type: "string" },
+      },
+      required: ["ok", "status"],
+    },
+  },
+
+  getSharingOverview: {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        workspacePath: { type: "string" },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        scopeId: { oneOf: [nonEmptyString, { type: "null" }] },
+        workspacePath: { oneOf: [{ type: "string" }, { type: "null" }] },
+        authGen: { oneOf: [{ type: "integer", minimum: 0 }, { type: "null" }] },
+        personas: { type: "array", items: { type: "object", additionalProperties: true } },
+        globalFallbackPersona: { type: "object", additionalProperties: true },
+        workspaceDefaults: { type: "object", additionalProperties: true },
+        defaults: { type: "object", additionalProperties: true },
+        hosts: { type: "array", items: { enum: ["dsh", "antigravity"] } },
+      },
+      required: [
+        "ok", "scopeId", "workspacePath", "authGen", "personas",
+        "globalFallbackPersona", "workspaceDefaults", "defaults", "hosts",
+      ],
+    },
+  },
+
+  updateSharingAccess: {
+    inputSchema: {
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            action: { enum: ["onboarding-share"] },
+            personaIds: { type: "array", minItems: 1, items: nonEmptyString },
+            hosts: { type: "array", items: { enum: ["dsh", "antigravity"] } },
+          },
+          required: ["action", "personaIds"],
+        },
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            action: { enum: ["toggle-grant"] },
+            personaId: nonEmptyString,
+            granted: { type: "boolean" },
+            hosts: { oneOf: [{ type: "array", items: { enum: ["dsh", "antigravity"] } }, { type: "null" }] },
+            workspaces: { oneOf: [{ type: "array", items: nonEmptyString }, { type: "null" }] },
+          },
+          required: ["action", "personaId", "granted"],
+        },
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            action: { enum: ["set-default"] },
+            host: { enum: ["dsh", "antigravity"] },
+            personaId: { oneOf: [nonEmptyString, { type: "null" }] },
+            workspacePath: { oneOf: [{ type: "string" }, { type: "null" }] },
+          },
+          required: ["action", "host", "personaId"],
+        },
+      ],
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        action: { enum: ["onboarding-share", "toggle-grant", "set-default"] },
+        authGen: { oneOf: [{ type: "integer", minimum: 0 }, { type: "null" }] },
+        overview: { type: "object", additionalProperties: true },
+      },
+      required: ["ok", "action", "authGen", "overview"],
+    },
+  },
+
+  mutateSparkLink: {
+    inputSchema: {
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            action: { enum: ["link", "unlink"] },
+            fromId: nonEmptyString,
+            toId: nonEmptyString,
+            rel: nonEmptyString,
+            expectedRevision: { type: "integer", minimum: 1 },
+            operationId: nonEmptyString,
+            scopeId: nonEmptyString,
+          },
+          required: ["action", "fromId", "toId", "operationId"],
+        },
+        {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            action: { enum: ["undo"] },
+            undoToken: nonEmptyString,
+            scopeId: nonEmptyString,
+          },
+          required: ["action", "undoToken"],
+        },
+      ],
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        scopeId: nonEmptyString,
+        action: { enum: ["link", "unlink", "undo"] },
+        fromId: nonEmptyString,
+        toId: nonEmptyString,
+        rel: nonEmptyString,
+        undone: { type: "object", additionalProperties: true },
+        changed: { type: "boolean" },
+        undoToken: { oneOf: [nonEmptyString, { type: "null" }] },
+        canUndo: { type: "boolean" },
+        card: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }] },
+        graph: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }] },
+      },
+      required: ["ok", "scopeId", "action", "changed", "undoToken", "graph"],
+    },
+  },
+
+  getRecallDiagnostics: {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        scopeId: nonEmptyString,
+        days: { type: "number" },
+        page: { type: "integer", minimum: 1 },
+        pageSize: { type: "integer", minimum: 1, maximum: 50 },
+        nextSemanticConfig: { type: "object", additionalProperties: true },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ok: { type: "boolean" },
+        scopeId: nonEmptyString,
+        days: { type: "number" },
+        totalRounds: { type: "integer", minimum: 0 },
+        deliveredRounds: { type: "integer", minimum: 0 },
+        keywordFallbackRounds: { type: "integer", minimum: 0 },
+        unconfirmedRounds: { type: "integer", minimum: 0 },
+        neverTriggered: { type: "array", items: { type: "object", additionalProperties: true } },
+        highFrequencyLowUse: { type: "array", items: { type: "object", additionalProperties: true } },
+        coverage: { type: "array", items: { type: "object", additionalProperties: true } },
+        window: { type: "object", additionalProperties: true },
+        recentRecords: { type: "object", additionalProperties: true },
+        semantic: { type: "object", additionalProperties: true },
+        modelSwitch: { oneOf: [{ type: "object", additionalProperties: true }, { type: "null" }] },
+        generatedAt: nonEmptyString,
+      },
+      required: [
+        "ok", "scopeId", "days", "totalRounds", "deliveredRounds",
+        "keywordFallbackRounds", "unconfirmedRounds", "neverTriggered",
+        "highFrequencyLowUse", "coverage", "window", "recentRecords",
+        "semantic", "modelSwitch", "generatedAt",
+      ],
+    },
+  },
 });
 
 /** 管理 API 方法名集合。 */
@@ -1418,6 +1699,9 @@ export function validateManagementPayload(name, payload) {
     const error = new Error(`unknown management method "${String(name)}"`);
     error.code = "INVALID_INPUT";
     throw error;
+  }
+  if (PANEL_V07_METHOD_SET.has(name)) {
+    return validatePanelV07Payload(name, payload);
   }
   const schema = method.inputSchema;
   if (schema.oneOf !== undefined) {

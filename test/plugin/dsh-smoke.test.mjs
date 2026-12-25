@@ -184,8 +184,8 @@ export async function createShioriPluginController(ctx, settings) {
   // 桩的 management 方法清单同为 CONTRACT_METHODS 镜像（与下方 STUB_PROTOCOL 同步维护；
   // 0.5 批次 4 C 线 wire 11→14：destroyData 之后依次追加 onboardingPreview/Apply/Mark；
   // 0.5 批次 4 B 线 14→17：再追加热度参数三方法）。
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 冷却/恢复四方法并入桩清单）。
-  const methods = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun"];
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入桩清单）。
+  const methods = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
   const management = Object.fromEntries(methods.map((method) => [
     method,
     async () => ({ mode: state.mode, method, synthetic: true, started: state.started, stopped: state.stopped }),
@@ -239,6 +239,14 @@ export const MANAGEMENT_METHODS = {
   runAutoEvaluation: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
   applyAutoChanges: { inputSchema: { type: "object", required: ["operationId"] }, outputSchema: { type: "object" } },
   undoAutoRun: { inputSchema: { type: "object", required: ["runId"] }, outputSchema: { type: "object" } },
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入镜像）。
+  getPanelContext: { inputSchema: { type: "object", required: ["entry"] }, outputSchema: { type: "object" } },
+  listConflicts: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+  resolveConflict: { inputSchema: { type: "object", required: ["candidateId", "resolution", "expectedRev", "operationId"] }, outputSchema: { type: "object" } },
+  getSharingOverview: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+  updateSharingAccess: { inputSchema: { type: "object", required: ["action"] }, outputSchema: { type: "object" } },
+  mutateSparkLink: { inputSchema: { type: "object", required: ["action"] }, outputSchema: { type: "object" } },
+  getRecallDiagnostics: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
 };
 const ALLOWED = {
   getStatus: [], getMemoryView: [], getGraph: [], listCandidates: [],
@@ -260,6 +268,14 @@ const ALLOWED = {
   runAutoEvaluation: [],
   applyAutoChanges: ["operationId"],
   undoAutoRun: ["runId"],
+  // 规格连带：wire 21→28（0.7 panelV07 七方法入 ALLOWED 白名单键）。
+  getPanelContext: ["entry", "workspacePath", "expectedAuthGen", "personaId"],
+  listConflicts: ["scopeId", "kind", "status", "includeResolved"],
+  resolveConflict: ["candidateId", "resolution", "expectedRev", "operationId", "manualBody", "scopeId"],
+  getSharingOverview: ["workspacePath"],
+  updateSharingAccess: ["action", "personaIds", "personaId", "granted", "hosts", "workspaces", "host", "workspacePath"],
+  mutateSparkLink: ["action", "fromId", "toId", "rel", "expectedRevision", "operationId", "scopeId", "undoToken"],
+  getRecallDiagnostics: ["scopeId", "days", "page", "pageSize", "nextSemanticConfig"],
 };
 export function validateManagementPayload(name, payload) {
   const fail = (message) => { const e = new Error(message); e.code = "INVALID_INPUT"; throw e; };

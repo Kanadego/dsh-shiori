@@ -407,8 +407,8 @@ test("P-C 严格描述符：真实 TypertRegistry 接受 21 端点注册（规�
   assert.equal(typeof reg.disposer, "function");
 
   const methods = Object.keys(MANAGEMENT_METHODS);
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法并入端点数断言）。
-  assert.equal(methods.length, 21);
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入端点数断言）。
+  assert.equal(methods.length, 28);
   for (const method of methods) {
     const descriptor = typert.local.get(`shiori/${method}`);
     assert.ok(descriptor, `endpoint shiori/${method} must be registered`);

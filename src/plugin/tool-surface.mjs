@@ -5,6 +5,21 @@ const standard = new Set([
   "topic_create","memory_list_topics","spark_save","spark_read","spark_update","spark_forget",
 ]);
 
+// Host-capability projection tables (T29/T30). These never widen modelToolAllowed;
+// they only describe what a given host/role may safely expose on top of it.
+export const READ_ONLY_TOOL_NAMES = Object.freeze([
+  "soul_read","memory_read","memory_search","memory_list_topics","spark_read","spark_graph",
+]);
+const READ_ONLY_SET = new Set(READ_ONLY_TOOL_NAMES);
+const SUBAGENT_PUBLIC_TOOLS = new Set(["memory_read","memory_search"]);
+// Antigravity never exposes destructive/administrative red-line tools to the model.
+const HOST_FORBIDDEN_TOOLS = Object.freeze({
+  antigravity: new Set([
+    "group_manage","spark_forget","switch_persona","persona_switch",
+    "authorize","grant_access","revoke_access","resolve_conflict",
+  ]),
+});
+
 export function modelToolAllowed(mode, name) {
   if (mode === "full") return true;
   if (!standard.has(name)) return false;
@@ -61,4 +76,62 @@ export function declarationStats(tools) {
     return {name,description,inputSchema};
   });
   return {count:fields.length,top,params,total:top+params,json:JSON.stringify(fields).length};
+}
+
+function trimReasonFor(name, { host, role, writeEnabled, personaFrozen, capabilities }) {
+  if (role === "subagent") return SUBAGENT_PUBLIC_TOOLS.has(name) ? null : "subagent-public-readonly";
+  const writeCapable = writeEnabled === true && capabilities?.write !== false && capabilities?.writeEnabled !== false;
+  if (!writeCapable && !READ_ONLY_SET.has(name)) return "write-disabled";
+  if (capabilities?.noMidSessionSwitch === true && (name === "switch_persona" || name === "persona_switch")) {
+    return "host-no-mid-session-switch";
+  }
+  const forbidden = HOST_FORBIDDEN_TOOLS[host];
+  if (forbidden?.has(name)) return "host-forbidden";
+  if (personaFrozen === true && name === "soul_update") return "persona-frozen";
+  return null;
+}
+
+/**
+ * Deterministic host/role tool projection on top of the 19/12/10 model baseline.
+ * Returns the projected declaration list plus the reason every baseline tool was trimmed.
+ */
+export function projectHostTools(defs, {
+  mode = "full",
+  host = "dsh",
+  capabilities = {},
+  role = "main",
+  writeEnabled = true,
+  personaFrozen = false,
+} = {}) {
+  if (!TOOL_MODES.includes(mode)) throw new TypeError(`unknown tool mode: ${String(mode)}`);
+  if (!Array.isArray(defs)) throw new TypeError("defs must be an array");
+  const normalizedHost = typeof host === "string" && host.length > 0 ? host : "dsh";
+  const normalizedRole = role === "subagent" ? "subagent" : "main";
+  const caps = capabilities && typeof capabilities === "object" && !Array.isArray(capabilities) ? capabilities : {};
+  const baseline = defs.filter(def => def && typeof def.name === "string" && modelToolAllowed(mode, def.name));
+  const allowed = [];
+  const trimmed = [];
+  for (const def of baseline) {
+    const reason = trimReasonFor(def.name, {
+      host: normalizedHost, role: normalizedRole, writeEnabled: writeEnabled === true,
+      personaFrozen: personaFrozen === true, capabilities: caps,
+    });
+    if (reason === null) allowed.push(def);
+    else trimmed.push({ name: def.name, reason });
+  }
+  const tools = projectTools(allowed, mode);
+  return {
+    mode,
+    host: normalizedHost,
+    role: normalizedRole,
+    baselineCount: baseline.length,
+    exposedCount: tools.length,
+    tools,
+    trimmed,
+  };
+}
+
+export function buildToolTrimReport(defs, options = {}) {
+  const report = projectHostTools(defs, options);
+  return { ...report, declaration: declarationStats(report.tools) };
 }

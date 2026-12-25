@@ -69,14 +69,15 @@ async function setup(t) {
 
 // ── protocol（纯 JSON 层）────────────────────────────────────
 
-test("protocol：21 个方法全覆盖（11 + 整理向导三方法 + 热度参数三方法 + auto 冷却/恢复四方法）；闭包拒绝未知键；queueRevision/planDigest/operationId 规则", () => {
+test("protocol：28 个方法全覆盖（21 + 0.7 panelV07 七方法）；闭包拒绝未知键；queueRevision/planDigest/operationId 规则", () => {
   assert.deepEqual([...MANAGEMENT_METHOD_NAMES].sort(), [
-    // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法 getAutoStatus /
-    // runAutoEvaluation / applyAutoChanges / undoAutoRun 并入清单）。
+    // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入清单）。
     "analyze", "applyAutoChanges", "destroyData", "executePlan", "executeTool", "getAutoStatus",
-    "getGraph", "getMemoryView", "getStatus", "getTemperatureSettings", "getTimeline", "listCandidates",
-    "onboardingApply", "onboardingMark", "onboardingPreview", "previewPlan", "recordTemperatureChange",
-    "reviewCandidate", "runAutoEvaluation", "simulateTemperature", "undoAutoRun",
+    "getGraph", "getMemoryView", "getPanelContext", "getRecallDiagnostics", "getSharingOverview",
+    "getStatus", "getTemperatureSettings", "getTimeline", "listCandidates", "listConflicts",
+    "mutateSparkLink", "onboardingApply", "onboardingMark", "onboardingPreview", "previewPlan",
+    "recordTemperatureChange", "resolveConflict", "reviewCandidate", "runAutoEvaluation",
+    "simulateTemperature", "undoAutoRun", "updateSharingAccess",
   ].sort());
   for (const name of MANAGEMENT_METHOD_NAMES) {
     assert.ok(MANAGEMENT_METHODS[name].inputSchema);
@@ -2577,14 +2578,14 @@ test("S7 protocol：getGraph 输入新增可选 level/cluster；非法 level 被
   }
   // wire 方法清单：S6 并入后为 11（destroyData 第 11 位）；整理向导扩展 14；
   // 0.5 批次 4 B 线热度参数三方法追加在 onboardingMark 之后（17）。
-  // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法并入清单）。
+  // 规格连带：wire 21→28（0.7 T27 面板可信后端七方法并入清单）。
   assert.deepEqual([...MANAGEMENT_METHOD_NAMES].sort(), [
-    // 规格连带：wire 17→21（0.5 批次 5 A 线 auto 四方法 getAutoStatus /
-    // runAutoEvaluation / applyAutoChanges / undoAutoRun 并入清单）。
     "analyze", "applyAutoChanges", "destroyData", "executePlan", "executeTool", "getAutoStatus",
-    "getGraph", "getMemoryView", "getStatus", "getTemperatureSettings", "getTimeline", "listCandidates",
-    "onboardingApply", "onboardingMark", "onboardingPreview", "previewPlan", "recordTemperatureChange",
-    "reviewCandidate", "runAutoEvaluation", "simulateTemperature", "undoAutoRun",
+    "getGraph", "getMemoryView", "getPanelContext", "getRecallDiagnostics", "getSharingOverview",
+    "getStatus", "getTemperatureSettings", "getTimeline", "listCandidates", "listConflicts",
+    "mutateSparkLink", "onboardingApply", "onboardingMark", "onboardingPreview", "previewPlan",
+    "recordTemperatureChange", "resolveConflict", "reviewCandidate", "runAutoEvaluation",
+    "simulateTemperature", "undoAutoRun", "updateSharingAccess",
   ].sort());
 
   // degree 出线（#224c65）：输出契约必须先声明——getGraphNodeItem 是

@@ -48,6 +48,9 @@ export const RPC_SERVICE_KEY = "shiori.panel";
 // 0.5 批次 5 · A 线契约扩展：17 → 21（auto 冷却/恢复四方法 getAutoStatus /
 // runAutoEvaluation / applyAutoChanges / undoAutoRun，追加在 recordTemperatureChange
 // 之后；controller 的 DRAINED 同步 16 → 20）。
+// 0.7 · T27 契约扩展：21 → 28（面板可信后端七方法 getPanelContext / listConflicts /
+// resolveConflict / getSharingOverview / updateSharingAccess / mutateSparkLink /
+// getRecallDiagnostics，追加在 undoAutoRun 之后；controller 的 DRAINED 同步 20 → 27）。
 export const CONTRACT_METHODS = Object.freeze([
   "getStatus", "getMemoryView", "getGraph", "executeTool",
   "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan",
@@ -55,6 +58,8 @@ export const CONTRACT_METHODS = Object.freeze([
   "onboardingPreview", "onboardingApply", "onboardingMark",
   "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange",
   "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun",
+  "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview",
+  "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics",
 ]);
 
 /** 方法名集合差异摘要（missing/unexpected；controller 的 DRAINED 断言复用）。 */
@@ -314,6 +319,36 @@ class ShioriPanelService extends TypertRemoteService {
     return dispatchShioriCall(this, "undoAutoRun", session, payload, signal);
   }
 
+  // 0.7 · T27：面板可信后端七方法（wire 22..28 契约扩展；追加在 undoAutoRun 之后，
+  // 顺序与 protocol.MANAGEMENT_METHODS 逐字一致）。
+  getPanelContext(session, payload, signal) {
+    return dispatchShioriCall(this, "getPanelContext", session, payload, signal);
+  }
+
+  listConflicts(session, payload, signal) {
+    return dispatchShioriCall(this, "listConflicts", session, payload, signal);
+  }
+
+  resolveConflict(session, payload, signal) {
+    return dispatchShioriCall(this, "resolveConflict", session, payload, signal);
+  }
+
+  getSharingOverview(session, payload, signal) {
+    return dispatchShioriCall(this, "getSharingOverview", session, payload, signal);
+  }
+
+  updateSharingAccess(session, payload, signal) {
+    return dispatchShioriCall(this, "updateSharingAccess", session, payload, signal);
+  }
+
+  mutateSparkLink(session, payload, signal) {
+    return dispatchShioriCall(this, "mutateSparkLink", session, payload, signal);
+  }
+
+  getRecallDiagnostics(session, payload, signal) {
+    return dispatchShioriCall(this, "getRecallDiagnostics", session, payload, signal);
+  }
+
   async stop() {
     return stopShioriPanelService(this);
   }
@@ -323,11 +358,13 @@ class ShioriPanelService extends TypertRemoteService {
   }
 }
 
-// 模块加载即打 Remote 标记：Gateway 由此发现全部端点（21 个：原 10 + destroyData
+// 模块加载即打 Remote 标记：Gateway 由此发现全部端点（28 个：原 10 + destroyData
 // + 0.5 批次 4 C 线整理向导三方法 onboardingPreview/Apply/Mark + 0.5 批次 4 B 线
 // 热度参数三方法 getTemperatureSettings/simulateTemperature/recordTemperatureChange
 // + 0.5 批次 5 A 线 auto 冷却/恢复四方法 getAutoStatus/runAutoEvaluation/
-// applyAutoChanges/undoAutoRun）。
+// applyAutoChanges/undoAutoRun + 0.7 T27 面板可信后端七方法 getPanelContext/
+// listConflicts/resolveConflict/getSharingOverview/updateSharingAccess/
+// mutateSparkLink/getRecallDiagnostics）。
 for (const method of CONTRACT_METHODS) applyRemoteMarker(ShioriPanelService, method);
 
 /**

@@ -99,6 +99,8 @@ import {
 import { recallWithBudget, DEFAULT_SEMANTIC_BUDGET_MS } from "../sparks/budget-recall.mjs";
 // 0.7-06：进程内四态投递账（纯状态机，commitFn 仅做纯计算，真实落盘仍由 finalizeDelivery 唯一负责）。
 import { createDeliveryLedger, DELIVERY_STATES } from "../sparks/delivery-ledger.mjs";
+import { createBindingStore } from "../storage/binding-store.mjs";
+import { createConflictStore } from "../storage/conflict-store.mjs";
 import { createPersonaAdapter } from "./persona.mjs";
 import { coreBudgetsOf, probeRootsWritable } from "./config.mjs";
 import { createStateStore } from "./state.mjs";
@@ -173,6 +175,15 @@ function fail(code, message, details) {
   error.code = code;
   if (details !== undefined) error.details = details;
   throw error;
+}
+
+// 0.7 · T27：冲突库的访问授权只认 DSH 可信管理路径（三项同时成立），
+// 其余（非 dsh 宿主、缺 admin/trustedAdmin、空访问对象）一律拒绝；导出供单测直接覆盖。
+export function panelConflictAuthorize(_request, access) {
+  if (access && access.trustedAdmin === true && access.admin === true && access.host === "dsh") {
+    return { allowed: true, trustedAdmin: true, admin: true, isAdmin: true, host: "dsh", entry: "dsh-admin" };
+  }
+  return { allowed: false, reason: "panel-admin-required" };
 }
 
 // ── T03 返工 T1：公共只读入口的无写入快照读取 ──────────────────────────────
@@ -414,6 +425,12 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     // 保留既有主会话行为，但子代理与伪造身份硬边界仍强制生效）。
     bindingPolicy = null,
     storeId = null,
+    // 0.7 · T27：面板后端可选注入（缺省惰性打开同 dataRoot 下的绑定/冲突库；
+    // 测试可显式注入同一 store，或 stub panelAccessContext 跳过身份装配）。
+    bindingStore = null,
+    conflictStore = null,
+    panelAccessContext = null,
+    notificationProbe = null,
     // 0.7-06：语义 150ms 总预算与确定性测试缝（缺省 150ms + 真实时钟，生产行为不变）。
     semanticBudgetMs = DEFAULT_SEMANTIC_BUDGET_MS,
     semanticClock,
@@ -3254,6 +3271,107 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     },
   });
 
+  // ── 0.7 · T27：面板后端（panelV07）可信注入面 ──────────────────────────
+  // controller 已有资源在此集中交给 panel-v07 服务；服务只做入口守门、
+  // 能力编排与用户提示，不开第二套持久化。
+  let panelBindingStoreInstance = bindingStore ?? null;
+  let panelConflictStoreInstance = conflictStore ?? null;
+
+  async function getPanelBindingStore() {
+    if (panelBindingStoreInstance !== null) return panelBindingStoreInstance;
+    if (bindingPolicy === null || typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return null;
+    if (!ctrl.started) return null;
+    const libraryId = await resolveLibraryId();
+    if (typeof libraryId !== "string" || libraryId.length === 0) return null;
+    try {
+      panelBindingStoreInstance = createBindingStore({
+        libraryId, dataRoot: settings.dataRoot, nowIso,
+      });
+    } catch {
+      return null;
+    }
+    return panelBindingStoreInstance;
+  }
+
+  async function panelConflictVerifyAdmin(access) {
+    return panelConflictAuthorize(null, access);
+  }
+
+  async function getPanelConflictStore() {
+    if (panelConflictStoreInstance !== null) return panelConflictStoreInstance;
+    if (typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return null;
+    if (!ctrl.started) return null;
+    panelConflictStoreInstance = createConflictStore({
+      dataRoot: settings.dataRoot,
+      now: () => nowIso(),
+      authorize: panelConflictAuthorize,
+      verifyAdmin: panelConflictVerifyAdmin,
+    });
+    return panelConflictStoreInstance;
+  }
+
+  async function getPanelAccessContext(rawTrustedContext) {
+    if (typeof panelAccessContext === "function") {
+      try { return await panelAccessContext(rawTrustedContext); } catch { return null; }
+    }
+    if (bindingPolicy === null) return null;
+    const tc = rawTrustedContext && typeof rawTrustedContext === "object" ? rawTrustedContext : {};
+    const { policyCtx } = await buildPolicyInput({
+      agent: tc.agent ?? null,
+      session: tc.session ?? null,
+      trustedContext: tc,
+      event: "tool",
+      recordMissingTurn: false,
+      requireOwnerPrincipal: true,
+    });
+    return policyCtx;
+  }
+
+  async function getPanelSparkStore(scopeId) {
+    if (typeof scopeId !== "string" || scopeId.length === 0) return null;
+    if (!ctrl.started) return null;
+    const resources = ctrl.scopes.get(scopeId) ?? await resourcesFor(scopeId);
+    return resources?.sparkStore ?? null;
+  }
+
+  async function readPanelRecallDiagnostics({ scopeId, days, now: nowArg }) {
+    if (typeof scopeId !== "string" || scopeId.length === 0) return null;
+    if (!ctrl.started) return null;
+    const resources = ctrl.scopes.get(scopeId) ?? await resourcesFor(scopeId);
+    return readDiagnostics({
+      scopeId,
+      days,
+      readRecords: (sid) => state.diagnosticsStore.readRecords(sid),
+      listCards: () => resources.sparkStore.listActive(),
+      now: nowArg ?? now(),
+      semanticEnabled: semanticProvider !== null,
+    });
+  }
+
+  function panelRecallStats({ scopeId, days } = {}) {
+    const windowDays = typeof days === "number" && Number.isFinite(days) && days > 0 ? days : 7;
+    const nowMs = now();
+    const cutoff = nowMs - windowDays * 86_400_000;
+    let handed = 0;
+    let unknown = 0;
+    let records = [];
+    try { records = deliveryLedger.list(); } catch { records = []; }
+    for (const record of records) {
+      if (scopeId && record?.turnKey?.scopeId !== scopeId) continue;
+      if (typeof record?.at !== "number" || record.at < cutoff || record.at > nowMs + 60_000) continue;
+      if (record.state === "handed_to_host") handed += 1;
+      else if (record.state === "unknown") unknown += 1;
+    }
+    return {
+      keywordFallbackRounds: 0,
+      unconfirmedRounds: handed + unknown,
+    };
+  }
+
+  async function getPanelRecallRecords(scopeId) {
+    try { return await state.diagnosticsStore.readRecords(scopeId); } catch { return []; }
+  }
+
   let groupingBusy = false;
   const { management: managementFacade } = createManagement({
     async withGroupingModel(run) {
@@ -3277,6 +3395,19 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     workspaceForAgent,
     executeToolForScope: (scope, name, args) => trackInFlight(dispatchTool(scope, name, args, null, scope?.authContext ?? null)),
     bindingPolicyPresent: bindingPolicy !== null,
+    // 0.7 · T27：向 management 门面注入 panelV07 依赖（wire 21 → 28 同步接管）。
+    bindingPolicy,
+    getBindingStore: getPanelBindingStore,
+    getConflictStore: getPanelConflictStore,
+    getAccessContext: getPanelAccessContext,
+    getSparkStore: getPanelSparkStore,
+    readRecallDiagnostics: readPanelRecallDiagnostics,
+    getRecallRecords: ({ scopeId }) => getPanelRecallRecords(scopeId),
+    getRecallStats: (args) => panelRecallStats(args),
+    getSemanticStatus: (scopeId) => semanticDiagnostics(scopeId),
+    getSemanticConfig: () => settings.semantic,
+    notificationProbe,
+    now: () => now(),
     async authorizeManagementAccess({
       trustedContext,
       action = "manage",
@@ -3396,6 +3527,9 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
   // 0.5 批次 5 · A 线：契约扩展 17 → 21（+ auto 冷却/恢复四方法 getAutoStatus /
   // runAutoEvaluation / applyAutoChanges / undoAutoRun，追加在 recordTemperatureChange
   // 之后；DRAINED 清单 16 → 20）。
+  // 0.7 · T27：契约扩展 21 → 28（+ 面板可信后端七方法 getPanelContext /
+  // listConflicts / resolveConflict / getSharingOverview / updateSharingAccess /
+  // mutateSparkLink / getRecallDiagnostics，追加在 undoAutoRun 之后；DRAINED 20 → 27）。
   const DRAINED_MANAGEMENT_METHODS = [
     "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze",
     "reviewCandidate", "previewPlan", "executePlan", "getTimeline",
@@ -3403,6 +3537,8 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     "onboardingPreview", "onboardingApply", "onboardingMark",
     "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange",
     "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun",
+    "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview",
+    "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics",
   ];
   // 三处清单逐字一致断言（评审要求，错位即启动失败）：CONTRACT_METHODS（Q 挂载
   // 闸已断言它与 protocol.MANAGEMENT_METHODS 集合一致）去掉纯内存 getStatus 后
@@ -4360,6 +4496,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     stop,
     diagnostics,
     management,
+    panelV07: management.panelV07,
     readContext,
     previewBinding,
     bindSession,
