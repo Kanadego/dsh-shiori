@@ -1,13 +1,15 @@
-// Shiori 0.7-02 · Antigravity 标准输入输出只读 MCP Server。
+// Shiori 0.7 · Antigravity 标准输入输出 MCP Server（含可选 MCP App 管理面板协议）。
 //
 // 契约：
 // - stdio JSON-RPC 2.0 传输：stdout 严格只写 JSON-RPC 响应行，非协议信息一律走 stderr；
-// - 只暴露受 toolMode 约束的纯只读工具；写工具、切卡与授权管理在声明和后端均拒绝；
+// - 业务工具受 toolMode 与 writeMode 约束；高危管理/切卡/授权/裁决仍对模型永久禁止；
 // - 模型参数禁止传入身份/作用域字段；身份仅取 params._meta 与可信宿主配置；
-// - 缺策略或宿主凭据时默认拒绝私有访问，不回退模拟身份。
+// - 缺策略或宿主凭据时默认拒绝私有访问，不回退模拟身份；
+// - 挂载 appBackend 时遵循 SEP-1865 MCP Apps + Antigravity 扩展协议暴露 ui://shiori/panel.html、
+//   shiori_open_panel 与仅 UI 可见的 shiori_app_rpc。
 
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,20 +17,80 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 
-function resolveHostModule(relPath) {
-  const localCandidate = path.resolve(HERE, "..", relPath);
-  if (existsSync(localCandidate)) {
-    return pathToFileURL(localCandidate).href;
-  }
-  const repoRoot = process.env.SHIORI_REPO_ROOT;
-  if (typeof repoRoot === "string" && repoRoot.length > 0) {
-    const envCandidate = path.resolve(repoRoot, relPath);
-    if (existsSync(envCandidate)) {
-      return pathToFileURL(envCandidate).href;
-    }
-  }
-  return pathToFileURL(localCandidate).href;
-}
+export const PANEL_RESOURCE_URI = "ui://shiori/panel.html";
+export const PANEL_RESOURCE_MIME = "text/html;profile=mcp-app";
+export const OPEN_PANEL_TOOL_NAME = "shiori_open_panel";
+export const APP_RPC_TOOL_NAME = "shiori_app_rpc";
+
+const PANEL_RESOURCE_DEF = Object.freeze({
+  uri: PANEL_RESOURCE_URI,
+  name: "shiori-panel",
+  title: "Shiori 0.7 记忆管理面板",
+  description: "Shiori 0.7 记忆管理面板（独立初始化、人设卡、核心记忆、专题、闪回图谱、冲突处理、共享授权与设置）",
+  mimeType: PANEL_RESOURCE_MIME,
+  _meta: {
+    ui: { prefersBorder: false },
+  },
+});
+
+const OPEN_PANEL_TOOL_DEF = Object.freeze({
+  name: OPEN_PANEL_TOOL_NAME,
+  description: "打开 Shiori 0.7 记忆管理面板（支持独立初始化、人设卡、核心记忆、专题、闪回图谱、冲突处理、共享授权与设置）",
+  inputSchema: {
+    type: "object",
+    properties: {
+      tab: { type: "string" },
+    },
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  _meta: {
+    ui: { resourceUri: PANEL_RESOURCE_URI },
+    "com.google.antigravity/ui": {
+      entrypoints: [
+        { type: "aux_pane", title: "Shiori 记忆", hideFloatingComposer: true },
+        { type: "global", title: "Shiori 记忆" },
+      ],
+    },
+  },
+});
+
+const APP_RPC_TOOL_DEF = Object.freeze({
+  name: APP_RPC_TOOL_NAME,
+  description: "Shiori 0.7 MCP App 面板内部管理通道（仅界面可见与调用）",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: { type: "string" },
+      payload: { type: "object" },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+  _meta: {
+    ui: { visibility: ["app"] },
+  },
+});
+
+const FRIENDLY_APP_ERROR_BY_CODE = Object.freeze({
+  INVALID_INPUT: "提交的参数格式不正确，请检查后重试。",
+  NOT_FOUND: "目标内容不存在或已被移除，请刷新后重试。",
+  NOT_INITIALIZED: "记忆库尚未初始化，请先完成初始化。",
+  UPGRADE_REQUIRED: "检测到 0.6 旧版记忆库，请先通过「复制升级」创建独立的 0.7 新库。",
+  CONFLICT_LOCKED: "该人设存在未处理的并发冲突并已冻结，请先完成冲突裁决。",
+  PERSONA_FROZEN: "该人设已冻结，请先完成冲突裁决后再编辑。",
+  REVISION_CONFLICT: "内容刚刚被其他端更新过，请刷新后重试。",
+  ALREADY_EXISTS: "同名项目已存在，请更换标识或直接编辑。",
+  BUDGET_REJECTED: "内容超出容量上限，请精简后再保存。",
+  BUDGET_EXCEEDED: "内容超出容量上限，请精简后再保存。",
+  LOCK_BUSY: "记忆库正在被另一端写入，请稍后重试。",
+  UNAUTHORIZED: "当前操作未被授权，请刷新后重试。",
+});
 
 class RpcError extends Error {
   constructor(code, message, data) {
@@ -53,12 +115,40 @@ function mcpToolError(code, message) {
   };
 }
 
+function friendlyAppErrorMessage(code, rawMessage) {
+  if (typeof rawMessage === "string" && /[\u4e00-\u9fff]/.test(rawMessage)) {
+    return rawMessage;
+  }
+  return FRIENDLY_APP_ERROR_BY_CODE[code] ?? (rawMessage || "操作未能完成，请刷新后重试。");
+}
+
 /**
  * 构造无传输层耦合的 MCP 请求处理器（供 stdio 与单测共同使用）。
+ * 未传入 appBackend 时保持与 0.7-02 只读/受控 MCP 契约逐字节兼容。
  */
-export function createMcpHandler({ adapter, serverInfo = { name: "shiori", version: "0.7.0" } } = {}) {
-  if (!adapter || typeof adapter.listTools !== "function" || typeof adapter.executeTool !== "function") {
+export function createMcpHandler({
+  adapter,
+  getAdapter,
+  appBackend = null,
+  env = process.env,
+  panelHtmlPath = null,
+  serverInfo = { name: "shiori", version: "0.7.0" },
+} = {}) {
+  const resolveAdapter = typeof getAdapter === "function" ? getAdapter : () => adapter;
+  const initialAdapter = resolveAdapter();
+  if (!initialAdapter || typeof initialAdapter.listTools !== "function" || typeof initialAdapter.executeTool !== "function") {
     throw new TypeError("createMcpHandler requires an antigravity adapter instance");
+  }
+  const hasApp = appBackend !== null && appBackend !== undefined && typeof appBackend.handleAction === "function";
+
+  function resolvePanelHtmlFile() {
+    if (typeof panelHtmlPath === "string" && panelHtmlPath.trim().length > 0) {
+      return panelHtmlPath.trim();
+    }
+    if (typeof env?.SHIORI_AG_PANEL_HTML === "string" && env.SHIORI_AG_PANEL_HTML.trim().length > 0) {
+      return env.SHIORI_AG_PANEL_HTML.trim();
+    }
+    return path.join(HERE, "panel.html");
   }
 
   async function handleMethod(method, params) {
@@ -71,12 +161,23 @@ export function createMcpHandler({ adapter, serverInfo = { name: "shiori", versi
       const protocolVersion = typeof p.protocolVersion === "string" && p.protocolVersion.length > 0
         ? p.protocolVersion
         : DEFAULT_PROTOCOL_VERSION;
+      const capabilities = hasApp
+        ? {
+            tools: { listChanged: true },
+            resources: { subscribe: false, listChanged: false },
+            extensions: {
+              "io.modelcontextprotocol/ui": {
+                mimeTypes: [PANEL_RESOURCE_MIME],
+              },
+            },
+          }
+        : {
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+          };
       return {
         protocolVersion,
-        capabilities: {
-          tools: { listChanged: false },
-          resources: { subscribe: false, listChanged: false },
-        },
+        capabilities,
         serverInfo,
       };
     }
@@ -86,11 +187,50 @@ export function createMcpHandler({ adapter, serverInfo = { name: "shiori", versi
     }
 
     if (method === "tools/list") {
-      return { tools: adapter.listTools() };
+      const liveAdapter = resolveAdapter();
+      const baseTools = liveAdapter.listTools();
+      if (!hasApp) {
+        return { tools: baseTools };
+      }
+      return {
+        tools: [...baseTools, OPEN_PANEL_TOOL_DEF, APP_RPC_TOOL_DEF],
+      };
     }
 
     if (method === "resources/list") {
-      return { resources: [] };
+      if (!hasApp) {
+        return { resources: [] };
+      }
+      return { resources: [PANEL_RESOURCE_DEF] };
+    }
+
+    if (method === "resources/read") {
+      if (!hasApp) {
+        throw new RpcError(-32601, "Method not found: resources/read");
+      }
+      if (typeof p.uri !== "string" || p.uri.length === 0) {
+        throw new RpcError(-32602, "resources/read requires non-empty string `uri`");
+      }
+      if (p.uri !== PANEL_RESOURCE_URI) {
+        throw new RpcError(-32602, `Unknown resource URI: ${p.uri}`, { code: "NOT_FOUND" });
+      }
+      const htmlPath = resolvePanelHtmlFile();
+      let text;
+      try {
+        text = await readFile(htmlPath, "utf8");
+      } catch (error) {
+        throw new RpcError(-32603, `Unable to read panel HTML asset: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return {
+        contents: [
+          {
+            uri: PANEL_RESOURCE_URI,
+            mimeType: PANEL_RESOURCE_MIME,
+            text,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      };
     }
 
     if (method === "resources/templates/list") {
@@ -105,10 +245,59 @@ export function createMcpHandler({ adapter, serverInfo = { name: "shiori", versi
       if (!isPlainRecord(args)) {
         throw new RpcError(-32602, "tools/call `arguments` must be an object");
       }
+
+      if (hasApp && p.name === OPEN_PANEL_TOOL_NAME) {
+        for (const key of Object.keys(args)) {
+          if (key !== "tab") {
+            throw new RpcError(-32602, `${OPEN_PANEL_TOOL_NAME}: unknown argument "${key}"`, { code: "INVALID_INPUT" });
+          }
+        }
+        if (args.tab !== undefined && typeof args.tab !== "string") {
+          throw new RpcError(-32602, `${OPEN_PANEL_TOOL_NAME}: \`tab\` must be a string`, { code: "INVALID_INPUT" });
+        }
+        try {
+          const snapshot = await appBackend.handleAction("getSnapshot", {});
+          return {
+            content: [{ type: "text", text: "Shiori 0.7 管理面板已就绪。" }],
+            structuredContent: snapshot,
+          };
+        } catch (error) {
+          const code = typeof error?.code === "string" ? error.code : "INTERNAL_ERROR";
+          const raw = error instanceof Error ? error.message : String(error);
+          return mcpToolError(code, friendlyAppErrorMessage(code, raw));
+        }
+      }
+
+      if (hasApp && p.name === APP_RPC_TOOL_NAME) {
+        for (const key of Object.keys(args)) {
+          if (key !== "action" && key !== "payload") {
+            throw new RpcError(-32602, `${APP_RPC_TOOL_NAME}: unknown argument "${key}"`, { code: "INVALID_INPUT" });
+          }
+        }
+        if (typeof args.action !== "string" || args.action.length === 0) {
+          throw new RpcError(-32602, `${APP_RPC_TOOL_NAME} requires non-empty string \`action\``, { code: "INVALID_INPUT" });
+        }
+        if (args.payload !== undefined && !isPlainRecord(args.payload)) {
+          throw new RpcError(-32602, `${APP_RPC_TOOL_NAME}: \`payload\` must be an object`, { code: "INVALID_INPUT" });
+        }
+        try {
+          const res = await appBackend.handleAction(args.action, args.payload ?? {});
+          return {
+            content: [{ type: "text", text: JSON.stringify(res) }],
+            structuredContent: res,
+          };
+        } catch (error) {
+          const code = typeof error?.code === "string" ? error.code : "INTERNAL_ERROR";
+          const raw = error instanceof Error ? error.message : String(error);
+          return mcpToolError(code, friendlyAppErrorMessage(code, raw));
+        }
+      }
+
       const meta = isPlainRecord(p._meta) ? p._meta : {};
+      const liveAdapter = resolveAdapter();
 
       try {
-        const result = await adapter.executeTool(p.name, args, meta);
+        const result = await liveAdapter.executeTool(p.name, args, meta);
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
           structuredContent: result,
@@ -272,9 +461,88 @@ export async function createServerAdapterFromEnv(env = process.env) {
   });
 }
 
-export async function startMcpServer({ stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env, adapter } = {}) {
-  const hostAdapter = adapter ?? (await createServerAdapterFromEnv(env));
-  const handler = createMcpHandler({ adapter: hostAdapter });
+async function createSafeAdapterForAppServer(env) {
+  try {
+    return await createServerAdapterFromEnv(env);
+  } catch (error) {
+    // 独立 MCP App 模式遇到 0.6 旧库或待升级目录时，降级为只读 adapter 保持服务可启动，
+    // 让管理面板顺利弹出 0.6 复制升级向导，同时绝不开放受控写入。
+    if (error?.code === "UPGRADE_REQUIRED" || error?.code === "LIBRARY_STATE_UNKNOWN") {
+      return createServerAdapterFromEnv({
+        ...env,
+        SHIORI_WRITE_MODE: "read-only",
+        SHIORI_WRITE_ENABLED: "false",
+      });
+    }
+    throw error;
+  }
+}
+
+/**
+ * 构造可热重载的独立 MCP App 运行时（供 startMcpServer 与测试复用）。
+ */
+export async function createStandaloneMcpRuntime({ env = process.env, panelHtmlPath = null } = {}) {
+  const appBackendPath = path.join(HERE, "app-backend.mjs");
+  const { createAppBackend } = await import(pathToFileURL(appBackendPath).href);
+  let liveAdapter = await createSafeAdapterForAppServer(env);
+  const appBackend = createAppBackend({
+    env,
+    onReload: async (nextEnv) => {
+      liveAdapter = await createSafeAdapterForAppServer(nextEnv);
+    },
+  });
+  const handler = createMcpHandler({
+    getAdapter: () => liveAdapter,
+    appBackend,
+    env,
+    panelHtmlPath,
+  });
+  return {
+    handler,
+    appBackend,
+    getAdapter: () => liveAdapter,
+  };
+}
+
+export async function startMcpServer({
+  stdin = process.stdin,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  env = process.env,
+  adapter,
+  appBackend,
+  enableApp,
+  panelHtmlPath = null,
+} = {}) {
+  const appBackendFile = path.join(HERE, "app-backend.mjs");
+  const appDisabled = enableApp === false || env?.SHIORI_APP_DISABLED === "1" || env?.SHIORI_APP_DISABLED === "true";
+  const shouldAttachApp = appBackend !== undefined
+    ? appBackend !== null
+    : (!appDisabled && existsSync(appBackendFile));
+
+  let liveAdapter = adapter ?? (shouldAttachApp
+    ? await createSafeAdapterForAppServer(env)
+    : await createServerAdapterFromEnv(env));
+
+  let resolvedAppBackend = null;
+  if (appBackend !== undefined) {
+    resolvedAppBackend = appBackend;
+  } else if (shouldAttachApp) {
+    const { createAppBackend } = await import(pathToFileURL(appBackendFile).href);
+    resolvedAppBackend = createAppBackend({
+      env,
+      onReload: async (nextEnv) => {
+        liveAdapter = await createSafeAdapterForAppServer(nextEnv);
+      },
+    });
+  }
+
+  const handler = createMcpHandler({
+    getAdapter: () => liveAdapter,
+    appBackend: resolvedAppBackend,
+    env,
+    panelHtmlPath,
+  });
 
   const rl = createInterface({ input: stdin, crlfDelay: Infinity });
   for await (const rawLine of rl) {

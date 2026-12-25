@@ -1,0 +1,3294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shiori 0.7 · 记忆管理面板</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;min-width:0}
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased}
+html[data-theme="light"],html[data-theme="light"] body{background:#faf6f1;color:#30232a;color-scheme:light}
+html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f8ede4;color-scheme:dark}
+
+/* ===== 4-Combination Theme Isolation (.si-v07.si-theme-scope) ===== */
+.si-v07.si-theme-scope,
+.si-v07.si-theme-scope[data-theme="light"]{
+  --bg:#faf6f1;
+  --paper:#ffffff;
+  --nav:#f4ece3;
+  --text:#30232a;
+  --dim:#7c6760;
+  --line:#e8d8cc;
+  --hover:#fceadd;
+  --pick:#fae0cf;
+  --accent:#c11b28;
+  --accent-hi:#df2423;
+  --accent-grad:linear-gradient(113deg,#bc1127,#df2423 68%,#ee421f);
+  --good:#08755b;
+  --good-bg:#e7f6f1;
+  --gold:#fff4d2;
+  --goldtext:#964407;
+  --danger-bg:#fdebec;
+  --warn-bg:#fff7e0;
+  --warn-ink:#7a4a06;
+  --warn-border:#e6c36a;
+  --shadow:0 8px 28px rgba(48,35,42,.08);
+  --shadow-lg:0 20px 60px rgba(39,19,26,.28);
+  --r:11px;
+  color-scheme:light;
+}
+.si-v07.si-theme-scope[data-theme="dark"]{
+  --bg:#161210;
+  --paper:#201a17;
+  --nav:#1b1613;
+  --text:#f8ede4;
+  --dim:#baa69c;
+  --line:#3e312b;
+  --hover:#332420;
+  --pick:#4a2321;
+  --accent:#e85662;
+  --accent-hi:#f26b75;
+  --accent-grad:linear-gradient(113deg,#b81d2b,#d8323e 68%,#e85662);
+  --good:#5bd4ad;
+  --good-bg:#162d26;
+  --gold:#3b2b18;
+  --goldtext:#ffd07a;
+  --danger-bg:#3b1b1f;
+  --warn-bg:#352815;
+  --warn-ink:#ffd893;
+  --warn-border:#7d5e28;
+  --shadow:0 8px 28px rgba(0,0,0,.35);
+  --shadow-lg:0 20px 60px rgba(0,0,0,.6);
+  --r:11px;
+  color-scheme:dark;
+}
+
+.si-v07{width:100%;height:100%;display:flex;flex-direction:column;background:var(--bg);color:var(--text);position:relative;overflow:hidden}
+.si-v07::before{content:"";height:3px;flex:none;background:linear-gradient(95deg,#bc1124,#ff3034 47%,#ffcb29)}
+
+/* Typography & Controls */
+.si-v07 h1,.si-v07 h2,.si-v07 h3,.si-v07 h4,.si-v07 p,.si-v07 pre{margin:0;color:inherit;line-height:1.5;overflow-wrap:anywhere}
+.si-v07 h2{font-size:20px;font-weight:700;letter-spacing:-.2px}
+.si-v07 h3{font-size:15px;font-weight:650;display:flex;align-items:center;gap:8px}
+.si-v07 h3::before{content:"";flex:none;width:4px;height:15px;border-radius:3px;background:linear-gradient(#ce1329,#ffb70e)}
+.si-v07 h4{font-size:13px;font-weight:650}
+.si-v07 small{color:var(--dim);font-size:12px;line-height:1.45}
+.si-v07 button,.si-v07 select,.si-v07 summary,.si-v07 input[type="checkbox"]{cursor:pointer}
+.si-v07 button:disabled,.si-v07 input:disabled,.si-v07 select:disabled{cursor:not-allowed;opacity:.55}
+.si-v07 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.si-v07 input:not([type="checkbox"]):not([type="range"]),
+.si-v07 select,
+.si-v07 option,
+.si-v07 textarea,
+.si-v07 .si-btn{
+  background:var(--paper);
+  color:var(--text);
+  border:1px solid var(--line);
+  border-radius:8px;
+  font:inherit;
+  font-size:13px;
+  padding:6px 10px;
+  max-width:100%;
+  color-scheme:inherit;
+}
+.si-v07 option{border:0;padding:4px 8px;background:var(--paper);color:var(--text)}
+.si-v07 input[type="checkbox"]{width:16px;height:16px;accent-color:var(--accent);flex:none}
+.si-v07 textarea{resize:vertical;line-height:1.75;width:100%;font-family:inherit}
+.si-v07 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+
+.si-v07 .si-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:background .12s,color .12s,border-color .12s;line-height:1.35}
+.si-v07 .si-btn:not(:disabled):hover{background:var(--hover);color:var(--accent)}
+.si-v07 .si-btn.primary,.si-v07 .si-nav-btn.active,.si-v07 .si-seg-btn.on,.si-v07 .si-chip.on{
+  background:var(--accent-grad);color:#fff;border-color:transparent;font-weight:600;box-shadow:0 3px 10px rgba(189,25,29,.20);
+}
+.si-v07 .si-btn.primary:not(:disabled):hover,.si-v07 .si-nav-btn.active:hover,.si-v07 .si-seg-btn.on:hover,.si-v07 .si-chip.on:hover{
+  filter:brightness(.94);color:#fff;
+}
+.si-v07 .si-btn.ghost{background:transparent;border-color:transparent}
+.si-v07 .si-btn.link{background:transparent;border-color:transparent;padding:4px 6px;color:var(--accent);font-size:13px}
+.si-v07 .si-btn.danger{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+.si-v07 .si-btn.danger:not(:disabled):hover{background:var(--danger-bg);color:var(--accent)}
+.si-v07 .si-btn.sm{padding:4px 9px;font-size:12px}
+.si-v07 .si-btn.icon-only{padding:5px 7px}
+
+/* Top Bar */
+.si-head{flex:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;background:var(--paper);border-bottom:1px solid var(--line);min-height:50px}
+.si-brand{display:inline-flex;align-items:center;gap:7px;border:0;background:transparent;padding:0;color:var(--accent);font:700 21px Georgia,serif;letter-spacing:-.5px;cursor:pointer}
+.si-brand svg{width:26px;height:28px;flex:none;display:block}
+.si-ver{font:600 11px system-ui,sans-serif;padding:1px 7px;border-radius:999px;background:var(--gold);color:var(--goldtext)}
+.si-space{flex:1;min-width:4px}
+.si-head-select{max-width:168px;padding:4px 8px !important;font-size:12px !important;height:30px}
+.si-mobile-menu-btn{display:none}
+
+/* Mobile Compact Tab Strip (shown <= 760px) */
+.si-mobile-tabs{display:none;flex:none;overflow-x:auto;gap:6px;padding:6px 10px;background:var(--nav);border-bottom:1px solid var(--line);scrollbar-width:thin}
+.si-mobile-tabs::-webkit-scrollbar{height:4px}
+.si-mobile-tab{flex:none;display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:var(--paper);color:var(--text);font-size:12px;white-space:nowrap}
+.si-mobile-tab.active{background:var(--accent-grad);color:#fff;border-color:transparent;font-weight:600}
+.si-mobile-tab .si-nav-badge{font-size:10px;line-height:15px;padding:0 5px}
+
+/* Shell Layout */
+.si-layout{display:grid;grid-template-columns:172px minmax(0,1fr);flex:1;min-height:0;position:relative}
+.si-layout.compact{grid-template-columns:56px minmax(0,1fr)}
+.si-nav{display:flex;flex-direction:column;gap:3px;background:var(--nav);padding:10px 8px;border-right:1px solid var(--line);overflow-y:auto;min-height:0}
+.si-nav-group-label{margin:10px 8px 2px;color:var(--goldtext);font-weight:600;font-size:11px;display:block}
+.si-nav-btn{display:flex;align-items:center;gap:9px;width:100%;padding:7px 9px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--text);font:inherit;font-size:13px;text-align:left;transition:background .12s,color .12s}
+.si-nav-btn:hover{background:var(--hover);color:var(--accent)}
+.si-nav-btn svg{flex:none;width:15px;height:15px}
+.si-nav-btn .nav-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.si-nav-badge{font-size:11px;font-weight:700;padding:0 6px;border-radius:999px;background:var(--accent);color:#fff;line-height:17px}
+.si-nav-btn.active .si-nav-badge,.si-mobile-tab.active .si-nav-badge{background:#fff;color:#bc1127}
+.si-layout.compact .si-nav :is(.nav-label,.si-nav-group-label,.si-usage,.si-nav-badge){display:none}
+.si-layout.compact .si-nav-btn{justify-content:center;padding:8px 0}
+.si-usage{border-top:1px solid var(--line);padding:10px 6px 0;color:var(--dim);font-size:11.5px;margin-top:auto}
+.si-fold-btn{margin-top:6px;width:100%;padding:6px;border:0;background:transparent;color:var(--dim);border-radius:8px;display:flex;justify-content:center;align-items:center}
+.si-fold-btn:hover{background:var(--hover);color:var(--accent)}
+
+.si-main{padding:16px 20px 28px;overflow-y:auto;min-height:0;scrollbar-gutter:stable}
+
+/* Common Blocks */
+.si-stack{display:flex;flex-direction:column;gap:14px}
+.si-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.si-between{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.si-paper{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);padding:15px 17px;display:flex;flex-direction:column;gap:12px}
+.si-field{display:flex;flex-direction:column;gap:5px}
+.si-field label{font-size:12px;font-weight:600;color:var(--dim)}
+.si-check-row{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+
+/* Pills & Banners */
+.si-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:7px;font-size:12px;font-weight:500;white-space:nowrap}
+.si-pill.good{background:var(--good-bg);color:var(--good)}
+.si-pill.gold{background:var(--gold);color:var(--goldtext)}
+.si-pill.danger{background:var(--danger-bg);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 35%,transparent)}
+.si-pill.dim{background:color-mix(in srgb,var(--dim) 13%,var(--paper));color:var(--dim)}
+
+.si-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 13px;border-radius:9px;font-size:13px}
+.si-banner.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-border)}
+.si-banner.danger{background:var(--danger-bg);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 40%,transparent)}
+.si-banner.good{background:var(--good-bg);color:var(--good);border:1px solid color-mix(in srgb,var(--good) 32%,transparent)}
+
+/* Ribbon Banner */
+.si-ribbon{background:linear-gradient(104deg,#9a1b2b,#c42126);min-height:94px;display:flex;flex-direction:column;justify-content:center;padding:14px 86px 14px 22px;color:#ffeec1;position:relative;clip-path:polygon(0 0,100% 0,calc(100% - 30px) 50%,100% 100%,0 100%);border-radius:11px 0 0 11px;overflow:hidden}
+.si-ribbon strong{font:700 28px/1.25 Georgia,serif;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.si-ribbon i{position:absolute;right:0;top:0;bottom:0;width:72px;background:linear-gradient(95deg,#ffc02d,#fff2b2);clip-path:polygon(30px 0,35px 0,5px 50%,35px 100%,30px 100%,0 50%);pointer-events:none}
+.si-ribbon i+i{right:-17px}
+.si-ribbon i+i+i{right:-34px}
+
+/* Meters & Gauges */
+.si-gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.si-gauge+.si-gauge{border-left:1px solid var(--line);padding-left:16px}
+.si-meter{height:8px;border-radius:6px;position:relative;margin:8px 0;background:var(--line);overflow:hidden}
+.si-meter i{display:block;height:100%;background:linear-gradient(105deg,#cc1433,#ffba19);border-radius:inherit;transition:width .25s ease}
+.si-meter em{position:absolute;top:0;bottom:0;border-left:2px solid var(--dim)}
+.si-usage .si-meter{height:5px;margin:5px 0}
+
+/* Feature Grid & Quick Jumps */
+.si-features{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
+.si-feature{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:8px;border:1px solid transparent;font:inherit;text-align:left;cursor:pointer;background:color-mix(in srgb,var(--dim) 10%,var(--paper));color:var(--dim)}
+.si-feature.on{background:var(--gold);color:var(--goldtext)}
+.si-feature:hover{border-color:var(--accent)}
+.si-shortcuts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.si-jump{display:flex;align-items:center;gap:12px;padding:13px 15px;border-radius:var(--r);border:1px solid var(--line);background:var(--paper);color:var(--text);text-align:left;font:inherit;cursor:pointer;transition:background .12s,border-color .12s}
+.si-jump:hover{background:var(--hover);border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+.si-jump .cap{flex:1;min-width:0}
+.si-jump .cap strong{display:block;font-size:14.5px}
+.si-jump .cap small{display:block;margin-top:2px}
+
+/* Segments / Filter Pills */
+.si-seg{display:flex;gap:5px;flex-wrap:wrap;background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:5px}
+.si-seg-btn{border:1px solid transparent;background:transparent;color:var(--dim);border-radius:7px;padding:5px 11px;font:inherit;font-size:12.5px;cursor:pointer}
+.si-seg-btn:hover{background:var(--hover);color:var(--accent)}
+.si-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.si-chip{border:1px solid var(--line);background:var(--paper);color:var(--text);border-radius:999px;padding:4px 11px;font:inherit;font-size:12.5px;cursor:pointer}
+.si-chip:hover{background:var(--hover);color:var(--accent)}
+
+/* Persona Deck Layout */
+.si-decks{display:grid;grid-template-columns:210px minmax(0,1fr);gap:14px;align-items:start}
+.si-deck-list{display:flex;flex-direction:column;gap:4px;max-height:520px;overflow-y:auto}
+.si-deck-btn{display:flex;align-items:center;gap:9px;width:100%;padding:9px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--text);text-align:left;font:inherit}
+.si-deck-btn:hover{background:var(--hover)}
+.si-deck-btn.selected{background:var(--pick);color:var(--accent);font-weight:600;border-color:color-mix(in srgb,var(--accent) 30%,transparent)}
+.si-initial{flex:none;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;color:#8d1722;background:linear-gradient(140deg,#ffdf89,#ffae62);font:700 15px Georgia,serif}
+.si-editor{min-height:300px;font-size:13.5px;line-height:1.8;padding:11px 13px}
+.si-editor-tall{min-height:360px}
+
+/* Topics Master-Detail */
+.si-topics-grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:14px;align-items:start}
+.si-topic-list{display:flex;flex-direction:column;gap:4px;max-height:560px;overflow-y:auto}
+.si-topic-item{width:100%;text-align:left;padding:9px 10px;border-radius:8px;border:1px solid transparent;border-bottom:1px solid var(--line);background:transparent;color:var(--text);display:flex;flex-direction:column;gap:3px;font:inherit}
+.si-topic-item:hover{background:var(--hover)}
+.si-topic-item.chosen{background:var(--pick);box-shadow:inset 3px 0 var(--accent)}
+
+/* Spark Graph Layout */
+.si-spark-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(260px,1fr);gap:14px;align-items:start}
+.si-graph-box{border:1px solid var(--line);border-radius:10px;background:var(--bg);position:relative;overflow:hidden;height:390px}
+.si-graph-box svg{width:100%;height:100%;display:block}
+.g-node{cursor:pointer}
+.g-node:hover circle{stroke-width:3}
+.si-link-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;border-radius:9px;background:var(--gold);color:var(--goldtext);border:1px solid color-mix(in srgb,var(--goldtext) 32%,transparent);font-size:12.5px}
+.si-edge-list{display:flex;flex-direction:column;gap:6px;max-height:170px;overflow-y:auto}
+.si-edge-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:12.5px}
+
+/* Conflicts 3-Column Comparison */
+.si-diff-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.si-diff-col{border:1px solid var(--line);border-radius:9px;background:var(--bg);display:flex;flex-direction:column;overflow:hidden}
+.si-diff-col.preview-col{border-color:color-mix(in srgb,var(--good) 55%,var(--line));background:color-mix(in srgb,var(--good) 4%,var(--paper))}
+.si-diff-col.editing-col{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 18%,transparent);background:var(--paper)}
+.si-diff-head{padding:8px 10px;background:var(--nav);border-bottom:1px solid var(--line);font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.si-diff-col.preview-col .si-diff-head{background:var(--good-bg);color:var(--good)}
+.si-diff-col.editing-col .si-diff-head{background:var(--danger-bg);color:var(--accent)}
+.si-diff-body{padding:11px;font-size:13px;line-height:1.75;white-space:pre-wrap;overflow:auto;height:270px}
+.si-diff-textarea{border:0 !important;border-radius:0 !important;background:transparent !important;padding:11px !important;font-size:13px;line-height:1.75;height:230px;resize:none;outline:none}
+.hl-conflict{background:color-mix(in srgb,var(--accent) 16%,transparent);border-left:3px solid var(--accent);padding:2px 6px;border-radius:4px;display:block;margin:3px 0}
+.hl-ok{background:color-mix(in srgb,var(--good) 14%,transparent);border-left:3px solid var(--good);padding:2px 6px;border-radius:4px;display:block;margin:3px 0}
+
+/* Accordion (Archived) */
+.si-acc-item{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+.si-acc-head{display:flex;align-items:center;gap:10px;padding:10px 12px;cursor:pointer;transition:background .12s}
+.si-acc-head:hover{background:var(--hover)}
+.si-acc-box{width:17px;height:17px;border-radius:4px;flex:none;border:1.5px solid var(--line);background:var(--paper);display:inline-flex;align-items:center;justify-content:center}
+.si-acc-box.checked{background:var(--accent);border-color:var(--accent);color:#fff}
+.si-acc-body{margin:0 12px 12px 39px;padding:11px 13px;border-radius:8px;border:1px solid var(--line);background:var(--bg);white-space:pre-wrap;line-height:1.8;font-size:13.5px;max-height:360px;overflow:auto}
+
+/* Table & Pager */
+.si-table-wrap{width:100%;overflow-x:auto}
+.si-table{width:100%;border-collapse:collapse;font-size:13px}
+.si-table th,.si-table td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+.si-table th{color:var(--dim);font-size:12px;font-weight:600;background:color-mix(in srgb,var(--nav) 65%,var(--paper))}
+.si-pager{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--line)}
+.si-pager-btns{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+
+/* Diagnostics Health Tiles & Settings Cards */
+.si-health-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.si-health-tile{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg);display:flex;flex-direction:column;gap:4px}
+.si-health-tile .big{font-size:20px;font-weight:700;line-height:1.25}
+.si-health-tile .big.good{color:var(--good)}
+.si-health-tile .big.gold{color:var(--goldtext)}
+.si-health-tile .big.danger{color:var(--accent)}
+
+.si-tool-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.si-tool-card{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px;text-align:left;font:inherit;display:flex;flex-direction:column;gap:6px;cursor:pointer;color:var(--text)}
+.si-tool-card:hover{border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
+.si-tool-card.on{border-color:var(--accent);box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--pick) 45%,var(--paper))}
+
+.si-share-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:11px}
+.si-share-card{border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:12px 14px;display:flex;flex-direction:column;gap:9px}
+
+/* Onboarding / Gate Center */
+.si-gate-wrap{flex:1;overflow-y:auto;padding:24px 16px;display:flex;align-items:flex-start;justify-content:center}
+.si-gate-card{width:min(580px,100%);background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:22px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:14px}
+
+/* Pre / Code */
+.si-pre{white-space:pre-wrap;line-height:1.8;font-size:13px;padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--bg);max-height:420px;overflow:auto}
+
+/* Modal Overlay & Toasts */
+.si-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(20,12,16,.52)}
+.si-modal{width:min(500px,95vw);max-height:85vh;overflow-y:auto;background:var(--paper);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow-lg);display:flex;flex-direction:column;gap:12px}
+.si-toasts{position:fixed;right:14px;bottom:14px;z-index:1200;display:flex;flex-direction:column;gap:7px;max-width:340px;pointer-events:none}
+.si-toast{pointer-events:auto;padding:9px 13px;border-radius:9px;color:#fff;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.24);background:#08755b;cursor:pointer}
+.si-toast.warn{background:#b45309}
+.si-toast.err{background:#c11b28}
+
+/* Responsive Breakpoints */
+@media (max-width:1020px){
+  .si-diff-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .si-diff-col.diff-result{grid-column:1 / -1}
+  .si-spark-grid{grid-template-columns:1fr}
+  .si-topics-grid{grid-template-columns:1fr}
+  .si-decks{grid-template-columns:1fr}
+  .si-deck-list{flex-direction:row;flex-wrap:wrap;max-height:none}
+  .si-deck-btn{width:auto;min-width:130px;flex:1 1 130px}
+}
+@media (max-width:760px){
+  .si-head{padding:6px 10px;gap:6px}
+  .si-brand{font-size:18px}
+  .si-brand svg{width:22px;height:24px}
+  .si-mobile-menu-btn{display:inline-flex}
+  .si-mobile-tabs{display:flex}
+  .si-layout,.si-layout.compact{display:block;position:relative}
+  .si-nav{display:none}
+  .si-layout.drawer-open .si-nav{display:flex;position:absolute;inset:0 auto 0 0;width:210px;z-index:60;box-shadow:12px 0 30px rgba(0,0,0,.28)}
+  .si-layout.drawer-open .si-nav :is(.nav-label,.si-nav-group-label,.si-usage,.si-nav-badge){display:initial}
+  .si-layout.drawer-open .si-nav-btn{justify-content:flex-start;padding:7px 9px}
+  .si-main{height:100%;padding:12px 12px 24px;scrollbar-gutter:auto}
+  .si-gauges,.si-shortcuts,.si-diff-grid,.si-health-grid,.si-tool-cards{grid-template-columns:1fr}
+  .si-gauge+.si-gauge{border-left:0;border-top:1px solid var(--line);padding-left:0;padding-top:12px}
+  .si-features{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .si-diff-col.diff-result{grid-column:auto}
+  .si-diff-body{height:200px}
+  .si-diff-textarea{height:185px}
+  .si-paper{padding:12px 13px}
+  .si-ribbon{padding:12px 54px 12px 16px;min-height:80px}
+  .si-ribbon strong{font-size:22px}
+  .si-acc-body{margin-left:12px}
+}
+@media (max-width:440px){
+  .si-features{grid-template-columns:1fr}
+  .si-head-select{max-width:128px}
+}
+</style>
+</head>
+<body>
+<div id="app" class="si-v07 si-theme-scope" data-theme="light"></div>
+<script>
+(function () {
+  "use strict";
+
+  /* ==================== Safe DOM & SVG Helpers (Pure DOM APIs) ==================== */
+  var SVG_NS = "http://www.w3.org/2000/svg";
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function appendChildSafe(parent, child) {
+    if (child === null || child === undefined || child === false || child === true) return;
+    if (Array.isArray(child)) {
+      for (var i = 0; i < child.length; i++) appendChildSafe(parent, child[i]);
+      return;
+    }
+    if (typeof child === "string" || typeof child === "number") {
+      parent.appendChild(document.createTextNode(String(child)));
+      return;
+    }
+    if (child instanceof Node) {
+      parent.appendChild(child);
+    }
+  }
+
+  function el(tag, props) {
+    var node = document.createElement(tag);
+    if (props && typeof props === "object") {
+      var keys = Object.keys(props);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = props[k];
+        if (v === undefined || v === null || v === false) continue;
+        if (k === "className") node.className = String(v);
+        else if (k === "style" && typeof v === "object") {
+          var sk = Object.keys(v);
+          for (var j = 0; j < sk.length; j++) node.style[sk[j]] = v[sk[j]];
+        } else if (k === "value") node.value = String(v);
+        else if (k === "checked") node.checked = Boolean(v);
+        else if (k === "disabled") node.disabled = Boolean(v);
+        else if (k === "readOnly") node.readOnly = Boolean(v);
+        else if (k === "selected") node.selected = Boolean(v);
+        else if (k.indexOf("on") === 0 && typeof v === "function") {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, v === true ? "" : String(v));
+        }
+      }
+    }
+    for (var a = 2; a < arguments.length; a++) appendChildSafe(node, arguments[a]);
+    return node;
+  }
+
+  function svgEl(tag, props) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (props && typeof props === "object") {
+      var keys = Object.keys(props);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = props[k];
+        if (v === undefined || v === null || v === false) continue;
+        if (k === "className") node.setAttribute("class", String(v));
+        else if (k === "style" && typeof v === "object") {
+          var sk = Object.keys(v);
+          for (var j = 0; j < sk.length; j++) node.style[sk[j]] = v[sk[j]];
+        } else if (k.indexOf("on") === 0 && typeof v === "function") {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (var a = 2; a < arguments.length; a++) appendChildSafe(node, arguments[a]);
+    return node;
+  }
+
+  var ICON_PATHS = {
+    overview: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+    persona: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 20c1-4 4-5 7-5s6 1 7 5",
+    core: "M5 4h14v16H5zM8 9h8M8 13h8M8 17h5",
+    topics: "M4 6h6l2 2h8v11H4z",
+    sparks: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z",
+    conflicts: "M13 2L5 13h6l-1 9 9-12h-6z",
+    sharing: "M12 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM5 17a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19 17a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM10 11l-3 5M14 11l3 5",
+    archived: "M4 5h16v4H4zM6 9v10h12V9M10 13h4",
+    history: "M4 12a8 8 0 1 0 2-5M4 4v4h4M12 8v5l3 2",
+    diag: "M3 12h4l2-6 4 12 2-6h6",
+    settings: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2",
+    refresh: "M20 11a8 8 0 1 0 2 5.3M20 4v7h-7",
+    sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19",
+    moon: "M20 14a8 8 0 1 1-10-10 7 7 0 0 0 10 10z",
+    fold: "M4 6h16M4 12h10M4 18h16M18 9l3 3-3 3",
+    menu: "M4 7h16M4 12h16M4 17h16",
+    check: "M5 12l4 4 10-10",
+    plus: "M12 5v14M5 12h14",
+    link: "M10 14a4 4 0 0 0 5.6 0l3-3a4 4 0 0 0-5.6-5.6l-1.5 1.5M14 10a4 4 0 0 0-5.6 0l-3 3a4 4 0 0 0 5.6 5.6l1.5-1.5"
+  };
+
+  function icon(name, size) {
+    var sz = size || 15;
+    return svgEl("svg", {
+      width: sz, height: sz, viewBox: "0 0 24 24",
+      fill: "none", stroke: "currentColor", "stroke-width": "1.8",
+      "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true"
+    }, svgEl("path", { d: ICON_PATHS[name] || ICON_PATHS.overview }));
+  }
+
+  function shioriLogoSvg() {
+    return svgEl("svg", { viewBox: "0 0 32 36", "aria-hidden": "true" },
+      svgEl("defs", {},
+        svgEl("linearGradient", { id: "siLogoRed", x1: "0%", y1: "0%", x2: "100%", y2: "100%" },
+          svgEl("stop", { offset: "0%", "stop-color": "#b31325" }),
+          svgEl("stop", { offset: "100%", "stop-color": "#e5382c" })
+        ),
+        svgEl("linearGradient", { id: "siLogoGold", x1: "0%", y1: "0%", x2: "100%", y2: "100%" },
+          svgEl("stop", { offset: "0%", "stop-color": "#ffdf78" }),
+          svgEl("stop", { offset: "100%", "stop-color": "#f59e0b" })
+        )
+      ),
+      svgEl("path", { d: "M6 3h20a2 2 0 0 1 2 2v28l-12-7.5L4 33V5a2 2 0 0 1 2-2z", fill: "url(#siLogoRed)" }),
+      svgEl("path", { d: "M10 3h3v22.2l-3 1.9V3z", fill: "url(#siLogoGold)", opacity: "0.92" }),
+      svgEl("circle", { cx: "19.5", cy: "12.5", r: "3.2", fill: "#fff4d2", opacity: "0.95" })
+    );
+  }
+
+  function pill(text, tone) {
+    return el("span", { className: "si-pill " + (tone || "dim") }, text);
+  }
+
+  function btn(label, onClick, cls, extra) {
+    var props = { type: "button", className: cls || "si-btn", onClick: onClick };
+    if (extra) {
+      var ks = Object.keys(extra);
+      for (var i = 0; i < ks.length; i++) props[ks[i]] = extra[ks[i]];
+    }
+    return el("button", props, label);
+  }
+
+  /* ==================== Friendly Error Translation ==================== */
+  function humanizeError(raw) {
+    var msg = String(raw && raw.message ? raw.message : raw || "操作未能完成，请稍后重试");
+    var lower = msg.toLowerCase();
+    if (lower.indexOf("version_conflict") >= 0 || lower.indexOf("expectedrevision") >= 0 || lower.indexOf("revision mismatch") >= 0) {
+      return "该内容刚刚在另一处被修改，请刷新后再保存。";
+    }
+    if (lower.indexOf("read_only") >= 0 || lower.indexOf("read-only") >= 0 || lower.indexOf("readonly") >= 0) {
+      return "当前为仅只读模式，请在「设置」中开启受控双向写入后再修改。";
+    }
+    if (lower.indexOf("upgrade_required") >= 0 || lower.indexOf("legacy-0.6") >= 0) {
+      return "检测到旧版 0.6 记忆库，请先复制到独立 0.7 新库后再写入。";
+    }
+    if (lower.indexOf("forbidden") >= 0) {
+      return "当前没有执行这项操作的权限。";
+    }
+    if (lower.indexOf("not_found") >= 0 || lower.indexOf("not found") >= 0) {
+      return "未找到对应的记录，可能已被移动或归档，请刷新页面。";
+    }
+    if (lower.indexOf("timeout") >= 0 || lower.indexOf("超时") >= 0) {
+      return "请求响应超时，请稍后重试或点击刷新。";
+    }
+    msg = msg.replace(/\s+at\s+[^\n]+/g, "").trim();
+    if (msg.length > 180) msg = msg.slice(0, 180) + "…";
+    return msg || "操作未能完成，请稍后重试";
+  }
+
+  /* ==================== MCP Apps SEP-1865 Bridge ==================== */
+  var rpcNextId = 1;
+  var rpcPending = new Map();
+  var bridgeReady = false;
+  var hasSnapshot = false;
+  var userThemeLocked = false;
+
+  function postToHost(payload) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(payload, "*");
+    }
+  }
+
+  function sendNotification(method, params) {
+    postToHost({ jsonrpc: "2.0", method: method, params: params || {} });
+  }
+
+  function sendRequest(method, params, timeoutMs) {
+    var id = rpcNextId++;
+    var ms = typeof timeoutMs === "number" ? timeoutMs : 15000;
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        rpcPending.delete(id);
+        reject(new Error("请求超时（" + method + "）"));
+      }, ms);
+      rpcPending.set(id, {
+        resolve: function (val) { clearTimeout(timer); resolve(val); },
+        reject: function (err) { clearTimeout(timer); reject(err); }
+      });
+      postToHost({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+
+  function extractToolPayload(res) {
+    if (!res || typeof res !== "object") return null;
+    if (res.structuredContent && typeof res.structuredContent === "object") {
+      return res.structuredContent;
+    }
+    if (Array.isArray(res.content)) {
+      for (var i = 0; i < res.content.length; i++) {
+        var part = res.content[i];
+        if (part && part.type === "text" && typeof part.text === "string") {
+          try {
+            var parsed = JSON.parse(part.text);
+            if (parsed && typeof parsed === "object") return parsed;
+          } catch (_e) { /* ignore non-JSON text */ }
+        }
+      }
+    }
+    return null;
+  }
+
+  function rpc(action, payload) {
+    return sendRequest("tools/call", {
+      name: "shiori_app_rpc",
+      arguments: { action: action, payload: payload || {} }
+    }, 15000).then(function (res) {
+      var data = extractToolPayload(res);
+      if (res && res.isError) {
+        var errMsg = (data && ((data.error && data.error.message) || data.message)) ||
+          (res.content && res.content[0] && res.content[0].text) || "服务返回错误";
+        throw new Error(humanizeError(errMsg));
+      }
+      if (data && data.ok === false) {
+        var msg = (data.error && data.error.message) || data.message || "操作失败";
+        throw new Error(humanizeError(msg));
+      }
+      return data || { ok: true };
+    });
+  }
+
+  /* ==================== Application State ==================== */
+  var state = {
+    loading: true,
+    busy: false,
+    busyText: "",
+    bootError: "",
+    theme: "light",
+    page: "overview",
+    compactNav: false,
+    drawerOpen: false,
+    snapshot: null,
+    toasts: [],
+    modal: null,
+
+    // Onboarding / Upgrade form state
+    initForm: { dataRoot: "", defaultPersona: "amber", writeMode: "controlled", workspacePath: "", toolMode: "standard", l2Enabled: true },
+    upgradeTarget: "",
+
+    // Persona view
+    selectedPersonaId: "",
+    personaDraftId: "",
+    personaDraft: "",
+    showNewPersona: false,
+    newPersonaId: "",
+    newPersonaBody: "",
+
+    // Core view
+    coreTab: "edit",
+    coreDraftScope: "",
+    coreDraft: "",
+
+    // Topics view
+    topicGroupFilter: "all",
+    topicSearch: "",
+    selectedTopicKey: "",
+    topicEditKey: "",
+    topicEditDraft: null,
+    showNewGroup: false,
+    newGroupForm: { key: "", title: "", summary: "" },
+    showNewTopic: false,
+    newTopicForm: { key: "", title: "", summary: "", group: "", content: "" },
+
+    // Sparks view
+    sparkClusterId: "",
+    selectedSparkId: "",
+    sparkZoom: 1,
+    sparkEditId: "",
+    sparkEditDraft: null,
+    showNewSpark: false,
+    newSparkForm: { title: "", triggers: "", entities: "", vitality: "ephemeral", content: "" },
+    linkPickMode: false,
+    linkSourceId: "",
+    linkTargetId: "",
+    linkRelDraft: "",
+
+    // Conflicts view
+    selectedConflictId: "",
+    conflictChoice: "keep-current",
+    conflictManualDrafts: {},
+
+    // Sharing view
+    newWsPath: "",
+    newWsPersona: "",
+    newWsHost: "antigravity",
+
+    // Archived view
+    archivedTab: "topics",
+    archivedTopicPage: 1,
+    archivedSparkPage: 1,
+    expandedArchTopic: "",
+    expandedArchSpark: "",
+
+    // History view
+    historyFilter: "all",
+    historyPage: 1,
+
+    // Diagnostics view
+    diagTab: "never",
+    diagNeverPage: 1,
+    diagLowPage: 1,
+    diagRoundsPage: 1,
+    diagTrigDrafts: {},
+
+    // Settings form
+    settingsForm: null
+  };
+
+  function applyTheme(themeName) {
+    var t = themeName === "dark" ? "dark" : "light";
+    state.theme = t;
+    document.documentElement.setAttribute("data-theme", t);
+    var root = document.getElementById("app");
+    if (root) root.setAttribute("data-theme", t);
+  }
+
+  function addToast(text, tone) {
+    var id = Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+    state.toasts.push({ id: id, text: String(text), tone: tone || "ok" });
+    if (state.toasts.length > 4) state.toasts.shift();
+    renderToastsOnly();
+    setTimeout(function () {
+      state.toasts = state.toasts.filter(function (x) { return x.id !== id; });
+      renderToastsOnly();
+    }, 3800);
+  }
+
+  /* ==================== Defensive Snapshot Normalization ==================== */
+  function fmtTime(raw) {
+    if (!raw) return "";
+    if (typeof raw === "number") {
+      var d = new Date(raw);
+      if (!isNaN(d.getTime())) return fmtDateObj(d);
+    }
+    var s = String(raw);
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+      var d2 = new Date(s);
+      if (!isNaN(d2.getTime())) return fmtDateObj(d2);
+    }
+    return s;
+  }
+
+  function fmtDateObj(d) {
+    function p2(n) { return n < 10 ? "0" + n : String(n); }
+    return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes());
+  }
+
+  function normalizeSnapshot(raw) {
+    var s = raw && typeof raw === "object" ? raw : {};
+    var settings = s.settings && typeof s.settings === "object" ? s.settings : {};
+    var scopeId = String(s.scopeId || settings.defaultPersona || "amber");
+
+    // Personas
+    var rawPersonas = Array.isArray(s.personas) ? s.personas : [];
+    var personas = rawPersonas.map(function (p) {
+      if (typeof p === "string") {
+        return { id: p, name: p, content: "", revision: null, frozen: false, isDefault: p === settings.defaultPersona, sharedToAg: true, grants: [] };
+      }
+      var pid = String(p.id || p.personaId || p.name || "default");
+      return {
+        id: pid,
+        name: String(p.name || pid),
+        content: String(p.content !== undefined ? p.content : (p.body !== undefined ? p.body : (p.text || ""))),
+        revision: p.revision !== undefined ? p.revision : null,
+        frozen: Boolean(p.frozen),
+        isDefault: Boolean(p.isDefault || pid === settings.defaultPersona),
+        sharedToAg: p.sharedToAg !== undefined ? Boolean(p.sharedToAg) : true,
+        grants: Array.isArray(p.grants) ? p.grants : [],
+        chars: typeof p.chars === "number" ? p.chars : null
+      };
+    });
+
+    // Core
+    var rawCore = s.core && typeof s.core === "object" ? s.core : {};
+    var coreContent = typeof s.core === "string"
+      ? s.core
+      : String(rawCore.content !== undefined ? rawCore.content : (rawCore.body !== undefined ? rawCore.body : (rawCore.text || "")));
+    var core = {
+      scopeId: String(rawCore.scopeId || scopeId),
+      content: coreContent,
+      revision: rawCore.revision !== undefined ? rawCore.revision : null,
+      indexPreview: typeof rawCore.indexPreview === "string"
+        ? rawCore.indexPreview
+        : (typeof rawCore.directoryPreview === "string" ? rawCore.directoryPreview : "")
+    };
+
+    // Groups
+    var rawGroups = Array.isArray(s.groups) ? s.groups : [];
+    var groups = rawGroups.map(function (g) {
+      var gk = String(g.key || g.id || "");
+      return {
+        key: gk,
+        title: String(g.title || g.name || gk || "未命名分组"),
+        summary: String(g.summary || "")
+      };
+    });
+
+    // Topics
+    var rawTopics = Array.isArray(s.topics) ? s.topics : [];
+    var topics = rawTopics.map(function (t) {
+      var tk = String(t.key || t.id || "");
+      var grp = Array.isArray(t.group) ? (t.group[0] || "") : (t.group ? String(t.group) : "");
+      var vis = (t.visibility === "public" || t.indexVisibility === "public") ? "public" : "private";
+      var body = String(t.content !== undefined ? t.content : (t.body !== undefined ? t.body : ""));
+      return {
+        key: tk,
+        title: String(t.title || tk || "未命名专题"),
+        summary: String(t.summary || ""),
+        group: grp,
+        content: body,
+        visibility: vis,
+        archived: Boolean(t.archived),
+        updated: fmtTime(t.updated || t.updatedAt || ""),
+        revision: t.revision !== undefined ? t.revision : (t.version !== undefined ? t.version : null),
+        chars: typeof t.chars === "number" ? t.chars : body.length
+      };
+    });
+
+    // Sparks (support object { nodes, edges, clusters, archived } OR flat array with state)
+    function isSparkArchived(x) {
+      if (!x || typeof x !== "object") return false;
+      if (x.archived === true) return true;
+      if (typeof x.state === "string" && x.state !== "active") return true;
+      return false;
+    }
+    var rawSparks = s.sparks;
+    var sparkNodesRaw = [];
+    var sparkEdgesRaw = [];
+    var sparkClustersRaw = [];
+    var archivedSparksRaw = [];
+    if (Array.isArray(rawSparks)) {
+      sparkNodesRaw = rawSparks.filter(function (x) { return !isSparkArchived(x); });
+      archivedSparksRaw = rawSparks.filter(isSparkArchived);
+    } else if (rawSparks && typeof rawSparks === "object") {
+      var candidateNodes = Array.isArray(rawSparks.nodes) ? rawSparks.nodes : (Array.isArray(rawSparks.items) ? rawSparks.items : (Array.isArray(rawSparks.active) ? rawSparks.active : []));
+      sparkNodesRaw = candidateNodes.filter(function (x) { return !isSparkArchived(x); });
+      sparkEdgesRaw = Array.isArray(rawSparks.edges) ? rawSparks.edges : [];
+      sparkClustersRaw = Array.isArray(rawSparks.clusters) ? rawSparks.clusters : [];
+      archivedSparksRaw = Array.isArray(rawSparks.archived) ? rawSparks.archived : candidateNodes.filter(isSparkArchived);
+    }
+    if (Array.isArray(s.archivedSparks) && s.archivedSparks.length > 0 && archivedSparksRaw.length === 0) {
+      archivedSparksRaw = s.archivedSparks;
+    }
+
+    var sparks = sparkNodesRaw.filter(function (x) { return !isSparkArchived(x); }).map(function (n, idx) {
+      var sid = String(n.id || ("spark-" + idx));
+      var triggers = Array.isArray(n.triggers) ? n.triggers.map(String) : [];
+      var entities = Array.isArray(n.entities) ? n.entities.map(String) : [];
+      var cluster = String(n.cluster || (entities[0] || (n.vitality === "evergreen" ? "常青记忆" : "近期闪回")));
+      return {
+        id: sid,
+        title: String(n.title || sid),
+        content: String(n.content !== undefined ? n.content : (n.summary || "")),
+        triggers: triggers,
+        entities: entities,
+        vitality: String(n.vitality || "ephemeral"),
+        cluster: cluster,
+        revision: n.revision !== undefined ? n.revision : null,
+        manualLinks: Array.isArray(n.manualLinks) ? n.manualLinks.slice() : [],
+        autoLinks: Array.isArray(n.autoLinks) ? n.autoLinks.slice() : [],
+        links: Array.isArray(n.links) ? n.links.slice() : []
+      };
+    });
+
+    // Attach links from sparkEdgesRaw or card.links
+    var sparkById = {};
+    for (var si = 0; si < sparks.length; si++) sparkById[sparks[si].id] = sparks[si];
+
+    for (var sj = 0; sj < sparks.length; sj++) {
+      var sp = sparks[sj];
+      for (var li = 0; li < sp.links.length; li++) {
+        var lk = sp.links[li];
+        var tid = typeof lk === "object" ? String(lk.target || lk.to || lk.id || "") : String(lk);
+        var rel = typeof lk === "object" ? String(lk.rel || "related") : "related";
+        if (!tid) continue;
+        if (rel.indexOf("auto:") === 0) {
+          if (sp.autoLinks.indexOf(tid) < 0) sp.autoLinks.push(tid);
+        } else {
+          if (!sp.manualLinks.some(function (m) { return (typeof m === "object" ? m.target : m) === tid; })) {
+            sp.manualLinks.push({ target: tid, rel: rel });
+          }
+        }
+      }
+    }
+
+    for (var ei = 0; ei < sparkEdgesRaw.length; ei++) {
+      var ed = sparkEdgesRaw[ei];
+      if (!ed) continue;
+      var src = sparkById[String(ed.source || ed.from || "")];
+      var tgtId = String(ed.target || ed.to || "");
+      if (!src || !tgtId) continue;
+      var erel = String(ed.rel || "related");
+      if (erel.indexOf("auto:") === 0) {
+        if (src.autoLinks.indexOf(tgtId) < 0) src.autoLinks.push(tgtId);
+      } else {
+        if (!src.manualLinks.some(function (m) { return (typeof m === "object" ? m.target : m) === tgtId; })) {
+          src.manualLinks.push({ target: tgtId, rel: erel });
+        }
+      }
+    }
+
+    // Build clusters
+    var clusterPalette = [
+      { color: "#c11b28", soft: "rgba(193,27,40,.14)" },
+      { color: "#08755b", soft: "rgba(8,117,91,.14)" },
+      { color: "#b45309", soft: "rgba(180,83,9,.14)" },
+      { color: "#6d4bd1", soft: "rgba(109,75,209,.14)" },
+      { color: "#2563eb", soft: "rgba(37,99,235,.14)" }
+    ];
+    var clusterMap = {};
+    var sparkClusters = [];
+    if (sparkClustersRaw.length > 0) {
+      for (var ci = 0; ci < sparkClustersRaw.length; ci++) {
+        var rc = sparkClustersRaw[ci];
+        var cid = String(rc.id || rc.key || ("c" + ci));
+        var pal = clusterPalette[ci % clusterPalette.length];
+        var cObj = { id: cid, name: String(rc.name || rc.label || cid), color: pal.color, soft: pal.soft };
+        clusterMap[cid] = cObj;
+        sparkClusters.push(cObj);
+      }
+    }
+    for (var sk = 0; sk < sparks.length; sk++) {
+      var scId = sparks[sk].cluster || "默认主题簇";
+      if (!clusterMap[scId]) {
+        var pal2 = clusterPalette[sparkClusters.length % clusterPalette.length];
+        var cObj2 = { id: scId, name: scId, color: pal2.color, soft: pal2.soft };
+        clusterMap[scId] = cObj2;
+        sparkClusters.push(cObj2);
+      }
+    }
+    var archivedSparks = archivedSparksRaw.map(function (a, i) {
+      return {
+        id: String(a.id || ("arch-sp-" + i)),
+        title: String(a.title || a.id || "已归档闪回"),
+        summary: String(a.summary || (Array.isArray(a.triggers) && a.triggers.length ? "触发词：" + a.triggers.join("、") : "")),
+        content: String(a.content || a.body || "")
+      };
+    });
+
+    // Conflicts
+    var rawConflicts = Array.isArray(s.conflicts)
+      ? s.conflicts
+      : (s.conflicts && Array.isArray(s.conflicts.items) ? s.conflicts.items : []);
+    var conflicts = rawConflicts.map(function (c, i) {
+      var cid = String(c.candidateId || c.id || ("cf-" + i));
+      var curText = String(c.current !== undefined ? c.current : (c.currentBody !== undefined ? c.currentBody : (c.localBody || "")));
+      var propText = String(c.proposed !== undefined ? c.proposed : (c.proposedBody !== undefined ? c.proposedBody : (c.incomingBody || "")));
+      var rawTgt = c.target;
+      var tgtText = rawTgt && typeof rawTgt === "object"
+        ? String(rawTgt.title || rawTgt.label || rawTgt.id || "")
+        : String(rawTgt || "");
+      return {
+        candidateId: cid,
+        scopeId: String(c.scopeId || scopeId),
+        kind: String(c.kind || c.targetType || "core"),
+        targetId: String(c.targetId || tgtText || ""),
+        targetLabel: String(c.targetLabel || c.title || tgtText || c.targetId || "记忆冲突"),
+        summary: String(c.summary || c.reason || "两端同时修改了同一份内容，请选择保留方案"),
+        status: String(c.status || "pending"),
+        sourceA: String(c.sourceA || "当前保存"),
+        sourceB: String(c.sourceB || "另一端写入"),
+        current: curText,
+        proposed: propText,
+        rejectBothResult: String(c.rejectBothResult !== undefined ? c.rejectBothResult : (c.base !== undefined ? c.base : curText)),
+        currentRev: c.currentRevision !== undefined ? c.currentRevision : (c.currentRev !== undefined ? c.currentRev : (c.expectedRev !== undefined ? c.expectedRev : null)),
+        highlightCurrent: String(c.highlightCurrent || ""),
+        highlightProposed: String(c.highlightProposed || ""),
+        highlightUnrelated: String(c.highlightUnrelated || "")
+      };
+    });
+
+    // Sharing
+    var rawSharing = s.sharing && typeof s.sharing === "object" ? s.sharing : {};
+    var sharingPersonas = Array.isArray(rawSharing.personas) ? rawSharing.personas : [];
+    var workspaceDefaults = Array.isArray(rawSharing.workspaceDefaults)
+      ? rawSharing.workspaceDefaults
+      : (Array.isArray(rawSharing.workspaces) ? rawSharing.workspaces : []);
+    var sharing = {
+      globalDefault: String(rawSharing.globalDefault || rawSharing.defaultPersona || settings.defaultPersona || scopeId),
+      personas: sharingPersonas.map(function (spItem) {
+        var pid = String(spItem.personaId || spItem.id || spItem.name || "");
+        var hosts = Array.isArray(spItem.hosts) ? spItem.hosts.map(String) : [];
+        var grantedFlag = spItem.granted === true;
+        var hasAg = spItem.antigravity !== undefined
+          ? Boolean(spItem.antigravity)
+          : (spItem.sharedToAg !== undefined ? Boolean(spItem.sharedToAg) : (grantedFlag && hosts.indexOf("antigravity") >= 0));
+        var hasDsh = spItem.dsh !== undefined
+          ? Boolean(spItem.dsh)
+          : (grantedFlag && hosts.indexOf("dsh") >= 0);
+        return {
+          personaId: pid,
+          name: String(spItem.name || pid),
+          antigravity: hasAg,
+          dsh: hasDsh,
+          granted: spItem.granted !== undefined ? Boolean(spItem.granted) : (hasAg || hasDsh),
+          hosts: hosts,
+          note: String(spItem.note || "")
+        };
+      }),
+      workspaceDefaults: workspaceDefaults.map(function (w) {
+        return {
+          workspacePath: String(w.workspacePath || w.workspace || w.path || ""),
+          personaId: String(w.personaId || w.persona || w.defaultPersona || ""),
+          host: String(w.host || "antigravity")
+        };
+      }).filter(function (w) { return w.workspacePath.length > 0; })
+    };
+    if (sharing.personas.length === 0 && personas.length > 0) {
+      sharing.personas = personas.map(function (p) {
+        return { personaId: p.id, name: p.name, antigravity: p.sharedToAg, dsh: true, granted: true, hosts: p.sharedToAg ? ["dsh", "antigravity"] : ["dsh"], note: "" };
+      });
+    }
+
+    // Timeline
+    var rawTl = Array.isArray(s.timeline)
+      ? s.timeline
+      : (s.timeline && Array.isArray(s.timeline.items) ? s.timeline.items : (s.timeline && Array.isArray(s.timeline.entries) ? s.timeline.entries : []));
+    var tlKindMap = {
+      "core.write": "核心写入",
+      "topic.write": "专题更新",
+      "topic.archive": "专题归档",
+      "persona.write": "人设更新",
+      "soul.write": "人设更新",
+      "spark.save": "闪回新增",
+      "spark.update": "闪回修改",
+      "spark.archive": "闪回归档",
+      "spark.links": "闪回连线",
+      "conflict.resolve": "冲突处理",
+      "sharing.update": "授权变更"
+    };
+    var timeline = rawTl.map(function (it, i) {
+      var act = String(it.action || "");
+      var kind = String(it.kind || tlKindMap[act] || it.type || (act || "记忆变更"));
+      var rawTarget = it.target;
+      var targetStr = "";
+      if (rawTarget && typeof rawTarget === "object") {
+        targetStr = String(rawTarget.title || rawTarget.label || rawTarget.id || rawTarget.type || "记忆");
+      } else {
+        targetStr = String(rawTarget || it.targetLabel || it.title || "记忆");
+      }
+      var hostStr = String(it.host || "Antigravity 端");
+      if (hostStr === "antigravity") hostStr = "Antigravity 端";
+      if (hostStr === "dsh") hostStr = "DSH 端";
+      return {
+        id: String(it.id || ("tl-" + i)),
+        time: fmtTime(it.time || it.at || it.createdAt || it.timestamp || ""),
+        host: hostStr,
+        kind: kind,
+        target: targetStr,
+        detail: String(it.detail || it.summary || ""),
+        status: it.undone || it.undoneAt ? "已撤销" : String(it.status || "已生效")
+      };
+    });
+
+    // Diagnostics
+    var rawDiag = s.diagnostics && typeof s.diagnostics === "object" ? s.diagnostics : {};
+    var neverRaw = Array.isArray(rawDiag.neverDelivered) ? rawDiag.neverDelivered : [];
+    var lowRaw = Array.isArray(rawDiag.lowUse) ? rawDiag.lowUse : (Array.isArray(rawDiag.highDeliveryLowUsage) ? rawDiag.highDeliveryLowUsage : []);
+    var roundsRaw = Array.isArray(rawDiag.recentRounds) ? rawDiag.recentRounds : (Array.isArray(rawDiag.deliveries) ? rawDiag.deliveries : []);
+    var diagnostics = {
+      days: Number(rawDiag.days || 7),
+      totalRounds: Number(rawDiag.totalRounds || 0),
+      deliveredRounds: Number(rawDiag.deliveredRounds || 0),
+      keywordFallbackRounds: Number(rawDiag.keywordFallbackRounds || 0),
+      unconfirmedRounds: Number(rawDiag.unconfirmedRounds || 0),
+      semantic: rawDiag.semantic && typeof rawDiag.semantic === "object" ? rawDiag.semantic : null,
+      semanticStatus: typeof rawDiag.semanticStatus === "string" ? rawDiag.semanticStatus : "",
+      neverDelivered: neverRaw.map(function (x, i) {
+        if (typeof x === "string") {
+          var matched = sparkById[x];
+          return { id: x, title: matched ? matched.title : x, tag: "尚未触发", reason: "尚未在对话中被触发过" };
+        }
+        return {
+          id: String(x.id || x.sparkId || ("nv-" + i)),
+          title: String(x.title || x.id || "闪回卡片"),
+          tag: String(x.tag || "尚未触发"),
+          reason: String(x.reason || "尚未在对话中被触发过")
+        };
+      }),
+      lowUse: lowRaw.map(function (x, i) {
+        return {
+          id: String(x.id || x.sparkId || ("lu-" + i)),
+          title: String(x.title || x.id || "闪回卡片"),
+          deliveries: Number(x.deliveries || x.delivered || 0),
+          reason: String(x.reason || "已多次送出，但对话中较少被采用")
+        };
+      }),
+      recentRounds: roundsRaw.map(function (r, i) {
+        var cards = [];
+        if (Array.isArray(r.cards)) {
+          cards = r.cards.map(function (c) {
+            return typeof c === "object" ? String(c.title || c.sparkId || c.id || "卡片") : String(c);
+          });
+        } else if (Array.isArray(r.deliveredIds)) {
+          cards = r.deliveredIds.map(function (cid) {
+            var spM = sparkById[String(cid)];
+            return spM ? spM.title : String(cid);
+          });
+        }
+        var hLabel = String(r.host || "Antigravity 端");
+        if (hLabel === "antigravity") hLabel = "Antigravity 端";
+        if (hLabel === "dsh") hLabel = "DSH 端";
+        var outcomeText = r.outcome
+          ? String(r.outcome)
+          : (cards.length > 0 ? "已送达" : "未命中");
+        return {
+          id: String(r.id || r.roundId || ("rd-" + i)),
+          time: fmtTime(r.time || r.at || r.timestamp || ""),
+          host: hLabel,
+          outcome: outcomeText,
+          cards: cards,
+          note: String(r.note || ""),
+          detail: typeof r.detail === "string" ? r.detail : (r.detail ? JSON.stringify(r.detail, null, 2) : "")
+        };
+      })
+    };
+
+    // Occupancy
+    var rawOcc = s.occupancy && typeof s.occupancy === "object" ? s.occupancy : {};
+    var activePersonaObj = personas.find(function (p) { return p.id === scopeId; }) || personas[0] || { id: scopeId, name: scopeId, content: "", frozen: false };
+    var pChars = typeof rawOcc.personaChars === "number"
+      ? rawOcc.personaChars
+      : (rawOcc.persona && typeof rawOcc.persona.chars === "number" ? rawOcc.persona.chars : activePersonaObj.content.length);
+    var pCap = Number(rawOcc.personaCap || (rawOcc.persona && rawOcc.persona.cap) || settings.personaCap || 4000);
+    var indexText = core.indexPreview || buildIndexPreview(topics, groups);
+    var cChars = typeof rawOcc.coreChars === "number"
+      ? rawOcc.coreChars
+      : (rawOcc.core && typeof rawOcc.core.chars === "number" ? rawOcc.core.chars : (core.content.length + indexText.length));
+    var cTarget = Number(rawOcc.coreSoftAt || rawOcc.coreTarget || (rawOcc.core && rawOcc.core.target) || settings.coreTarget || 12000);
+    var cHard = Number(rawOcc.coreHardCap || (rawOcc.core && rawOcc.core.hardCap) || settings.coreHardCap || 16000);
+
+    // Features
+    var rawFeat = s.features && typeof s.features === "object" ? s.features : {};
+    var writeMode = String(settings.writeMode || "read-only");
+    var features = {
+      sparks: rawFeat.sparks !== undefined ? Boolean(rawFeat.sparks) : (settings.l2Enabled !== false),
+      curation: rawFeat.curation !== undefined ? Boolean(rawFeat.curation) : true,
+      forgetting: rawFeat.forgetting !== undefined ? Boolean(rawFeat.forgetting) : true,
+      semantic: rawFeat.semantic !== undefined ? Boolean(rawFeat.semantic) : Boolean(diagnostics.semantic && diagnostics.semantic.ready),
+      tools: rawFeat.tools !== undefined ? Boolean(rawFeat.tools) : true,
+      partitionWrite: rawFeat.partitionWrite !== undefined ? Boolean(rawFeat.partitionWrite) : (writeMode === "controlled")
+    };
+
+    return {
+      ok: true,
+      host: String(s.host || "antigravity"),
+      needsInit: Boolean(s.needsInit),
+      upgradeRequired: Boolean(s.upgradeRequired),
+      libraryKind: String(s.libraryKind || ""),
+      dataRoot: String(s.dataRoot || settings.dataRoot || ""),
+      suggestedDataRoot: String(s.suggestedDataRoot || s.dataRoot || ""),
+      configPath: String(s.configPath || ""),
+      libraryId: String(s.libraryId || ""),
+      scopeId: scopeId,
+      settings: {
+        dataRoot: String(settings.dataRoot || s.dataRoot || ""),
+        writeMode: writeMode,
+        toolMode: String(settings.toolMode || "standard"),
+        l2Enabled: settings.l2Enabled !== false,
+        defaultPersona: String(settings.defaultPersona || scopeId)
+      },
+      features: features,
+      occupancy: {
+        personaChars: pChars,
+        personaCap: Math.max(1, pCap),
+        coreChars: cChars,
+        coreTarget: Math.max(1, cTarget),
+        coreHardCap: Math.max(1, cHard)
+      },
+      personas: personas,
+      core: core,
+      groups: groups,
+      topics: topics,
+      sparks: sparks,
+      sparkClusters: sparkClusters,
+      archivedSparks: archivedSparks,
+      conflicts: conflicts,
+      sharing: sharing,
+      timeline: timeline,
+      diagnostics: diagnostics
+    };
+  }
+
+  function buildIndexPreview(topics, groups) {
+    var active = (topics || []).filter(function (t) { return !t.archived; });
+    var lines = [];
+    for (var i = 0; i < active.length; i++) {
+      if (!active[i].group) {
+        lines.push("- " + active[i].title + "（独立专题）：" + (active[i].summary || "暂无简介"));
+      }
+    }
+    for (var j = 0; j < (groups || []).length; j++) {
+      var g = groups[j];
+      var count = active.filter(function (t) { return t.group === g.key; }).length;
+      if (count > 0) {
+        lines.push("- [分组] " + g.title + "（收纳 " + count + " 篇）：" + (g.summary || "暂无简介"));
+      }
+    }
+    return lines.length > 0 ? lines.join("\n") : "当前还没有已启用的专题记忆。";
+  }
+
+  function adoptSnapshot(raw) {
+    var snap = normalizeSnapshot(raw);
+    state.snapshot = snap;
+    state.loading = false;
+    state.bootError = "";
+    hasSnapshot = true;
+
+    if (snap.needsInit && !state.initForm.dataRoot) {
+      state.initForm.dataRoot = snap.suggestedDataRoot || snap.dataRoot || "";
+    }
+    if (snap.upgradeRequired && !state.upgradeTarget) {
+      state.upgradeTarget = snap.dataRoot ? (snap.dataRoot.replace(/[\\/]+$/, "") + "-v07") : "";
+    }
+
+    if (!state.selectedPersonaId || !snap.personas.some(function (p) { return p.id === state.selectedPersonaId; })) {
+      state.selectedPersonaId = snap.scopeId || (snap.personas[0] && snap.personas[0].id) || "";
+    }
+    state.personaDraftId = "";
+    state.coreDraftScope = "";
+    state.topicEditKey = "";
+    state.topicEditDraft = null;
+    state.sparkEditId = "";
+    state.sparkEditDraft = null;
+
+    state.settingsForm = {
+      dataRoot: snap.settings.dataRoot,
+      writeMode: snap.settings.writeMode === "controlled" ? "controlled" : "read-only",
+      toolMode: snap.settings.toolMode || "standard",
+      l2Enabled: Boolean(snap.settings.l2Enabled),
+      defaultPersona: snap.settings.defaultPersona || snap.scopeId
+    };
+
+    if (!state.newWsPersona) {
+      state.newWsPersona = snap.settings.defaultPersona || snap.scopeId || (snap.personas[0] && snap.personas[0].id) || "";
+    }
+    render();
+  }
+
+  /* ==================== Async RPC Runner ==================== */
+  async function runAction(busyLabel, fn) {
+    if (state.busy) return;
+    state.busy = true;
+    state.busyText = busyLabel || "处理中…";
+    render();
+    try {
+      await fn();
+    } catch (err) {
+      addToast(humanizeError(err), "err");
+    } finally {
+      state.busy = false;
+      state.busyText = "";
+      render();
+    }
+  }
+
+  async function refreshSnapshot(scopeOverride) {
+    var targetScope = scopeOverride !== undefined ? scopeOverride : (state.snapshot ? state.snapshot.scopeId : undefined);
+    var res = await rpc("getSnapshot", targetScope ? { scopeId: targetScope } : {});
+    adoptSnapshot(res.snapshot || res);
+  }
+
+  function applyMutateResult(res, successMsg) {
+    if (res && res.snapshot) {
+      adoptSnapshot(res.snapshot);
+      if (successMsg) addToast(successMsg, "ok");
+      return Promise.resolve();
+    }
+    return refreshSnapshot().then(function () {
+      if (successMsg) addToast(successMsg, "ok");
+    });
+  }
+
+  /* ==================== Helpers for Views ==================== */
+  function pendingConflicts() {
+    var snap = state.snapshot;
+    if (!snap) return [];
+    return snap.conflicts.filter(function (c) { return c.status !== "resolved"; });
+  }
+
+  function isWriteEnabled() {
+    var snap = state.snapshot;
+    return Boolean(snap && snap.settings && snap.settings.writeMode === "controlled");
+  }
+
+  function canManageLibrary() {
+    var snap = state.snapshot;
+    return Boolean(snap && !snap.needsInit && !snap.upgradeRequired);
+  }
+
+  function groupTitleOf(key) {
+    if (!key) return "独立专题";
+    var g = state.snapshot.groups.find(function (x) { return x.key === key; });
+    return g ? g.title : key;
+  }
+
+  function renderPager(total, curPage, pageSize, onChange) {
+    var totalPages = Math.max(1, Math.ceil(total / pageSize));
+    var safe = Math.min(Math.max(1, curPage), totalPages);
+    if (total <= pageSize) {
+      return el("div", { className: "si-pager" }, el("small", {}, "共 " + total + " 条"));
+    }
+    var nums = [];
+    for (var i = 1; i <= totalPages; i++) {
+      if (i === 1 || i === totalPages || Math.abs(i - safe) <= 1) nums.push(i);
+      else if (nums[nums.length - 1] !== "…") nums.push("…");
+    }
+    return el("div", { className: "si-pager" },
+      el("small", {}, "共 " + total + " 条 · 第 " + safe + " / " + totalPages + " 页"),
+      el("div", { className: "si-pager-btns" },
+        btn("上一页", function () { if (safe > 1) onChange(safe - 1); }, "si-btn sm", { disabled: safe <= 1 }),
+        nums.map(function (n) {
+          if (n === "…") return el("small", { style: { padding: "0 4px" } }, "…");
+          return btn(String(n), function () { onChange(n); }, "si-btn sm" + (n === safe ? " primary" : ""));
+        }),
+        btn("下一页", function () { if (safe < totalPages) onChange(safe + 1); }, "si-btn sm", { disabled: safe >= totalPages })
+      )
+    );
+  }
+
+  /* ==================== Gate Views: Init & 0.6 Upgrade ==================== */
+  function renderInitGate(snap) {
+    var f = state.initForm;
+    return el("div", { className: "si-gate-wrap" },
+      el("div", { className: "si-gate-card" },
+        el("div", { className: "si-row" },
+          shioriLogoSvg(),
+          el("div", {},
+            el("h2", {}, "欢迎使用 Shiori 0.7"),
+            el("small", {}, "首次在 Antigravity 启用本地记忆库，完成以下基础设置即可开始使用")
+          )
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "记忆库目录路径"),
+          el("input", {
+            type: "text",
+            value: f.dataRoot,
+            placeholder: "请输入本地记忆库目录路径",
+            onInput: function (e) { f.dataRoot = e.target.value; }
+          }),
+          el("small", {}, "所有记忆均保存在你本机目录，支持与 DSH 桌面端共享同一份 0.7 记忆库。")
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "初始人设卡名称"),
+          el("input", {
+            type: "text",
+            value: f.defaultPersona,
+            placeholder: "例如：amber",
+            onInput: function (e) { f.defaultPersona = e.target.value; }
+          })
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "写入模式"),
+          el("select", {
+            value: f.writeMode,
+            onChange: function (e) { f.writeMode = e.target.value; render(); }
+          },
+            el("option", { value: "controlled", selected: f.writeMode === "controlled" }, "受控双向写入（推荐，允许在 Antigravity 写入与沉淀记忆）"),
+            el("option", { value: "read-only", selected: f.writeMode === "read-only" }, "仅只读模式（仅读取与召回记忆，不修改本地库）")
+          )
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "绑定当前工作区路径（可选）"),
+          el("input", {
+            type: "text",
+            value: f.workspacePath,
+            placeholder: "留空则使用全局默认人设，填写后自动为该目录绑定初始人设",
+            onInput: function (e) { f.workspacePath = e.target.value; }
+          })
+        ),
+        el("label", { className: "si-check-row" },
+          el("input", {
+            type: "checkbox",
+            checked: f.l2Enabled,
+            onChange: function (e) { f.l2Enabled = e.target.checked; }
+          }),
+          "启用闪回记忆卡片与图谱召回"
+        ),
+        el("div", { className: "si-between", style: { marginTop: "4px" } },
+          el("small", {}, snap.configPath ? "配置将保存到：" + snap.configPath : "可随时在「设置」中调整"),
+          btn(state.busy ? "正在初始化…" : "初始化并启用 Shiori", function () {
+            var root = String(f.dataRoot || "").trim();
+            var persona = String(f.defaultPersona || "amber").trim() || "amber";
+            if (!root) { addToast("请填写记忆库目录路径", "warn"); return; }
+            var payload = {
+              dataRoot: root,
+              defaultPersona: persona,
+              writeMode: f.writeMode,
+              toolMode: f.toolMode || "standard",
+              l2Enabled: Boolean(f.l2Enabled)
+            };
+            var ws = String(f.workspacePath || "").trim();
+            if (ws) payload.workspacePaths = [ws];
+            runAction("正在初始化记忆库…", async function () {
+              var res = await rpc("initLibrary", payload);
+              await applyMutateResult(res, "Shiori 0.7 记忆库初始化完成");
+            });
+          }, "si-btn primary", { disabled: state.busy })
+        )
+      )
+    );
+  }
+
+  function renderUpgradeGate(snap) {
+    return el("div", { className: "si-gate-wrap" },
+      el("div", { className: "si-gate-card" },
+        el("div", { className: "si-row" },
+          shioriLogoSvg(),
+          el("div", {},
+            el("h2", {}, "检测到 0.6 旧版记忆库"),
+            el("small", {}, "为保护原始数据安全，Shiori 0.7 不会原地改写旧版目录")
+          )
+        ),
+        el("div", { className: "si-banner warn" },
+          el("span", {}, "原 0.6 记忆库（" + (snap.dataRoot || "未指定") + "）将保持原样、绝不修改。系统会完整复制到下方独立新目录并完成 0.7 格式升级。")
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "原 0.6 记忆库目录（只读保护）"),
+          el("input", { type: "text", value: snap.dataRoot, readOnly: true, className: "mono" })
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "新的 0.7 记忆库目标目录"),
+          el("input", {
+            type: "text",
+            value: state.upgradeTarget,
+            className: "mono",
+            placeholder: "请输入独立的新目录路径",
+            onInput: function (e) { state.upgradeTarget = e.target.value; }
+          })
+        ),
+        el("div", { className: "si-between" },
+          el("small", {}, "复制升级完成后即可立即启用 0.7 全部功能"),
+          btn(state.busy ? "正在复制并升级…" : "复制到独立 0.7 新库并升级", function () {
+            var target = String(state.upgradeTarget || "").trim();
+            if (!target) { addToast("请填写新的 0.7 目标目录", "warn"); return; }
+            if (target === snap.dataRoot) { addToast("目标目录不能与原 0.6 目录相同，请使用独立新目录", "warn"); return; }
+            runAction("正在复制升级到 0.7 新库…", async function () {
+              var res = await rpc("upgradeCopy", { sourceRoot: snap.dataRoot, targetRoot: target });
+              var msg = typeof res.copiedFiles === "number"
+                ? ("升级完成，已安全复制 " + res.copiedFiles + " 个文件到新库")
+                : "已复制到独立 0.7 新库并完成升级";
+              await applyMutateResult(res, msg);
+            });
+          }, "si-btn primary", { disabled: state.busy })
+        )
+      )
+    );
+  }
+
+  /* ==================== Header & Navigation ==================== */
+  var NAV_ITEMS = [
+    { group: null, id: "overview", label: "概览", icon: "overview" },
+    { group: "记忆管理", id: "persona", label: "人设卡", icon: "persona" },
+    { group: "记忆管理", id: "core", label: "核心记忆", icon: "core" },
+    { group: "记忆管理", id: "topics", label: "专题记忆", icon: "topics" },
+    { group: "记忆管理", id: "sparks", label: "闪回图谱", icon: "sparks" },
+    { group: "记忆维护", id: "conflicts", label: "冲突处理", icon: "conflicts", isConflict: true },
+    { group: "记忆维护", id: "sharing", label: "共享与授权", icon: "sharing" },
+    { group: "记忆维护", id: "archived", label: "已归档", icon: "archived" },
+    { group: "活动与诊断", id: "history", label: "最近变更", icon: "history" },
+    { group: "活动与诊断", id: "diag", label: "召回诊断", icon: "diag" },
+    { group: null, id: "settings", label: "设置", icon: "settings" }
+  ];
+
+  function renderTopBar(snap) {
+    var personas = snap ? snap.personas : [];
+    var hasGate = snap && (snap.needsInit || snap.upgradeRequired);
+    return el("header", { className: "si-head" },
+      !hasGate && snap ? btn(icon("menu", 16), function () {
+        state.drawerOpen = !state.drawerOpen;
+        render();
+      }, "si-btn icon-only ghost si-mobile-menu-btn", { title: "展开/收起导航" }) : null,
+      el("button", {
+        type: "button",
+        className: "si-brand",
+        title: "回到概览",
+        onClick: function () { state.page = "overview"; state.drawerOpen = false; render(); }
+      }, shioriLogoSvg(), "Shiori"),
+      el("span", { className: "si-ver" }, "0.7"),
+      pill("Antigravity 端", "gold"),
+      el("span", { className: "si-space" }),
+      !hasGate && snap && personas.length > 0 ? el("select", {
+        className: "si-head-select",
+        title: "切换当前查看的人设卡",
+        value: snap.scopeId,
+        disabled: state.busy,
+        onChange: function (e) {
+          var nextScope = e.target.value;
+          runAction("正在切换人设…", async function () {
+            await refreshSnapshot(nextScope);
+            state.selectedPersonaId = nextScope;
+            addToast("已切换到人设「" + nextScope + "」", "ok");
+          });
+        }
+      }, personas.map(function (p) {
+        return el("option", { value: p.id, selected: p.id === snap.scopeId }, "人设：" + p.name);
+      })) : null,
+      btn([icon("refresh", 14)], function () {
+        runAction("正在刷新…", async function () {
+          await refreshSnapshot();
+          addToast("已同步最新状态", "ok");
+        });
+      }, "si-btn sm icon-only", { title: "刷新数据", disabled: state.busy }),
+      btn([icon(state.theme === "dark" ? "sun" : "moon", 14), state.theme === "dark" ? "切到浅色" : "切到深色"], function () {
+        userThemeLocked = true;
+        applyTheme(state.theme === "dark" ? "light" : "dark");
+        render();
+      }, "si-btn sm", { title: "切换面板深浅主题（独立于宿主主题）" })
+    );
+  }
+
+  function renderMobileTabs(snap) {
+    var cfCount = pendingConflicts().length;
+    return el("div", { className: "si-mobile-tabs", role: "tablist", "aria-label": "页面切换" },
+      NAV_ITEMS.map(function (it) {
+        var active = state.page === it.id;
+        return el("button", {
+          type: "button",
+          className: "si-mobile-tab" + (active ? " active" : ""),
+          onClick: function () { state.page = it.id; state.drawerOpen = false; render(); }
+        },
+          icon(it.icon, 13),
+          it.label,
+          it.isConflict && cfCount > 0 ? el("span", { className: "si-nav-badge" }, String(cfCount)) : null
+        );
+      })
+    );
+  }
+
+  function renderSidebar(snap) {
+    var cfCount = pendingConflicts().length;
+    var occ = snap.occupancy;
+    var pct = Math.min(100, (occ.coreChars / occ.coreHardCap) * 100);
+    var nodes = [];
+    var lastGroup = null;
+    for (var i = 0; i < NAV_ITEMS.length; i++) {
+      var it = NAV_ITEMS[i];
+      if (it.group && it.group !== lastGroup) {
+        nodes.push(el("span", { className: "si-nav-group-label" }, it.group));
+        lastGroup = it.group;
+      }
+      (function (item) {
+        var active = state.page === item.id;
+        nodes.push(el("button", {
+          type: "button",
+          className: "si-nav-btn" + (active ? " active" : ""),
+          title: item.label,
+          onClick: function () { state.page = item.id; state.drawerOpen = false; render(); }
+        },
+          icon(item.icon, 15),
+          el("span", { className: "nav-label" }, item.label),
+          item.isConflict && cfCount > 0 ? el("span", { className: "si-nav-badge" }, String(cfCount)) : null
+        ));
+      })(it);
+    }
+    nodes.push(el("div", { className: "si-usage" },
+      el("div", { className: "si-between" }, el("span", {}, "核心占用"), el("span", {}, pct.toFixed(1) + "%")),
+      el("div", { className: "si-meter" }, el("i", { style: { width: pct + "%" } })),
+      el("div", {}, occ.coreChars.toLocaleString() + " / " + occ.coreHardCap.toLocaleString() + " 字")
+    ));
+    nodes.push(el("button", {
+      type: "button",
+      className: "si-fold-btn",
+      title: state.compactNav ? "展开侧边栏" : "收起侧边栏",
+      onClick: function () { state.compactNav = !state.compactNav; render(); }
+    }, icon("fold", 15)));
+    return el("nav", { className: "si-nav", "aria-label": "面板导航" }, nodes);
+  }
+
+  /* ==================== View 1: 概览 ==================== */
+  function renderOverview(snap) {
+    var activePersona = snap.personas.find(function (p) { return p.id === snap.scopeId; }) || snap.personas[0] || { id: snap.scopeId, name: snap.scopeId, frozen: false };
+    var occ = snap.occupancy;
+    var pPct = Math.min(100, (occ.personaChars / occ.personaCap) * 100);
+    var cPct = Math.min(100, (occ.coreChars / occ.coreHardCap) * 100);
+    var targetPct = Math.min(100, (occ.coreTarget / occ.coreHardCap) * 100);
+    var activeTopics = snap.topics.filter(function (t) { return !t.archived; });
+    var cfCount = pendingConflicts().length;
+
+    var featureDefs = [
+      ["sparks", "闪回记忆"],
+      ["curation", "候选整理"],
+      ["forgetting", "遗忘归档"],
+      ["semantic", "语义召回"],
+      ["tools", "记忆工具"],
+      ["partitionWrite", "分区写入"]
+    ];
+    var enabledCount = featureDefs.filter(function (f) { return Boolean(snap.features[f[0]]); }).length;
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "概览"),
+        el("div", { className: "si-row" },
+          pill(isWriteEnabled() ? "受控双向写入" : "仅只读模式", isWriteEnabled() ? "good" : "gold"),
+          cfCount > 0 ? btn("待处理冲突 " + cfCount + " 条", function () { state.page = "conflicts"; render(); }, "si-btn danger sm") : null
+        )
+      ),
+      el("div", { className: "si-ribbon" },
+        el("small", { style: { color: "#ffe6b0" } }, "当前激活人设"),
+        el("strong", {}, activePersona.name),
+        el("i"), el("i"), el("i")
+      ),
+      el("div", { className: "si-paper" },
+        el("div", { className: "si-between" }, el("h3", {}, "记忆水位"), el("small", {}, "按字符统计")),
+        el("div", { className: "si-gauges" },
+          el("div", { className: "si-gauge" },
+            el("div", { className: "si-between" },
+              el("span", { className: "si-row" },
+                el("strong", {}, "人设卡"),
+                pill(activePersona.frozen ? "待处理冲突" : "正常", activePersona.frozen ? "danger" : "good")
+              ),
+              el("span", {}, occ.personaChars.toLocaleString() + " / " + occ.personaCap.toLocaleString() + " ", el("strong", {}, pPct.toFixed(1) + "%"))
+            ),
+            el("div", { className: "si-meter" }, el("i", { style: { width: pPct + "%" } })),
+            el("div", { className: "si-between" },
+              el("small", {}, "独立容量 · 不占用核心记忆"),
+              btn("查看人设 ›", function () { state.page = "persona"; render(); }, "si-btn link")
+            )
+          ),
+          el("div", { className: "si-gauge" },
+            el("div", { className: "si-between" },
+              el("span", { className: "si-row" }, el("strong", {}, "核心记忆"), pill(cPct > 90 ? "接近上限" : "正常", cPct > 90 ? "gold" : "good")),
+              el("span", {}, occ.coreChars.toLocaleString() + " / " + occ.coreHardCap.toLocaleString() + " ", el("strong", {}, cPct.toFixed(1) + "%"))
+            ),
+            el("div", { className: "si-meter" },
+              el("i", { style: { width: cPct + "%" } }),
+              el("em", { style: { left: targetPct + "%" }, title: "软水位 " + occ.coreTarget })
+            ),
+            el("div", { className: "si-between" },
+              el("small", {}, "含专题目录 · 建议软水位 " + occ.coreTarget.toLocaleString()),
+              btn("查看核心 ›", function () { state.page = "core"; render(); }, "si-btn link")
+            )
+          )
+        )
+      ),
+      el("div", { className: "si-paper" },
+        el("div", { className: "si-between" },
+          el("span", { className: "si-row" }, el("h3", {}, "功能状态"), el("small", {}, "已开启 " + enabledCount + " / " + featureDefs.length)),
+          btn("前往设置 ›", function () { state.page = "settings"; render(); }, "si-btn link")
+        ),
+        el("div", { className: "si-features" }, featureDefs.map(function (f) {
+          var on = Boolean(snap.features[f[0]]);
+          return el("button", {
+            type: "button",
+            className: "si-feature" + (on ? " on" : ""),
+            onClick: function () { state.page = "settings"; render(); }
+          }, el("span", {}, f[1]), el("small", { style: { color: "inherit" } }, on ? "开启" : "关闭"));
+        }))
+      ),
+      el("div", { className: "si-shortcuts" },
+        el("button", {
+          type: "button",
+          className: "si-jump",
+          onClick: function () { state.page = "sparks"; render(); }
+        },
+          el("span", { style: { color: "#c37908", display: "inline-flex" } }, icon("sparks", 19)),
+          el("div", { className: "cap" },
+            el("strong", {}, "闪回图谱"),
+            el("small", {}, activePersona.name + " · " + snap.sparks.length + " 张活跃卡片")
+          ),
+          svgEl("svg", { width: "54", height: "30", viewBox: "0 0 60 34", "aria-hidden": "true" },
+            svgEl("line", { x1: "10", y1: "11", x2: "30", y2: "17", stroke: "#d97373", "stroke-width": "1.5" }),
+            svgEl("line", { x1: "30", y1: "17", x2: "48", y2: "9", stroke: "#8b6ce8", "stroke-width": "1.5" }),
+            svgEl("line", { x1: "30", y1: "17", x2: "50", y2: "26", stroke: "#3b82f6", "stroke-width": "1.5" }),
+            svgEl("circle", { cx: "10", cy: "11", r: "4", fill: "#3b82f6" }),
+            svgEl("circle", { cx: "30", cy: "17", r: "5.5", fill: "#d94853" }),
+            svgEl("circle", { cx: "48", cy: "9", r: "4", fill: "#8b6ce8" })
+          ),
+          el("span", { style: { fontSize: "18px", color: "var(--dim)" } }, "›")
+        ),
+        el("button", {
+          type: "button",
+          className: "si-jump",
+          onClick: function () { state.page = "topics"; render(); }
+        },
+          el("span", { style: { color: "var(--accent)", display: "inline-flex" } }, icon("topics", 19)),
+          el("div", { className: "cap" },
+            el("strong", {}, "专题记忆"),
+            el("small", {}, "活跃 " + activeTopics.length + " 篇 · " + snap.groups.length + " 个分组")
+          ),
+          el("span", { style: { fontSize: "18px", color: "var(--dim)" } }, "›")
+        )
+      )
+    );
+  }
+
+  /* ==================== View 2: 人设卡 ==================== */
+  function renderPersonaView(snap) {
+    var list = snap.personas;
+    var selected = list.find(function (p) { return p.id === state.selectedPersonaId; }) || list[0] || null;
+    if (selected && state.selectedPersonaId !== selected.id) state.selectedPersonaId = selected.id;
+    if (selected && state.personaDraftId !== selected.id) {
+      state.personaDraftId = selected.id;
+      state.personaDraft = selected.content;
+    }
+    var canWrite = canManageLibrary();
+    var canEdit = selected && canWrite && !selected.frozen && !state.busy;
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "人设卡"),
+        btn([icon("plus", 14), "新建人设卡"], function () {
+          state.showNewPersona = !state.showNewPersona;
+          render();
+        }, "si-btn primary", { disabled: !canWrite || state.busy })
+      ),
+      el("div", { className: "si-banner warn" },
+        el("span", {}, "提示：在 Antigravity 端，已有对话不会中途换卡；新建或更改默认人设后，会在新开对话时生效。")
+      ),
+      state.showNewPersona ? el("div", { className: "si-paper" },
+        el("h3", {}, "新建人设卡"),
+        el("div", { className: "si-field" },
+          el("label", {}, "人设卡标识（英文字母、数字或短横线，例如 assistant-work）"),
+          el("input", {
+            type: "text",
+            value: state.newPersonaId,
+            placeholder: "请输入新的人设卡名称",
+            onInput: function (e) { state.newPersonaId = e.target.value; }
+          })
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "初始人设正文"),
+          el("textarea", {
+            rows: 5,
+            value: state.newPersonaBody,
+            placeholder: "描述语气、协作风格与偏好…",
+            onInput: function (e) { state.newPersonaBody = e.target.value; }
+          })
+        ),
+        el("div", { className: "si-row" },
+          btn("创建人设卡", function () {
+            var pid = String(state.newPersonaId || "").trim();
+            if (!pid) { addToast("请输入人设卡名称", "warn"); return; }
+            var bodyText = String(state.newPersonaBody || "").trim() || ("# " + pid + "\n\n这里记录 " + pid + " 的性格设定、表达风格与长期约定。\n");
+            runAction("正在创建人设卡…", async function () {
+              var res = await rpc("createPersona", { personaId: pid, content: bodyText });
+              state.showNewPersona = false;
+              state.newPersonaId = "";
+              state.newPersonaBody = "";
+              state.selectedPersonaId = pid;
+              await applyMutateResult(res, "已创建人设卡「" + pid + "」");
+            });
+          }, "si-btn primary", { disabled: state.busy }),
+          btn("取消", function () { state.showNewPersona = false; render(); }, "si-btn")
+        )
+      ) : null,
+      el("div", { className: "si-decks" },
+        el("div", { className: "si-paper" },
+          el("h3", {}, "全部人设卡（" + list.length + "）"),
+          list.length === 0 ? el("small", {}, "暂无人设卡") : el("div", { className: "si-deck-list" }, list.map(function (item) {
+            var marks = [];
+            if (item.id === snap.scopeId) marks.push("当前查看");
+            if (item.id === snap.settings.defaultPersona) marks.push("默认");
+            if (item.frozen) marks.push("待解冲突");
+            var initial = String(item.name || "?").slice(0, 1).toUpperCase();
+            return el("button", {
+              type: "button",
+              className: "si-deck-btn" + (selected && selected.id === item.id ? " selected" : ""),
+              onClick: function () {
+                state.selectedPersonaId = item.id;
+                state.personaDraftId = item.id;
+                state.personaDraft = item.content;
+                render();
+              }
+            },
+              el("span", { className: "si-initial" }, initial),
+              el("div", { style: { flex: "1", minWidth: "0" } },
+                el("div", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.name),
+                marks.length ? el("small", {}, marks.join(" · ")) : null
+              )
+            );
+          }))
+        ),
+        selected ? el("div", { className: "si-paper" },
+          el("div", { className: "si-between" },
+            el("h3", {}, "人设正文 · " + selected.name),
+            el("div", { className: "si-row" },
+              selected.id !== snap.scopeId ? btn("切换到此人设查看", function () {
+                runAction("正在切换人设…", async function () {
+                  await refreshSnapshot(selected.id);
+                  addToast("已切换到「" + selected.name + "」", "ok");
+                });
+              }, "si-btn sm", { disabled: state.busy }) : pill("当前视图", "good"),
+              el("small", {}, String(state.personaDraft.length) + " / " + snap.occupancy.personaCap.toLocaleString() + " 字")
+            )
+          ),
+          selected.frozen ? el("div", { className: "si-banner danger" },
+            el("span", {}, "这张人设卡存在未处理的双端修改冲突，当前已临时锁定，避免互相覆盖。"),
+            btn("去处理冲突", function () { state.page = "conflicts"; render(); }, "si-btn primary sm")
+          ) : null,
+          el("textarea", {
+            className: "si-editor si-editor-tall",
+            value: state.personaDraft,
+            readOnly: !canEdit,
+            onInput: function (e) { state.personaDraft = e.target.value; }
+          }),
+          el("div", { className: "si-between" },
+            el("div", { className: "si-row" },
+              btn("保存修改", function () {
+                runAction("正在保存人设卡…", async function () {
+                  var payload = { personaId: selected.id, content: state.personaDraft };
+                  if (selected.revision !== null && selected.revision !== undefined) payload.expectedRevision = selected.revision;
+                  var res = await rpc("savePersona", payload);
+                  await applyMutateResult(res, "人设卡「" + selected.name + "」已保存");
+                });
+              }, "si-btn primary", { disabled: !canEdit }),
+              btn("还原", function () {
+                state.personaDraft = selected.content;
+                render();
+                addToast("已还原为上次保存的内容", "ok");
+              }, "si-btn", { disabled: !canEdit })
+            ),
+            el("small", {}, "独立计算容量，不占用核心记忆水位")
+          )
+        ) : el("div", { className: "si-paper" }, el("small", {}, "请先新建一张人设卡"))
+      )
+    );
+  }
+
+  /* ==================== View 3: 核心记忆 ==================== */
+  function renderCoreView(snap) {
+    if (state.coreDraftScope !== snap.scopeId) {
+      state.coreDraftScope = snap.scopeId;
+      state.coreDraft = snap.core.content;
+    }
+    var indexText = snap.core.indexPreview || buildIndexPreview(snap.topics, snap.groups);
+    var totalChars = state.coreDraft.length + indexText.length;
+    var canWrite = canManageLibrary() && !state.busy;
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "核心记忆 · " + snap.scopeId),
+        el("small", {}, "正文与专题目录合计 " + totalChars.toLocaleString() + " / " + snap.occupancy.coreHardCap.toLocaleString() + " 字")
+      ),
+      el("div", { className: "si-seg" },
+        btn("核心正文", function () { state.coreTab = "edit"; render(); }, "si-seg-btn" + (state.coreTab === "edit" ? " on" : "")),
+        btn("专题目录预览（自动生成）", function () { state.coreTab = "index"; render(); }, "si-seg-btn" + (state.coreTab === "index" ? " on" : ""))
+      ),
+      state.coreTab === "edit"
+        ? el("div", { className: "si-paper" },
+            el("div", { className: "si-between" },
+              el("h3", {}, "核心正文"),
+              el("small", {}, "正文 " + state.coreDraft.length.toLocaleString() + " 字")
+            ),
+            el("textarea", {
+              className: "si-editor si-editor-tall",
+              value: state.coreDraft,
+              readOnly: !canWrite,
+              onInput: function (e) { state.coreDraft = e.target.value; }
+            }),
+            el("div", { className: "si-between" },
+              el("div", { className: "si-row" },
+                btn("保存修改", function () {
+                  runAction("正在保存核心记忆…", async function () {
+                    var payload = { scopeId: snap.scopeId, content: state.coreDraft };
+                    if (snap.core.revision !== null && snap.core.revision !== undefined) payload.expectedRevision = snap.core.revision;
+                    var res = await rpc("saveCore", payload);
+                    await applyMutateResult(res, "核心记忆已保存");
+                  });
+                }, "si-btn primary", { disabled: !canWrite }),
+                btn("还原", function () {
+                  state.coreDraft = snap.core.content;
+                  render();
+                  addToast("已还原核心记忆内容", "ok");
+                }, "si-btn", { disabled: !canWrite })
+              ),
+              el("small", {}, "每次对话自动载入的核心事实与偏好")
+            )
+          )
+        : el("div", { className: "si-paper" },
+            el("div", { className: "si-between" },
+              el("h3", {}, "专题目录预览（只读）"),
+              el("small", {}, "根据活跃专题与分组自动生成，无需手动编辑")
+            ),
+            el("pre", { className: "si-pre" }, indexText)
+          )
+    );
+  }
+
+  /* ==================== View 4: 专题记忆 ==================== */
+  function renderTopicsView(snap) {
+    var activeTopics = snap.topics.filter(function (t) { return !t.archived; });
+    var q = String(state.topicSearch || "").trim().toLowerCase();
+    var filtered = activeTopics.filter(function (t) {
+      var gOk = state.topicGroupFilter === "all"
+        ? true
+        : (state.topicGroupFilter === "ungrouped" ? !t.group : t.group === state.topicGroupFilter);
+      if (!gOk) return false;
+      if (!q) return true;
+      return (t.title + " " + t.summary + " " + t.content).toLowerCase().indexOf(q) >= 0;
+    });
+    var selected = filtered.find(function (t) { return t.key === state.selectedTopicKey; }) || filtered[0] || null;
+    if (selected && state.selectedTopicKey !== selected.key) state.selectedTopicKey = selected.key;
+    if (selected && state.topicEditKey !== selected.key) {
+      state.topicEditKey = selected.key;
+      state.topicEditDraft = {
+        title: selected.title,
+        summary: selected.summary,
+        group: selected.group || "",
+        visibility: selected.visibility || "private",
+        content: selected.content
+      };
+    }
+    var canWrite = canManageLibrary() && !state.busy;
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("div", { className: "si-row" }, el("h2", {}, "专题记忆"), el("small", {}, "活跃 " + activeTopics.length + " 篇")),
+        el("div", { className: "si-row" },
+          btn("新建分组", function () { state.showNewGroup = !state.showNewGroup; state.showNewTopic = false; render(); }, "si-btn sm", { disabled: !canWrite }),
+          btn([icon("plus", 14), "新建专题"], function () { state.showNewTopic = !state.showNewTopic; state.showNewGroup = false; render(); }, "si-btn primary sm", { disabled: !canWrite })
+        )
+      ),
+      state.showNewGroup ? el("div", { className: "si-paper" },
+        el("h3", {}, "新建专题分组"),
+        el("div", { className: "si-row" },
+          el("div", { className: "si-field", style: { flex: "1 1 160px" } },
+            el("label", {}, "分组标识（英文或数字，如 project-notes）"),
+            el("input", { type: "text", value: state.newGroupForm.key, onInput: function (e) { state.newGroupForm.key = e.target.value; } })
+          ),
+          el("div", { className: "si-field", style: { flex: "1 1 180px" } },
+            el("label", {}, "分组显示名称"),
+            el("input", { type: "text", value: state.newGroupForm.title, onInput: function (e) { state.newGroupForm.title = e.target.value; } })
+          )
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "分组简介（可选）"),
+          el("input", { type: "text", value: state.newGroupForm.summary, onInput: function (e) { state.newGroupForm.summary = e.target.value; } })
+        ),
+        el("div", { className: "si-row" },
+          btn("创建分组", function () {
+            var gk = String(state.newGroupForm.key || "").trim();
+            var gt = String(state.newGroupForm.title || "").trim();
+            if (!gk || !gt) { addToast("请填写分组标识与名称", "warn"); return; }
+            runAction("正在创建分组…", async function () {
+              var res = await rpc("createGroup", { scopeId: snap.scopeId, key: gk, title: gt, summary: state.newGroupForm.summary || "" });
+              state.showNewGroup = false;
+              state.newGroupForm = { key: "", title: "", summary: "" };
+              await applyMutateResult(res, "已创建分组「" + gt + "」");
+            });
+          }, "si-btn primary sm", { disabled: state.busy }),
+          btn("取消", function () { state.showNewGroup = false; render(); }, "si-btn sm")
+        )
+      ) : null,
+      state.showNewTopic ? el("div", { className: "si-paper" },
+        el("h3", {}, "新建专题"),
+        el("div", { className: "si-row" },
+          el("div", { className: "si-field", style: { flex: "1 1 160px" } },
+            el("label", {}, "专题标识（英文/数字/短横线）"),
+            el("input", { type: "text", value: state.newTopicForm.key, placeholder: "如 writing-style", onInput: function (e) { state.newTopicForm.key = e.target.value; } })
+          ),
+          el("div", { className: "si-field", style: { flex: "1 1 180px" } },
+            el("label", {}, "专题标题"),
+            el("input", { type: "text", value: state.newTopicForm.title, placeholder: "简洁清晰的标题", onInput: function (e) { state.newTopicForm.title = e.target.value; } })
+          ),
+          el("div", { className: "si-field", style: { flex: "1 1 150px" } },
+            el("label", {}, "所属分组"),
+            el("select", {
+              value: state.newTopicForm.group,
+              onChange: function (e) { state.newTopicForm.group = e.target.value; }
+            },
+              el("option", { value: "", selected: !state.newTopicForm.group }, "独立专题（不分组）"),
+              snap.groups.map(function (g) {
+                return el("option", { value: g.key, selected: state.newTopicForm.group === g.key }, g.title);
+              })
+            )
+          )
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "一句话简介"),
+          el("input", { type: "text", value: state.newTopicForm.summary, placeholder: "帮助助手快速判断是否需要翻阅这篇专题", onInput: function (e) { state.newTopicForm.summary = e.target.value; } })
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "专题正文"),
+          el("textarea", { rows: 6, value: state.newTopicForm.content, onInput: function (e) { state.newTopicForm.content = e.target.value; } })
+        ),
+        el("div", { className: "si-row" },
+          btn("保存新专题", function () {
+            var tk = String(state.newTopicForm.key || "").trim();
+            var tt = String(state.newTopicForm.title || "").trim();
+            var ts = String(state.newTopicForm.summary || "").trim();
+            if (!tk || !tt || !ts) { addToast("请填写专题标识、标题与简介", "warn"); return; }
+            runAction("正在创建专题…", async function () {
+              var payload = {
+                scopeId: snap.scopeId,
+                key: tk,
+                title: tt,
+                summary: ts,
+                group: state.newTopicForm.group ? [state.newTopicForm.group] : [],
+                content: state.newTopicForm.content || ""
+              };
+              var res = await rpc("createTopic", payload);
+              state.showNewTopic = false;
+              state.newTopicForm = { key: "", title: "", summary: "", group: "", content: "" };
+              state.selectedTopicKey = tk;
+              await applyMutateResult(res, "已创建专题「" + tt + "」");
+            });
+          }, "si-btn primary sm", { disabled: state.busy }),
+          btn("取消", function () { state.showNewTopic = false; render(); }, "si-btn sm")
+        )
+      ) : null,
+      el("div", { className: "si-chips" },
+        btn("全部（" + activeTopics.length + "）", function () { state.topicGroupFilter = "all"; render(); }, "si-chip" + (state.topicGroupFilter === "all" ? " on" : "")),
+        btn("独立专题（" + activeTopics.filter(function (t) { return !t.group; }).length + "）", function () { state.topicGroupFilter = "ungrouped"; render(); }, "si-chip" + (state.topicGroupFilter === "ungrouped" ? " on" : "")),
+        snap.groups.map(function (g) {
+          var cnt = activeTopics.filter(function (t) { return t.group === g.key; }).length;
+          return btn(g.title + "（" + cnt + "）", function () { state.topicGroupFilter = g.key; render(); }, "si-chip" + (state.topicGroupFilter === g.key ? " on" : ""));
+        })
+      ),
+      el("input", {
+        type: "search",
+        value: state.topicSearch,
+        placeholder: "搜索专题标题、简介或正文…",
+        onInput: function (e) { state.topicSearch = e.target.value; render(); }
+      }),
+      el("div", { className: "si-topics-grid" },
+        el("div", { className: "si-paper", style: { padding: "10px" } },
+          filtered.length === 0
+            ? el("small", { style: { padding: "10px" } }, "该筛选条件下暂无专题")
+            : el("div", { className: "si-topic-list" }, filtered.map(function (t) {
+                return el("button", {
+                  type: "button",
+                  className: "si-topic-item" + (selected && selected.key === t.key ? " chosen" : ""),
+                  onClick: function () {
+                    state.selectedTopicKey = t.key;
+                    state.topicEditKey = t.key;
+                    state.topicEditDraft = { title: t.title, summary: t.summary, group: t.group || "", visibility: t.visibility || "private", content: t.content };
+                    render();
+                  }
+                },
+                  el("div", { className: "si-between" },
+                    el("strong", {}, t.title),
+                    pill(t.visibility === "public" ? "公开" : "私人", t.visibility === "public" ? "good" : "gold")
+                  ),
+                  el("small", {}, t.summary || "暂无简介"),
+                  el("small", { style: { color: "var(--accent)" } }, groupTitleOf(t.group))
+                );
+              }))
+        ),
+        selected && state.topicEditDraft
+          ? el("div", { className: "si-paper" },
+              el("div", { className: "si-between" },
+                el("h3", {}, "编辑专题 · " + selected.key),
+                el("small", {}, selected.updated ? "更新于 " + selected.updated : "")
+              ),
+              el("div", { className: "si-row" },
+                el("div", { className: "si-field", style: { flex: "2 1 180px" } },
+                  el("label", {}, "标题"),
+                  el("input", { type: "text", value: state.topicEditDraft.title, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.title = e.target.value; } })
+                ),
+                el("div", { className: "si-field", style: { flex: "1 1 130px" } },
+                  el("label", {}, "分组"),
+                  el("select", {
+                    value: state.topicEditDraft.group,
+                    disabled: !canWrite,
+                    onChange: function (e) { state.topicEditDraft.group = e.target.value; }
+                  },
+                    el("option", { value: "", selected: !state.topicEditDraft.group }, "独立专题"),
+                    snap.groups.map(function (g) {
+                      return el("option", { value: g.key, selected: state.topicEditDraft.group === g.key }, g.title);
+                    })
+                  )
+                ),
+                el("div", { className: "si-field", style: { flex: "1 1 110px" } },
+                  el("label", {}, "可见性"),
+                  el("select", {
+                    value: state.topicEditDraft.visibility,
+                    disabled: !canWrite,
+                    onChange: function (e) { state.topicEditDraft.visibility = e.target.value; }
+                  },
+                    el("option", { value: "private", selected: state.topicEditDraft.visibility === "private" }, "私人"),
+                    el("option", { value: "public", selected: state.topicEditDraft.visibility === "public" }, "公开")
+                  )
+                )
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "简介"),
+                el("input", { type: "text", value: state.topicEditDraft.summary, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.summary = e.target.value; } })
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "正文"),
+                el("textarea", {
+                  className: "si-editor",
+                  value: state.topicEditDraft.content,
+                  readOnly: !canWrite,
+                  onInput: function (e) { state.topicEditDraft.content = e.target.value; }
+                })
+              ),
+              el("div", { className: "si-between" },
+                el("div", { className: "si-row" },
+                  btn("保存专题", function () {
+                    var d = state.topicEditDraft;
+                    runAction("正在保存专题…", async function () {
+                      var payload = {
+                        scopeId: snap.scopeId,
+                        key: selected.key,
+                        title: d.title,
+                        summary: d.summary,
+                        group: d.group ? [d.group] : [],
+                        visibility: d.visibility,
+                        content: d.content
+                      };
+                      if (selected.revision !== null && selected.revision !== undefined) payload.expectedRevision = selected.revision;
+                      var res = await rpc("saveTopic", payload);
+                      await applyMutateResult(res, "专题「" + d.title + "」已保存");
+                    });
+                  }, "si-btn primary", { disabled: !canWrite }),
+                  btn("还原", function () {
+                    state.topicEditDraft = { title: selected.title, summary: selected.summary, group: selected.group || "", visibility: selected.visibility || "private", content: selected.content };
+                    render();
+                  }, "si-btn", { disabled: !canWrite })
+                ),
+                btn("归档此专题", function () {
+                  state.modal = {
+                    title: "确认归档专题",
+                    body: "确定将「" + selected.title + "」移入已归档吗？归档后不再占用常驻目录空间，随时可在「已归档」中恢复。",
+                    confirmLabel: "确认归档",
+                    danger: true,
+                    onConfirm: function () {
+                      state.modal = null;
+                      runAction("正在归档专题…", async function () {
+                        var res = await rpc("archiveTopic", { scopeId: snap.scopeId, key: selected.key, archive: true });
+                        await applyMutateResult(res, "已归档专题「" + selected.title + "」");
+                      });
+                    }
+                  };
+                  render();
+                }, "si-btn danger", { disabled: !canWrite })
+              )
+            )
+          : el("div", { className: "si-paper" }, el("small", {}, "在左侧选择一篇专题查看或编辑"))
+      )
+    );
+  }
+
+  /* ==================== View 5: 闪回图谱 ==================== */
+  function linkTargetId(l) {
+    return l && typeof l === "object" ? String(l.target || l.to || l.id || "") : String(l || "");
+  }
+
+  function renderSparksView(snap) {
+    var canWrite = canManageLibrary() && !state.busy;
+    var sparks = snap.sparks;
+    var clusters = snap.sparkClusters;
+    var activeCluster = state.sparkClusterId ? clusters.find(function (c) { return c.id === state.sparkClusterId; }) : null;
+    var visibleCards = activeCluster ? sparks.filter(function (s) { return s.cluster === activeCluster.id; }) : sparks;
+    var selected = sparks.find(function (s) { return s.id === state.selectedSparkId; }) || visibleCards[0] || sparks[0] || null;
+    if (selected && state.selectedSparkId !== selected.id) state.selectedSparkId = selected.id;
+    if (selected && state.sparkEditId !== selected.id) {
+      state.sparkEditId = selected.id;
+      state.sparkEditDraft = {
+        title: selected.title,
+        triggers: selected.triggers.join("、"),
+        entities: selected.entities.join("、"),
+        vitality: selected.vitality || "ephemeral",
+        content: selected.content
+      };
+    }
+
+    // Build SVG Graph
+    var svgW = 640, svgH = 380;
+    var cx = svgW / 2, cy = svgH / 2;
+    var svgChildren = [];
+
+    if (!activeCluster && clusters.length > 1) {
+      // Cluster Overview Mode
+      var cPos = {};
+      var radius = Math.min(130, 65 + clusters.length * 14);
+      for (var ci = 0; ci < clusters.length; ci++) {
+        var ang = (Math.PI * 2 * ci) / clusters.length - Math.PI / 2;
+        cPos[clusters[ci].id] = {
+          x: clusters.length === 1 ? cx : cx + Math.cos(ang) * radius,
+          y: clusters.length === 1 ? cy : cy + Math.sin(ang) * (radius * 0.78)
+        };
+      }
+      // Cross-cluster links
+      var pairCounts = {};
+      for (var si = 0; si < sparks.length; si++) {
+        var sp = sparks[si];
+        var tgts = sp.manualLinks.map(linkTargetId).concat(sp.autoLinks);
+        for (var ti = 0; ti < tgts.length; ti++) {
+          var tObj = sparks.find(function (x) { return x.id === tgts[ti]; });
+          if (!tObj || tObj.cluster === sp.cluster) continue;
+          var pk = [sp.cluster, tObj.cluster].sort().join("::");
+          pairCounts[pk] = (pairCounts[pk] || 0) + 1;
+        }
+      }
+      var pKeys = Object.keys(pairCounts);
+      for (var pi = 0; pi < pKeys.length; pi++) {
+        var parts = pKeys[pi].split("::");
+        var pA = cPos[parts[0]], pB = cPos[parts[1]];
+        if (!pA || !pB) continue;
+        svgChildren.push(svgEl("line", { x1: pA.x, y1: pA.y, x2: pB.x, y2: pB.y, stroke: "var(--line)", "stroke-width": "2", "stroke-dasharray": "5 4" }));
+      }
+      for (var cj = 0; cj < clusters.length; cj++) {
+        (function (cl) {
+          var pos = cPos[cl.id];
+          var cnt = sparks.filter(function (s) { return s.cluster === cl.id; }).length;
+          svgChildren.push(svgEl("g", {
+            className: "g-node",
+            onClick: function () { state.sparkClusterId = cl.id; render(); }
+          },
+            svgEl("circle", { cx: pos.x, cy: pos.y, r: "42", fill: cl.soft, stroke: cl.color, "stroke-width": "2" }),
+            svgEl("circle", { cx: pos.x, cy: pos.y, r: "21", fill: cl.color, opacity: "0.86" }),
+            svgEl("text", { x: pos.x, y: pos.y + 4, "text-anchor": "middle", fill: "#fff", "font-size": "12", "font-weight": "600" }, cnt + " 张"),
+            svgEl("text", { x: pos.x, y: pos.y + 58, "text-anchor": "middle", fill: "var(--text)", "font-size": "12.5", "font-weight": "600" }, cl.name)
+          ));
+        })(clusters[cj]);
+      }
+    } else {
+      // Node Graph Mode
+      var nodes = visibleCards;
+      var nPos = {};
+      var nCount = Math.max(1, nodes.length);
+      var rad = Math.min(138, 60 + nCount * 10);
+      for (var ni = 0; ni < nodes.length; ni++) {
+        if (nodes.length === 1) {
+          nPos[nodes[ni].id] = { x: cx, y: cy };
+        } else {
+          var a2 = (Math.PI * 2 * ni) / nCount - Math.PI / 2;
+          nPos[nodes[ni].id] = { x: cx + Math.cos(a2) * rad * 1.15, y: cy + Math.sin(a2) * rad * 0.85 };
+        }
+      }
+      var seenEdge = {};
+      for (var ei = 0; ei < nodes.length; ei++) {
+        var nd = nodes[ei];
+        var mList = nd.manualLinks;
+        for (var mi = 0; mi < mList.length; mi++) {
+          var tid = linkTargetId(mList[mi]);
+          if (!nPos[tid]) continue;
+          var ek = [nd.id, tid].sort().join("::m::");
+          if (seenEdge[ek]) continue;
+          seenEdge[ek] = true;
+          svgChildren.push(svgEl("line", {
+            x1: nPos[nd.id].x, y1: nPos[nd.id].y,
+            x2: nPos[tid].x, y2: nPos[tid].y,
+            stroke: "var(--accent)", "stroke-width": "2"
+          }));
+        }
+        for (var ai = 0; ai < nd.autoLinks.length; ai++) {
+          var atid = nd.autoLinks[ai];
+          if (!nPos[atid]) continue;
+          var aek = [nd.id, atid].sort().join("::a::");
+          if (seenEdge[aek]) continue;
+          seenEdge[aek] = true;
+          svgChildren.push(svgEl("line", {
+            x1: nPos[nd.id].x, y1: nPos[nd.id].y,
+            x2: nPos[atid].x, y2: nPos[atid].y,
+            stroke: "var(--dim)", "stroke-width": "1.5", "stroke-dasharray": "4 4"
+          }));
+        }
+      }
+      for (var nj = 0; nj < nodes.length; nj++) {
+        (function (card) {
+          var pos = nPos[card.id];
+          var isSel = selected && selected.id === card.id;
+          var isLinkSrc = state.linkPickMode && state.linkSourceId === card.id;
+          var isLinkTgt = state.linkPickMode && state.linkTargetId === card.id;
+          var fillCol = card.vitality === "evergreen" ? "var(--good)" : "#3b82f6";
+          var strokeCol = isLinkSrc || isLinkTgt ? "#f59e0b" : (isSel ? "var(--accent)" : "var(--paper)");
+          var shortTitle = card.title.length > 10 ? card.title.slice(0, 10) + "…" : card.title;
+          svgChildren.push(svgEl("g", {
+            className: "g-node",
+            onClick: function () {
+              if (state.linkPickMode) {
+                if (card.id === state.linkSourceId) {
+                  addToast("这是起点卡片，请点击另一张闪回卡", "warn");
+                  return;
+                }
+                state.linkTargetId = card.id;
+                render();
+                return;
+              }
+              state.selectedSparkId = card.id;
+              state.sparkEditId = "";
+              render();
+            }
+          },
+            svgEl("circle", { cx: pos.x, cy: pos.y, r: isSel ? "18" : "14", fill: fillCol, stroke: strokeCol, "stroke-width": isSel || isLinkSrc || isLinkTgt ? "3.2" : "2" }),
+            svgEl("text", { x: pos.x, y: pos.y + 30, "text-anchor": "middle", fill: "var(--text)", "font-size": "11.5", "font-weight": isSel ? "700" : "500" }, shortTitle)
+          ));
+        })(nodes[nj]);
+      }
+    }
+
+    var vbW = svgW / state.sparkZoom;
+    var vbH = svgH / state.sparkZoom;
+    var vbX = (svgW - vbW) / 2;
+    var vbY = (svgH - vbH) / 2;
+
+    var linkSourceCard = state.linkPickMode ? sparks.find(function (x) { return x.id === state.linkSourceId; }) : null;
+    var linkTargetCard = state.linkPickMode && state.linkTargetId ? sparks.find(function (x) { return x.id === state.linkTargetId; }) : null;
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("div", { className: "si-row" },
+          el("h2", {}, "闪回图谱"),
+          el("small", {}, sparks.length + " 张活跃卡片")
+        ),
+        el("div", { className: "si-row" },
+          activeCluster ? btn("‹ 返回簇总览", function () { state.sparkClusterId = ""; render(); }, "si-btn sm") : null,
+          btn([icon("plus", 14), "新建闪回"], function () { state.showNewSpark = !state.showNewSpark; render(); }, "si-btn primary sm", { disabled: !canWrite })
+        )
+      ),
+      state.linkPickMode && linkSourceCard ? el("div", { className: "si-link-bar" },
+        el("span", {},
+          linkTargetCard
+            ? ("已选连线：「" + linkSourceCard.title + "」→「" + linkTargetCard.title + "」")
+            : ("连线模式：起点为「" + linkSourceCard.title + "」，请在画布或下方列表点击另一张卡")
+        ),
+        el("div", { className: "si-row" },
+          linkTargetCard ? el("input", {
+            type: "text",
+            value: state.linkRelDraft,
+            placeholder: "关系标签（默认：手动关联）",
+            style: { width: "160px", padding: "4px 8px" },
+            onInput: function (e) { state.linkRelDraft = e.target.value; }
+          }) : null,
+          linkTargetCard ? btn("确认连线", function () {
+            runAction("正在建立连线…", async function () {
+              var res = await rpc("linkSpark", {
+                scopeId: snap.scopeId,
+                sourceId: linkSourceCard.id,
+                targetId: linkTargetCard.id,
+                rel: String(state.linkRelDraft || "").trim() || "手动关联"
+              });
+              state.linkPickMode = false;
+              state.linkSourceId = "";
+              state.linkTargetId = "";
+              state.linkRelDraft = "";
+              await applyMutateResult(res, "已建立卡片连线");
+            });
+          }, "si-btn primary sm", { disabled: state.busy }) : null,
+          btn("取消连线", function () {
+            state.linkPickMode = false;
+            state.linkSourceId = "";
+            state.linkTargetId = "";
+            render();
+          }, "si-btn sm")
+        )
+      ) : null,
+      state.showNewSpark ? el("div", { className: "si-paper" },
+        el("h3", {}, "新建闪回卡片"),
+        el("div", { className: "si-row" },
+          el("div", { className: "si-field", style: { flex: "2 1 200px" } },
+            el("label", {}, "卡片标题"),
+            el("input", { type: "text", value: state.newSparkForm.title, placeholder: "例如：咖啡偏好", onInput: function (e) { state.newSparkForm.title = e.target.value; } })
+          ),
+          el("div", { className: "si-field", style: { flex: "1 1 140px" } },
+            el("label", {}, "生命力"),
+            el("select", {
+              value: state.newSparkForm.vitality,
+              onChange: function (e) { state.newSparkForm.vitality = e.target.value; }
+            },
+              el("option", { value: "ephemeral", selected: state.newSparkForm.vitality === "ephemeral" }, "普通（随使用衰减）"),
+              el("option", { value: "evergreen", selected: state.newSparkForm.vitality === "evergreen" }, "常青（长期保留）")
+            )
+          )
+        ),
+        el("div", { className: "si-row" },
+          el("div", { className: "si-field", style: { flex: "1 1 200px" } },
+            el("label", {}, "触发词（用逗号或顿号分隔）"),
+            el("input", { type: "text", value: state.newSparkForm.triggers, placeholder: "例如：咖啡、手冲、拿铁", onInput: function (e) { state.newSparkForm.triggers = e.target.value; } })
+          ),
+          el("div", { className: "si-field", style: { flex: "1 1 200px" } },
+            el("label", {}, "关联实体 / 主题（可选，逗号或顿号分隔）"),
+            el("input", { type: "text", value: state.newSparkForm.entities, placeholder: "例如：日常偏好", onInput: function (e) { state.newSparkForm.entities = e.target.value; } })
+          )
+        ),
+        el("div", { className: "si-field" },
+          el("label", {}, "闪回内容"),
+          el("textarea", { rows: 4, value: state.newSparkForm.content, placeholder: "简短记下触发时想让助手想起的细节…", onInput: function (e) { state.newSparkForm.content = e.target.value; } })
+        ),
+        el("div", { className: "si-row" },
+          btn("保存卡片", function () {
+            var nf = state.newSparkForm;
+            if (!String(nf.title || "").trim() || !String(nf.content || "").trim()) {
+              addToast("请填写闪回标题与内容", "warn");
+              return;
+            }
+            var splitWords = function (str) {
+              return String(str || "").split(/[,，、;；]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+            };
+            runAction("正在保存闪回卡片…", async function () {
+              var res = await rpc("saveSpark", {
+                scopeId: snap.scopeId,
+                title: nf.title.trim(),
+                content: nf.content.trim(),
+                triggers: splitWords(nf.triggers),
+                entities: splitWords(nf.entities),
+                vitality: nf.vitality
+              });
+              state.showNewSpark = false;
+              state.newSparkForm = { title: "", triggers: "", entities: "", vitality: "ephemeral", content: "" };
+              await applyMutateResult(res, "已创建闪回卡片「" + nf.title.trim() + "」");
+            });
+          }, "si-btn primary sm", { disabled: state.busy }),
+          btn("取消", function () { state.showNewSpark = false; render(); }, "si-btn sm")
+        )
+      ) : null,
+      el("div", { className: "si-spark-grid" },
+        el("div", { className: "si-paper" },
+          el("div", { className: "si-between" },
+            el("h3", {}, activeCluster ? ("主题簇 · " + activeCluster.name) : (clusters.length > 1 ? "主题簇总览（点圆簇进入）" : "闪回节点图")),
+            el("div", { className: "si-row" },
+              clusters.length > 1 && !activeCluster ? btn("展开全部节点", function () { state.sparkClusterId = "__ALL__"; render(); }, "si-btn sm") : null,
+              state.sparkClusterId === "__ALL__" ? btn("按簇查看", function () { state.sparkClusterId = ""; render(); }, "si-btn sm") : null,
+              btn("+", function () { state.sparkZoom = Math.min(2, state.sparkZoom + 0.2); render(); }, "si-btn sm"),
+              btn("-", function () { state.sparkZoom = Math.max(0.6, state.sparkZoom - 0.2); render(); }, "si-btn sm"),
+              btn("重置", function () { state.sparkZoom = 1; render(); }, "si-btn sm")
+            )
+          ),
+          el("div", { className: "si-graph-box" },
+            sparks.length === 0
+              ? el("div", { style: { height: "100%", display: "grid", placeItems: "center", color: "var(--dim)" } }, "还没有闪回卡片，点击右上角「新建闪回」添加第一张")
+              : svgEl("svg", { viewBox: vbX + " " + vbY + " " + vbW + " " + vbH }, svgChildren)
+          ),
+          el("div", { className: "si-between" },
+            el("small", {}, "实线为手动连线 · 虚线为自动关联 · 绿点为常青卡 · 蓝点为普通卡"),
+            el("div", { className: "si-chips" }, clusters.map(function (c) {
+              return btn(c.name, function () { state.sparkClusterId = c.id; render(); }, "si-chip" + (state.sparkClusterId === c.id ? " on" : ""));
+            }))
+          )
+        ),
+        selected && state.sparkEditDraft
+          ? el("div", { className: "si-paper" },
+              el("div", { className: "si-between" },
+                el("h3", {}, "卡片详情"),
+                btn([icon("link", 13), "选择另一张卡连线"], function () {
+                  state.linkPickMode = true;
+                  state.linkSourceId = selected.id;
+                  state.linkTargetId = "";
+                  state.linkRelDraft = "";
+                  if (!state.sparkClusterId && clusters.length > 1) state.sparkClusterId = "__ALL__";
+                  render();
+                }, "si-btn sm", { disabled: !canWrite || sparks.length < 2 })
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "标题"),
+                el("input", { type: "text", value: state.sparkEditDraft.title, readOnly: !canWrite, onInput: function (e) { state.sparkEditDraft.title = e.target.value; } })
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "触发词（顿号或逗号分隔）"),
+                el("input", { type: "text", value: state.sparkEditDraft.triggers, readOnly: !canWrite, onInput: function (e) { state.sparkEditDraft.triggers = e.target.value; } })
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "生命力"),
+                el("select", {
+                  value: state.sparkEditDraft.vitality,
+                  disabled: !canWrite,
+                  onChange: function (e) { state.sparkEditDraft.vitality = e.target.value; }
+                },
+                  el("option", { value: "ephemeral", selected: state.sparkEditDraft.vitality !== "evergreen" }, "普通"),
+                  el("option", { value: "evergreen", selected: state.sparkEditDraft.vitality === "evergreen" }, "常青")
+                )
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "内容"),
+                el("textarea", { rows: 5, value: state.sparkEditDraft.content, readOnly: !canWrite, onInput: function (e) { state.sparkEditDraft.content = e.target.value; } })
+              ),
+              el("div", { className: "si-row" },
+                btn("保存卡片修改", function () {
+                  var d = state.sparkEditDraft;
+                  var splitWords = function (str) {
+                    return String(str || "").split(/[,，、;；]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+                  };
+                  runAction("正在保存闪回卡片…", async function () {
+                    var payload = {
+                      scopeId: snap.scopeId,
+                      id: selected.id,
+                      patch: {
+                        title: d.title,
+                        triggers: splitWords(d.triggers),
+                        vitality: d.vitality,
+                        content: d.content
+                      }
+                    };
+                    if (selected.revision !== null && selected.revision !== undefined) payload.expectedRevision = selected.revision;
+                    var res = await rpc("updateSpark", payload);
+                    await applyMutateResult(res, "闪回卡片「" + d.title + "」已更新");
+                  });
+                }, "si-btn primary sm", { disabled: !canWrite })
+              ),
+              el("div", { className: "si-field" },
+                el("label", {}, "已关联卡片（" + (selected.manualLinks.length + selected.autoLinks.length) + "）"),
+                selected.manualLinks.length === 0 && selected.autoLinks.length === 0
+                  ? el("small", {}, "暂无连线，可点击上方「选择另一张卡连线」建立关联")
+                  : el("div", { className: "si-edge-list" },
+                      selected.manualLinks.map(function (ml) {
+                        var tid = linkTargetId(ml);
+                        var rel = typeof ml === "object" && ml.rel ? ml.rel : "手动关联";
+                        var targetCard = sparks.find(function (x) { return x.id === tid; });
+                        return el("div", { className: "si-edge-row" },
+                          el("span", {}, (targetCard ? targetCard.title : tid) + " · ", el("small", {}, rel)),
+                          btn("断开连线", function () {
+                            runAction("正在断开连线…", async function () {
+                              var res = await rpc("unlinkSpark", { scopeId: snap.scopeId, sourceId: selected.id, targetId: tid });
+                              await applyMutateResult(res, "已断开连线");
+                            });
+                          }, "si-btn danger sm", { disabled: !canWrite })
+                        );
+                      }),
+                      selected.autoLinks.map(function (tid) {
+                        var targetCard = sparks.find(function (x) { return x.id === tid; });
+                        return el("div", { className: "si-edge-row" },
+                          el("span", {}, (targetCard ? targetCard.title : tid)),
+                          pill("自动关联", "dim")
+                        );
+                      })
+                    )
+              )
+            )
+          : el("div", { className: "si-paper" }, el("small", {}, "选择一张闪回卡片查看或编辑详情"))
+      )
+    );
+  }
+
+  /* ==================== View 6: 冲突处理 ==================== */
+  function highlightBlock(text, conflictSnippet, okSnippet) {
+    var container = el("div");
+    var raw = String(text || "");
+    if (!raw) return el("small", {}, "（空白）");
+    var lines = raw.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (conflictSnippet && line.indexOf(conflictSnippet) >= 0) {
+        container.appendChild(el("span", { className: "hl-conflict" }, line));
+      } else if (okSnippet && line.indexOf(okSnippet) >= 0) {
+        container.appendChild(el("span", { className: "hl-ok" }, line));
+      } else {
+        container.appendChild(document.createTextNode(line + (i < lines.length - 1 ? "\n" : "")));
+      }
+    }
+    return container;
+  }
+
+  function renderConflictsView(snap) {
+    var pending = pendingConflicts();
+    if (pending.length === 0) {
+      return el("div", { className: "si-stack" },
+        el("div", { className: "si-between" }, el("h2", {}, "冲突处理"), pill("0 条待处理", "good")),
+        el("div", { className: "si-paper" }, el("small", {}, "当前没有待处理的双端冲突，所有记忆内容均已保持一致。"))
+      );
+    }
+    var cur = pending.find(function (c) { return c.candidateId === state.selectedConflictId; }) || pending[0];
+    state.selectedConflictId = cur.candidateId;
+    var choice = state.conflictChoice || "keep-current";
+    var canWrite = canManageLibrary() && !state.busy;
+
+    if (typeof state.conflictManualDrafts[cur.candidateId] !== "string") {
+      state.conflictManualDrafts[cur.candidateId] = cur.current || cur.proposed || "";
+    }
+
+    var previewText = choice === "keep-current"
+      ? cur.current
+      : (choice === "accept-proposed" ? cur.proposed : (choice === "reject-both" ? cur.rejectBothResult : state.conflictManualDrafts[cur.candidateId]));
+
+    var mergeCol = choice === "manual-merge"
+      ? el("div", { className: "si-diff-col diff-result editing-col" },
+          el("div", { className: "si-diff-head" }, el("span", {}, "合并后预览（可编辑）"), el("small", {}, "将保存为以下内容")),
+          el("textarea", {
+            className: "si-diff-textarea",
+            value: state.conflictManualDrafts[cur.candidateId],
+            onInput: function (e) { state.conflictManualDrafts[cur.candidateId] = e.target.value; }
+          }),
+          el("div", { className: "si-row", style: { padding: "6px 10px", borderTop: "1px solid var(--line)" } },
+            btn("填入目前内容", function () { state.conflictManualDrafts[cur.candidateId] = cur.current; render(); }, "si-btn sm"),
+            btn("追加另一端修改", function () { state.conflictManualDrafts[cur.candidateId] = (state.conflictManualDrafts[cur.candidateId] || "") + "\n" + cur.proposed; render(); }, "si-btn sm")
+          )
+        )
+      : el("div", { className: "si-diff-col diff-result preview-col" },
+          el("div", { className: "si-diff-head" }, el("span", {}, "合并后预览"), el("small", {}, "选「自己合并修改」可就地编辑")),
+          el("div", { className: "si-diff-body" }, highlightBlock(previewText, "", ""))
+        );
+
+    var planButtons = [
+      ["keep-current", "保留当前"],
+      ["accept-proposed", "采用另一端"],
+      ["reject-both", "两边都不用"],
+      ["manual-merge", "自己合并修改"],
+      ["defer", "暂时搁置"]
+    ];
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "冲突处理"),
+        pill(pending.length + " 条待处理", "danger")
+      ),
+      el("div", { className: "si-paper" },
+        el("div", { className: "si-between" },
+          el("h3", {}, "待处理清单"),
+          el("select", {
+            value: cur.candidateId,
+            onChange: function (e) { state.selectedConflictId = e.target.value; state.conflictChoice = "keep-current"; render(); }
+          }, pending.map(function (c, i) {
+            return el("option", { value: c.candidateId, selected: c.candidateId === cur.candidateId },
+              (i + 1) + ". " + c.targetLabel + (c.status === "deferred" ? "（已搁置）" : "（待处理）"));
+          }))
+        ),
+        el("div", { className: "si-row" },
+          pill("当前：" + cur.sourceA, "dim"),
+          el("small", {}, "对比"),
+          pill("另一端：" + cur.sourceB, "gold"),
+          el("small", {}, cur.summary)
+        ),
+        el("div", { className: "si-diff-grid" },
+          el("div", { className: "si-diff-col" },
+            el("div", { className: "si-diff-head" }, el("span", {}, "目前保存的内容"), el("small", {}, cur.sourceA)),
+            el("div", { className: "si-diff-body" }, highlightBlock(cur.current, cur.highlightCurrent, cur.highlightUnrelated))
+          ),
+          el("div", { className: "si-diff-col" },
+            el("div", { className: "si-diff-head" }, el("span", {}, "另一端发来的修改"), el("small", {}, cur.sourceB)),
+            el("div", { className: "si-diff-body" }, highlightBlock(cur.proposed, cur.highlightProposed, ""))
+          ),
+          mergeCol
+        ),
+        el("div", { className: "si-row", style: { paddingTop: "10px", borderTop: "1px solid var(--line)" } },
+          planButtons.map(function (pb) {
+            return btn(pb[1], function () { state.conflictChoice = pb[0]; render(); }, "si-btn sm" + (choice === pb[0] ? " primary" : ""), { disabled: !canWrite });
+          }),
+          el("span", { className: "si-space" }),
+          btn("确认裁决", function () {
+            runAction("正在保存冲突裁决…", async function () {
+              var payload = {
+                scopeId: cur.scopeId || snap.scopeId,
+                candidateId: cur.candidateId,
+                resolution: choice
+              };
+              if (cur.currentRev !== null && cur.currentRev !== undefined) payload.expectedRev = cur.currentRev;
+              if (choice === "manual-merge") payload.manualBody = state.conflictManualDrafts[cur.candidateId] || "";
+              var res = await rpc("resolveConflict", payload);
+              state.conflictChoice = "keep-current";
+              await applyMutateResult(res, choice === "defer" ? "已暂时搁置该冲突" : "冲突处理结果已保存");
+            });
+          }, "si-btn primary", { disabled: !canWrite })
+        )
+      )
+    );
+  }
+
+  /* ==================== View 7: 共享与授权 ==================== */
+  function renderSharingView(snap) {
+    var sh = snap.sharing;
+    var canWrite = canManageLibrary() && !state.busy;
+
+    function toggleHost(spItem, hostName) {
+      var nextAg = hostName === "antigravity" ? !spItem.antigravity : spItem.antigravity;
+      var nextDsh = hostName === "dsh" ? !spItem.dsh : spItem.dsh;
+      var hosts = [];
+      if (nextDsh) hosts.push("dsh");
+      if (nextAg) hosts.push("antigravity");
+      runAction("正在更新共享授权…", async function () {
+        var res = await rpc("updateSharing", {
+          action: "toggle-grant",
+          personaId: spItem.personaId,
+          granted: hosts.length > 0,
+          hosts: hosts
+        });
+        await applyMutateResult(res, "已更新「" + spItem.name + "」的端共享权限");
+      });
+    }
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "共享与授权"),
+        el("small", {}, "控制哪些人设卡对 Antigravity 与 DSH 开放，以及各工作区的默认人设")
+      ),
+      el("div", { className: "si-paper" },
+        el("h3", {}, "人设卡跨端授权"),
+        sh.personas.length === 0
+          ? el("small", {}, "暂无人设卡授权项")
+          : el("div", { className: "si-share-grid" }, sh.personas.map(function (spItem) {
+              return el("div", { className: "si-share-card" },
+                el("div", { className: "si-between" },
+                  el("strong", {}, spItem.name),
+                  pill(spItem.antigravity ? "已共享给 Antigravity" : "未向 Antigravity 开放", spItem.antigravity ? "good" : "dim")
+                ),
+                el("div", { className: "si-row" },
+                  btn(spItem.antigravity ? "停用 Antigravity 授权" : "授权 Antigravity", function () { toggleHost(spItem, "antigravity"); }, spItem.antigravity ? "si-btn danger sm" : "si-btn primary sm", { disabled: !canWrite }),
+                  btn(spItem.dsh ? "DSH 已允许" : "授权 DSH", function () { toggleHost(spItem, "dsh"); }, "si-btn sm", { disabled: !canWrite })
+                )
+              );
+            }))
+      ),
+      el("div", { className: "si-paper" },
+        el("h3", {}, "全局默认人设"),
+        el("div", { className: "si-row" },
+          el("select", {
+            value: sh.globalDefault,
+            disabled: !canWrite,
+            onChange: function (e) {
+              var pid = e.target.value;
+              runAction("正在更新全局默认人设…", async function () {
+                var res = await rpc("updateSharing", { action: "set-global-default", personaId: pid });
+                await applyMutateResult(res, "已将全局默认人设设为「" + pid + "」");
+              });
+            }
+          }, snap.personas.map(function (p) {
+            return el("option", { value: p.id, selected: p.id === sh.globalDefault }, p.name);
+          })),
+          el("small", {}, "未单独配置工作区绑定时，新对话将自动使用该人设卡。")
+        )
+      ),
+      el("div", { className: "si-paper" },
+        el("h3", {}, "工作区默认人设映射"),
+        el("div", { className: "si-row" },
+          el("input", {
+            type: "text",
+            style: { flex: "2 1 220px" },
+            value: state.newWsPath,
+            placeholder: "输入工作区绝对路径，如 D:\\AI\\my-project",
+            disabled: !canWrite,
+            onInput: function (e) { state.newWsPath = e.target.value; }
+          }),
+          el("select", {
+            value: state.newWsPersona,
+            disabled: !canWrite,
+            onChange: function (e) { state.newWsPersona = e.target.value; }
+          }, snap.personas.map(function (p) {
+            return el("option", { value: p.id, selected: p.id === state.newWsPersona }, p.name);
+          })),
+          btn("添加映射", function () {
+            var wp = String(state.newWsPath || "").trim();
+            var pid = state.newWsPersona || (snap.personas[0] && snap.personas[0].id) || "";
+            if (!wp || !pid) { addToast("请填写工作区路径并选择人设卡", "warn"); return; }
+            runAction("正在绑定工作区默认人设…", async function () {
+              var res = await rpc("updateSharing", { action: "set-workspace-default", workspacePath: wp, personaId: pid, host: state.newWsHost });
+              state.newWsPath = "";
+              await applyMutateResult(res, "已保存工作区默认人设映射");
+            });
+          }, "si-btn primary sm", { disabled: !canWrite })
+        ),
+        el("div", { className: "si-table-wrap" },
+          el("table", { className: "si-table" },
+            el("thead", {}, el("tr", {}, el("th", {}, "工作区路径"), el("th", {}, "默认人设"), el("th", {}, "适用端"), el("th", {}, "操作"))),
+            el("tbody", {},
+              sh.workspaceDefaults.length === 0
+                ? el("tr", {}, el("td", { colspan: "4" }, el("small", {}, "暂无工作区单独映射，全部工作区均沿用全局默认人设")))
+                : sh.workspaceDefaults.map(function (row) {
+                    return el("tr", {},
+                      el("td", { className: "mono" }, row.workspacePath),
+                      el("td", {}, el("strong", {}, row.personaId)),
+                      el("td", {}, pill(row.host === "dsh" ? "DSH 端" : "Antigravity 端", "dim")),
+                      el("td", {}, btn("移除", function () {
+                        runAction("正在移除映射…", async function () {
+                          var res = await rpc("updateSharing", { action: "remove-workspace-default", workspacePath: row.workspacePath, host: row.host });
+                          await applyMutateResult(res, "已移除该工作区映射");
+                        });
+                      }, "si-btn danger sm", { disabled: !canWrite }))
+                    );
+                  })
+            )
+          )
+        )
+      )
+    );
+  }
+
+  /* ==================== View 8: 已归档 ==================== */
+  function renderArchivedView(snap) {
+    var archTopics = snap.topics.filter(function (t) { return t.archived; });
+    var archSparks = snap.archivedSparks;
+    var isSparks = state.archivedTab === "sparks";
+    var list = isSparks ? archSparks : archTopics;
+    var per = 6;
+    var curPage = isSparks ? state.archivedSparkPage : state.archivedTopicPage;
+    var totalPages = Math.max(1, Math.ceil(list.length / per));
+    curPage = Math.min(Math.max(1, curPage), totalPages);
+    var slice = list.slice((curPage - 1) * per, curPage * per);
+    var canWrite = canManageLibrary() && !state.busy;
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "已归档"),
+        el("small", {}, "归档内容不占常驻空间，点击条目即可展开查看全文")
+      ),
+      el("div", { className: "si-seg" },
+        btn("已归档专题（" + archTopics.length + "）", function () { state.archivedTab = "topics"; render(); }, "si-seg-btn" + (!isSparks ? " on" : "")),
+        btn("已归档闪回（" + archSparks.length + "）", function () { state.archivedTab = "sparks"; render(); }, "si-seg-btn" + (isSparks ? " on" : ""))
+      ),
+      slice.length === 0
+        ? el("div", { className: "si-paper" }, el("small", {}, isSparks ? "暂时没有已归档的闪回卡片。" : "暂时没有已归档的专题。"))
+        : el("div", { className: "si-stack" }, slice.map(function (item) {
+            var itemId = isSparks ? item.id : item.key;
+            var expanded = isSparks ? state.expandedArchSpark === itemId : state.expandedArchTopic === itemId;
+            return el("div", { className: "si-acc-item" },
+              el("div", {
+                className: "si-acc-head",
+                onClick: function () {
+                  if (isSparks) state.expandedArchSpark = expanded ? "" : itemId;
+                  else state.expandedArchTopic = expanded ? "" : itemId;
+                  render();
+                }
+              },
+                el("span", { className: "si-acc-box" + (expanded ? " checked" : "") }, expanded ? icon("check", 12) : null),
+                el("div", { style: { flex: "1", minWidth: "0" } },
+                  el("strong", {}, item.title),
+                  el("small", { style: { display: "block", marginTop: "2px" } },
+                    isSparks ? (item.summary || "已归档闪回卡片") : ((item.summary || "暂无简介") + " · 原归属：" + groupTitleOf(item.group) + " · 约 " + item.chars + " 字")
+                  )
+                ),
+                !isSparks
+                  ? btn("恢复到活跃", function (e) {
+                      e.stopPropagation();
+                      runAction("正在恢复专题…", async function () {
+                        var res = await rpc("archiveTopic", { scopeId: snap.scopeId, key: item.key, archive: false });
+                        await applyMutateResult(res, "已将「" + item.title + "」恢复到活跃专题");
+                      });
+                    }, "si-btn sm", { disabled: !canWrite })
+                  : el("small", {}, "只读归档")
+              ),
+              expanded ? el("pre", { className: "si-acc-body" }, item.content || "（正文为空）") : null
+            );
+          })),
+      renderPager(list.length, curPage, per, function (next) {
+        if (isSparks) { state.archivedSparkPage = next; state.expandedArchSpark = ""; }
+        else { state.archivedTopicPage = next; state.expandedArchTopic = ""; }
+        render();
+      })
+    );
+  }
+
+  /* ==================== View 9: 最近变更 ==================== */
+  function matchTimelineTab(it, tab) {
+    if (tab === "all") return true;
+    var k = String(it.kind || "") + " " + String(it.target || "");
+    if (tab === "persona") return k.indexOf("人设") >= 0 || k.indexOf("核心") >= 0;
+    if (tab === "topic") return k.indexOf("专题") >= 0;
+    if (tab === "spark") return k.indexOf("闪回") >= 0;
+    if (tab === "access") return k.indexOf("冲突") >= 0 || k.indexOf("授权") >= 0 || k.indexOf("共享") >= 0;
+    return true;
+  }
+
+  function renderHistoryView(snap) {
+    var tabs = [
+      ["all", "全部"],
+      ["persona", "人设与核心"],
+      ["topic", "专题记忆"],
+      ["spark", "闪回卡片"],
+      ["access", "冲突与授权"]
+    ];
+    var list = snap.timeline.filter(function (it) { return matchTimelineTab(it, state.historyFilter); });
+    var per = 8;
+    var totalPages = Math.max(1, Math.ceil(list.length / per));
+    var cur = Math.min(Math.max(1, state.historyPage), totalPages);
+    var rows = list.slice((cur - 1) * per, cur * per);
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "最近变更"),
+        el("small", {}, "记录所有影响记忆内容的写入、归档与授权调整")
+      ),
+      el("div", { className: "si-seg" }, tabs.map(function (t) {
+        var cnt = snap.timeline.filter(function (it) { return matchTimelineTab(it, t[0]); }).length;
+        return btn(t[1] + "（" + cnt + "）", function () {
+          state.historyFilter = t[0];
+          state.historyPage = 1;
+          render();
+        }, "si-seg-btn" + (state.historyFilter === t[0] ? " on" : ""));
+      })),
+      el("div", { className: "si-paper" },
+        el("div", { className: "si-table-wrap" },
+          el("table", { className: "si-table" },
+            el("thead", {}, el("tr", {},
+              el("th", {}, "时间"), el("th", {}, "来源"), el("th", {}, "类型"),
+              el("th", {}, "对象"), el("th", {}, "变更说明"), el("th", {}, "状态")
+            )),
+            el("tbody", {},
+              rows.length === 0
+                ? el("tr", {}, el("td", { colspan: "6" }, el("small", {}, "暂无符合条件的变更记录")))
+                : rows.map(function (r) {
+                    var isUndone = r.status === "已撤销";
+                    return el("tr", {},
+                      el("td", {}, el("small", {}, r.time || "—")),
+                      el("td", {}, pill(r.host, "dim")),
+                      el("td", {}, pill(r.kind, "gold")),
+                      el("td", {}, el("strong", {}, r.target)),
+                      el("td", {}, el("small", {}, r.detail || "—")),
+                      el("td", {}, pill(r.status, isUndone ? "dim" : "good"))
+                    );
+                  })
+            )
+          )
+        ),
+        renderPager(list.length, cur, per, function (next) { state.historyPage = next; render(); })
+      )
+    );
+  }
+
+  /* ==================== View 10: 召回诊断 ==================== */
+  function renderDiagView(snap) {
+    var d = snap.diagnostics;
+    var sem = d.semantic;
+    var semStatus = String(d.semanticStatus || "");
+    var semLabel = "未检测";
+    var semCls = "big";
+    var semHint = "当前仅按关键词触发闪回卡片";
+    if (sem) {
+      if (sem.provider === "none" || sem.enabled === false) {
+        semLabel = "未启用";
+        semCls = "big";
+        semHint = "当前未开启本地语义召回，仅使用关键词触发";
+      } else if (sem.ready === true) {
+        semLabel = "运行正常";
+        semCls = "big good";
+        semHint = sem.hint || "本地语义模型已就绪，可用于语义召回";
+      } else if (sem.modelInstalled === false) {
+        semLabel = "未安装模型";
+        semCls = "big gold";
+        semHint = sem.hint || "尚未安装本地语义模型，当前回退关键词匹配";
+      } else {
+        semLabel = sem.label || "待加载";
+        semCls = "big gold";
+        semHint = sem.hint || "本地模型尚未常驻，需要时自动加载或使用关键词兜底";
+      }
+    } else if (semStatus === "ready") {
+      semLabel = "运行正常";
+      semCls = "big good";
+      semHint = "本地语义召回已开启，支持语义匹配闪回卡片";
+    } else if (semStatus === "disabled") {
+      semLabel = "未启用";
+      semCls = "big";
+      semHint = "当前未启用语义模型，仅按关键词触发闪回卡片";
+    } else if (semStatus) {
+      semLabel = "待加载";
+      semCls = "big gold";
+      semHint = "本地语义模型尚未常驻，当前回退关键词匹配";
+    }
+
+    var tab = state.diagTab || "never";
+    var canWrite = canManageLibrary() && !state.busy;
+    var bodyNode = null;
+
+    if (tab === "never") {
+      var perN = 5;
+      var pgN = Math.min(Math.max(1, state.diagNeverPage), Math.max(1, Math.ceil(d.neverDelivered.length / perN)));
+      var sliceN = d.neverDelivered.slice((pgN - 1) * perN, pgN * perN);
+      bodyNode = el("div", { className: "si-paper" },
+        el("h3", {}, "从未触发过的卡片（" + d.neverDelivered.length + " 张）"),
+        sliceN.length === 0
+          ? el("small", {}, "所有活跃闪回卡片都至少触发过一次，表现良好。")
+          : el("div", { className: "si-stack" }, sliceN.map(function (item) {
+              return el("div", { style: { borderTop: "1px solid var(--line)", paddingTop: "10px" } },
+                el("div", { className: "si-between" },
+                  el("div", { className: "si-row" }, el("strong", {}, item.title), pill(item.tag, "gold")),
+                  el("small", {}, item.reason)
+                ),
+                el("div", { className: "si-row", style: { marginTop: "6px" } },
+                  el("input", {
+                    type: "text",
+                    style: { flex: "1 1 200px" },
+                    value: state.diagTrigDrafts[item.id] || "",
+                    disabled: !canWrite,
+                    placeholder: "补充一两个平时会提到的触发词…",
+                    onInput: function (e) { state.diagTrigDrafts[item.id] = e.target.value; }
+                  }),
+                  btn("补充触发词", function () {
+                    var word = String(state.diagTrigDrafts[item.id] || "").trim();
+                    if (!word) { addToast("请先输入触发词", "warn"); return; }
+                    var existing = snap.sparks.find(function (sp) { return sp.id === item.id; });
+                    var triggers = existing ? existing.triggers.slice() : [];
+                    var added = word.split(/[,，、;；]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+                    for (var wi = 0; wi < added.length; wi++) {
+                      if (triggers.indexOf(added[wi]) < 0) triggers.push(added[wi]);
+                    }
+                    runAction("正在补充触发词…", async function () {
+                      var payload = { scopeId: snap.scopeId, id: item.id, patch: { triggers: triggers } };
+                      if (existing && existing.revision !== null && existing.revision !== undefined) payload.expectedRevision = existing.revision;
+                      var res = await rpc("updateSpark", payload);
+                      state.diagTrigDrafts[item.id] = "";
+                      await applyMutateResult(res, "已为「" + item.title + "」补充触发词");
+                    });
+                  }, "si-btn primary sm", { disabled: !canWrite })
+                )
+              );
+            })),
+        renderPager(d.neverDelivered.length, pgN, perN, function (next) { state.diagNeverPage = next; render(); })
+      );
+    } else if (tab === "lowUse") {
+      var perL = 5;
+      var pgL = Math.min(Math.max(1, state.diagLowPage), Math.max(1, Math.ceil(d.lowUse.length / perL)));
+      var sliceL = d.lowUse.slice((pgL - 1) * perL, pgL * perL);
+      bodyNode = el("div", { className: "si-paper" },
+        el("h3", {}, "高频弹出但较少被采用的卡片（" + d.lowUse.length + " 张）"),
+        sliceL.length === 0
+          ? el("small", {}, "暂无高频低用卡片。")
+          : el("div", { className: "si-stack" }, sliceL.map(function (item) {
+              return el("div", { className: "si-between", style: { borderTop: "1px solid var(--line)", paddingTop: "10px" } },
+                el("div", {},
+                  el("div", { className: "si-row" }, el("strong", {}, item.title), pill("送出 " + item.deliveries + " 次", "gold")),
+                  el("small", { style: { display: "block", marginTop: "2px" } }, item.reason)
+                ),
+                btn("去图谱调整", function () { state.selectedSparkId = item.id; state.page = "sparks"; render(); }, "si-btn sm")
+              );
+            })),
+        renderPager(d.lowUse.length, pgL, perL, function (next) { state.diagLowPage = next; render(); })
+      );
+    } else {
+      var perR = 6;
+      var pgR = Math.min(Math.max(1, state.diagRoundsPage), Math.max(1, Math.ceil(d.recentRounds.length / perR)));
+      var sliceR = d.recentRounds.slice((pgR - 1) * perR, pgR * perR);
+      bodyNode = el("div", { className: "si-paper" },
+        el("h3", {}, "最近召回记录（" + d.recentRounds.length + " 条）"),
+        sliceR.length === 0
+          ? el("small", {}, "最近还没有记录到主动召回。")
+          : el("div", { className: "si-stack" }, sliceR.map(function (r) {
+              var ok = r.outcome === "已送达" || r.outcome === "delivered";
+              return el("div", { style: { borderTop: "1px solid var(--line)", paddingTop: "10px" } },
+                el("div", { className: "si-between" },
+                  el("div", { className: "si-row" }, el("strong", {}, r.time || "最近"), pill(r.host, "dim"), pill(ok ? "已送达" : r.outcome, ok ? "good" : "gold")),
+                  el("small", {}, "卡片：" + (r.cards.length ? r.cards.join("、") : "无"))
+                ),
+                r.note ? el("small", { style: { display: "block", marginTop: "3px" } }, r.note) : null,
+                r.detail ? el("details", { style: { marginTop: "5px" } },
+                  el("summary", {}, "查看详情"),
+                  el("pre", { className: "si-pre", style: { marginTop: "6px", maxHeight: "180px" } }, r.detail)
+                ) : null
+              );
+            })),
+        renderPager(d.recentRounds.length, pgR, perR, function (next) { state.diagRoundsPage = next; render(); })
+      );
+    }
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "召回诊断"),
+        el("small", {}, "近 " + d.days + " 天召回健康概况")
+      ),
+      el("div", { className: "si-paper" },
+        el("h3", {}, "运行体检"),
+        el("div", { className: "si-health-grid" },
+          el("div", { className: "si-health-tile" },
+            el("small", {}, "记忆召回送达"),
+            el("strong", { className: "big good" }, d.deliveredRounds + " / " + d.totalRounds + " 次"),
+            el("small", {}, "成功送出闪回卡片的轮次")
+          ),
+          el("div", { className: "si-health-tile" },
+            el("small", {}, "关键词兜底与待确认"),
+            el("strong", { className: "big gold" }, d.keywordFallbackRounds + " 次兜底"),
+            el("small", {}, "另有 " + d.unconfirmedRounds + " 次待确认")
+          ),
+          el("div", { className: "si-health-tile" },
+            el("small", {}, "本地语义模型"),
+            el("strong", { className: semCls }, semLabel),
+            el("small", {}, semHint)
+          )
+        )
+      ),
+      el("div", { className: "si-seg" },
+        btn("从未触发卡片（" + d.neverDelivered.length + "）", function () { state.diagTab = "never"; render(); }, "si-seg-btn" + (tab === "never" ? " on" : "")),
+        btn("高频低用卡片（" + d.lowUse.length + "）", function () { state.diagTab = "lowUse"; render(); }, "si-seg-btn" + (tab === "lowUse" ? " on" : "")),
+        btn("最近召回记录（" + d.recentRounds.length + "）", function () { state.diagTab = "rounds"; render(); }, "si-seg-btn" + (tab === "rounds" ? " on" : ""))
+      ),
+      bodyNode
+    );
+  }
+
+  /* ==================== View 11: 设置 ==================== */
+  function renderSettingsView(snap) {
+    var sf = state.settingsForm || {
+      dataRoot: snap.settings.dataRoot,
+      writeMode: snap.settings.writeMode,
+      toolMode: snap.settings.toolMode,
+      l2Enabled: snap.settings.l2Enabled,
+      defaultPersona: snap.settings.defaultPersona
+    };
+
+    var toolModes = [
+      { id: "full", title: "完整工具集（full）", desc: "开放全部读写与图谱工具，适合重度记忆管理" },
+      { id: "standard", title: "标准模式（standard）", desc: "平衡上下文占用与常用能力，日常推荐使用" },
+      { id: "lite", title: "精简模式（lite）", desc: "仅保留基础读取与检索，节省对话工具开销" }
+    ];
+
+    return el("div", { className: "si-stack" },
+      el("div", { className: "si-between" },
+        el("h2", {}, "设置"),
+        el("small", {}, "管理 Antigravity 端记忆库路径、写入模式与工具暴露范围")
+      ),
+      el("div", { className: "si-paper" },
+        el("h3", {}, "基础配置"),
+        el("div", { className: "si-field" },
+          el("label", {}, "记忆库目录路径"),
+          el("input", {
+            type: "text",
+            className: "mono",
+            value: sf.dataRoot,
+            onInput: function (e) { sf.dataRoot = e.target.value; }
+          }),
+          el("small", {}, snap.configPath ? "本地配置文件：" + snap.configPath : "切换目录后如遇 0.6 旧库，系统会自动引导安全复制升级。")
+        ),
+        el("div", { className: "si-row" },
+          el("div", { className: "si-field", style: { flex: "1 1 200px" } },
+            el("label", {}, "写入模式"),
+            el("select", {
+              value: sf.writeMode,
+              onChange: function (e) { sf.writeMode = e.target.value; render(); }
+            },
+              el("option", { value: "controlled", selected: sf.writeMode === "controlled" }, "受控双向写入（允许通过面板和工具写入记忆）"),
+              el("option", { value: "read-only", selected: sf.writeMode === "read-only" }, "仅只读（禁止写入，仅读取与召回）")
+            )
+          ),
+          el("div", { className: "si-field", style: { flex: "1 1 180px" } },
+            el("label", {}, "默认人设卡"),
+            snap.personas.length > 0
+              ? el("select", {
+                  value: sf.defaultPersona,
+                  onChange: function (e) { sf.defaultPersona = e.target.value; }
+                }, snap.personas.map(function (p) {
+                  return el("option", { value: p.id, selected: p.id === sf.defaultPersona }, p.name);
+                }))
+              : el("input", { type: "text", value: sf.defaultPersona, onInput: function (e) { sf.defaultPersona = e.target.value; } })
+          )
+        ),
+        el("label", { className: "si-check-row" },
+          el("input", {
+            type: "checkbox",
+            checked: Boolean(sf.l2Enabled),
+            onChange: function (e) { sf.l2Enabled = e.target.checked; }
+          }),
+          "启用闪回记忆（L2 闪回卡片召回与图谱功能）"
+        )
+      ),
+      el("div", { className: "si-paper" },
+        el("h3", {}, "记忆工具模式"),
+        el("div", { className: "si-tool-cards" }, toolModes.map(function (m) {
+          var on = sf.toolMode === m.id;
+          return el("button", {
+            type: "button",
+            className: "si-tool-card" + (on ? " on" : ""),
+            onClick: function () { sf.toolMode = m.id; render(); }
+          },
+            el("div", { className: "si-between" }, el("strong", {}, m.title), on ? pill("当前选中", "good") : null),
+            el("small", {}, m.desc)
+          );
+        })),
+        el("div", { className: "si-between", style: { marginTop: "6px" } },
+          el("small", {}, "库标识：" + (snap.libraryId || "未分配") + (snap.libraryKind ? " · 格式：" + snap.libraryKind : "")),
+          btn(state.busy ? "正在保存…" : "保存设置", function () {
+            runAction("正在保存设置…", async function () {
+              var res = await rpc("saveSettings", {
+                dataRoot: String(sf.dataRoot || "").trim(),
+                writeMode: sf.writeMode,
+                toolMode: sf.toolMode,
+                l2Enabled: Boolean(sf.l2Enabled),
+                defaultPersona: String(sf.defaultPersona || "").trim()
+              });
+              await applyMutateResult(res, "设置已保存并立即生效");
+            });
+          }, "si-btn primary", { disabled: state.busy })
+        )
+      )
+    );
+  }
+
+  /* ==================== Modal & Toasts ==================== */
+  function renderModal() {
+    var m = state.modal;
+    if (!m) return null;
+    return el("div", {
+      className: "si-overlay",
+      role: "dialog",
+      "aria-modal": "true",
+      onClick: function (e) { if (e.target === e.currentTarget) { state.modal = null; render(); } }
+    },
+      el("div", { className: "si-modal" },
+        el("h3", {}, m.title),
+        el("p", {}, m.body),
+        el("div", { className: "si-row", style: { justifyContent: "flex-end", marginTop: "6px" } },
+          btn("取消", function () { state.modal = null; render(); }, "si-btn"),
+          btn(m.confirmLabel || "确认", function () { if (m.onConfirm) m.onConfirm(); }, m.danger ? "si-btn primary" : "si-btn primary")
+        )
+      )
+    );
+  }
+
+  function renderToastsOnly() {
+    var existing = document.getElementById("siToasts");
+    if (!existing) return;
+    clearNode(existing);
+    for (var i = 0; i < state.toasts.length; i++) {
+      (function (t) {
+        existing.appendChild(el("div", {
+          className: "si-toast " + (t.tone || "ok"),
+          onClick: function () {
+            state.toasts = state.toasts.filter(function (x) { return x.id !== t.id; });
+            renderToastsOnly();
+          }
+        }, t.text));
+      })(state.toasts[i]);
+    }
+  }
+
+  /* ==================== Main Render ==================== */
+  function renderActiveView(snap) {
+    switch (state.page) {
+      case "overview": return renderOverview(snap);
+      case "persona": return renderPersonaView(snap);
+      case "core": return renderCoreView(snap);
+      case "topics": return renderTopicsView(snap);
+      case "sparks": return renderSparksView(snap);
+      case "conflicts": return renderConflictsView(snap);
+      case "sharing": return renderSharingView(snap);
+      case "archived": return renderArchivedView(snap);
+      case "history": return renderHistoryView(snap);
+      case "diag": return renderDiagView(snap);
+      case "settings": return renderSettingsView(snap);
+      default: return renderOverview(snap);
+    }
+  }
+
+  function render() {
+    var root = document.getElementById("app");
+    if (!root) return;
+    root.setAttribute("data-theme", state.theme);
+    clearNode(root);
+
+    var snap = state.snapshot;
+    root.appendChild(renderTopBar(snap));
+
+    if (state.loading) {
+      root.appendChild(el("div", { className: "si-gate-wrap" },
+        el("div", { className: "si-gate-card", style: { alignItems: "center", textAlign: "center" } },
+          shioriLogoSvg(),
+          el("strong", {}, "正在连接 Shiori 0.7 本地记忆服务…"),
+          el("small", {}, "首次打开时正在读取记忆库状态")
+        )
+      ));
+    } else if (state.bootError && !snap) {
+      root.appendChild(el("div", { className: "si-gate-wrap" },
+        el("div", { className: "si-gate-card" },
+          el("h3", {}, "暂时无法连接到 Shiori 服务"),
+          el("div", { className: "si-banner danger" }, el("span", {}, state.bootError)),
+          el("div", { className: "si-row" },
+            btn("重新连接", function () { boot(); }, "si-btn primary")
+          )
+        )
+      ));
+    } else if (snap && snap.needsInit) {
+      root.appendChild(renderInitGate(snap));
+    } else if (snap && snap.upgradeRequired) {
+      root.appendChild(renderUpgradeGate(snap));
+    } else if (snap) {
+      root.appendChild(renderMobileTabs(snap));
+      var layoutCls = "si-layout" + (state.compactNav ? " compact" : "") + (state.drawerOpen ? " drawer-open" : "");
+      root.appendChild(el("div", { className: layoutCls },
+        renderSidebar(snap),
+        el("main", {
+          className: "si-main",
+          onClick: function () {
+            if (state.drawerOpen) { state.drawerOpen = false; render(); }
+          }
+        },
+          state.busy && state.busyText ? el("div", { className: "si-banner good", style: { marginBottom: "10px" } }, el("span", {}, state.busyText)) : null,
+          renderActiveView(snap)
+        )
+      ));
+    }
+
+    var modalNode = renderModal();
+    if (modalNode) root.appendChild(modalNode);
+    root.appendChild(el("div", { id: "siToasts", className: "si-toasts" }));
+    renderToastsOnly();
+  }
+
+  /* ==================== Message Listener (Registered BEFORE ui/initialize) ==================== */
+  window.addEventListener("message", function (ev) {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    // Host ping request
+    if (msg.method === "ping" && msg.id !== undefined) {
+      postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+
+    // Response to our pending JSON-RPC request
+    if (msg.id !== undefined && !msg.method) {
+      var entry = rpcPending.get(msg.id);
+      if (!entry) return;
+      rpcPending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error((msg.error && msg.error.message) || "服务调用失败"));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Notifications from host
+    if (msg.method === "ui/notifications/tool-result") {
+      var params = msg.params || {};
+      var sc = extractToolPayload(params) || extractToolPayload(params.result);
+      if (sc && sc.ok === true) {
+        adoptSnapshot(sc.snapshot || sc);
+      }
+      return;
+    }
+
+    if (msg.method === "ui/notifications/host-context-changed") {
+      var p = msg.params || {};
+      var hostTheme = p.theme || (p.hostContext && p.hostContext.theme);
+      if ((hostTheme === "light" || hostTheme === "dark") && !userThemeLocked) {
+        applyTheme(hostTheme);
+        render();
+      }
+    }
+  });
+
+  /* ==================== Boot Sequence ==================== */
+  async function boot() {
+    state.loading = true;
+    state.bootError = "";
+    render();
+
+    try {
+      if (!bridgeReady) {
+        var initRes = await sendRequest("ui/initialize", {
+          protocolVersion: "2026-01-26",
+          appInfo: { name: "shiori-panel", version: "0.7.0" },
+          appCapabilities: {}
+        }, 15000);
+        bridgeReady = true;
+        var hostTheme = initRes && initRes.hostContext && initRes.hostContext.theme;
+        if ((hostTheme === "light" || hostTheme === "dark") && !userThemeLocked) {
+          applyTheme(hostTheme);
+        }
+        sendNotification("ui/notifications/initialized", {});
+      }
+      if (!hasSnapshot) {
+        await refreshSnapshot();
+      }
+    } catch (err) {
+      state.loading = false;
+      state.bootError = humanizeError(err);
+      render();
+    }
+  }
+
+  applyTheme("light");
+  render();
+  boot();
+})();
+</script>
+</body>
+</html>

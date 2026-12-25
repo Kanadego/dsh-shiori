@@ -39,7 +39,8 @@ flowchart TB
 
   subgraph AG["Antigravity 宿主（原生插件）"]
     HOOK["antigravity/hook.mjs"]
-    MCP["antigravity/server.mjs (stdio MCP)"]
+    MCP["antigravity/server.mjs (stdio MCP + MCP App)"]
+    AGAPP["antigravity/panel.html + app-backend.mjs"]
     ADAPT["host/antigravity-adapter.mjs"]
   end
 

@@ -18,16 +18,29 @@ function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+export function resolveConfigPath(env = process.env) {
+  return nonEmptyString(env.SHIORI_AG_CONFIG)
+    ?? (nonEmptyString(env.PLUGIN_DATA) ? path.join(env.PLUGIN_DATA.trim(), CONFIG_FILE_NAME) : path.join(HERE, CONFIG_FILE_NAME));
+}
+
+export function resolveSuggestedDataRoot(env = process.env) {
+  return nonEmptyString(env.PLUGIN_DATA)
+    ? path.join(env.PLUGIN_DATA.trim(), "shiori-data")
+    : path.join(HERE, ".shiori-local-data");
+}
+
 /**
  * 读取可选的 Antigravity 插件本地配置文件（环境变量始终优先于配置文件）。
- * 查找顺序：SHIORI_AG_CONFIG -> <PLUGIN_DATA>/shiori-antigravity.json -> <插件目录>/shiori-antigravity.json。
+ * 查找顺序：SHIORI_AG_CONFIG（若显式指定则仅读该路径） -> <PLUGIN_DATA>/shiori-antigravity.json -> <插件目录>/shiori-antigravity.json。
  */
 export function readAntigravityConfig(env = process.env) {
-  const candidates = [
-    nonEmptyString(env.SHIORI_AG_CONFIG),
-    nonEmptyString(env.PLUGIN_DATA) ? path.join(env.PLUGIN_DATA.trim(), CONFIG_FILE_NAME) : null,
-    path.join(HERE, CONFIG_FILE_NAME),
-  ].filter(Boolean);
+  const explicit = nonEmptyString(env.SHIORI_AG_CONFIG);
+  const candidates = explicit
+    ? [explicit]
+    : [
+        nonEmptyString(env.PLUGIN_DATA) ? path.join(env.PLUGIN_DATA.trim(), CONFIG_FILE_NAME) : null,
+        path.join(HERE, CONFIG_FILE_NAME),
+      ].filter(Boolean);
   for (const filePath of candidates) {
     if (!existsSync(filePath)) continue;
     try {
@@ -62,6 +75,7 @@ export function resolveRuntimeSettings(env = process.env) {
     ?? "";
   const writeEnabled = nonEmptyString(env.SHIORI_WRITE_ENABLED)
     ?? (cfg.writeEnabled === true ? "true" : "");
+  const defaultPersona = nonEmptyString(env.SHIORI_DEFAULT_PERSONA) ?? nonEmptyString(cfg.defaultPersona);
   return {
     cfg,
     dataRoot,
@@ -74,6 +88,9 @@ export function resolveRuntimeSettings(env = process.env) {
     repoRoot,
     writeMode,
     writeEnabled,
+    defaultPersona,
+    configPath: resolveConfigPath(env),
+    suggestedDataRoot: resolveSuggestedDataRoot(env),
   };
 }
 

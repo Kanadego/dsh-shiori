@@ -1,0 +1,611 @@
+// Shiori 0.7 · Antigravity 独立零 DSH 运行 + MCP App（SEP-1865 + Antigravity 扩展）端到端测试。
+// 覆盖：
+// 1. resources/list & resources/read（ui://shiori/panel.html, text/html;profile=mcp-app）；
+// 2. tools/list 元数据（shiori_open_panel 双入口 aux_pane/global；shiori_app_rpc visibility:["app"]）；
+// 3. 零 DSH 完整闭环：getSnapshot(needsInit) -> initLibrary -> persona/core/group/topic/spark/link/sharing/conflict/settings -> 同进程热重载后模型工具立即可读；
+// 4. 0.6 旧库防直写保护（UPGRADE_REQUIRED）与 upgradeCopy 独立复制升级（0.6 源库逐字节不变）；
+// 5. 真实 stdio 子进程 JSON-RPC 2.0 传输纯净与热重载闭环。
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import {
+  createMcpHandler,
+  createServerAdapterFromEnv,
+  createStandaloneMcpRuntime,
+  PANEL_RESOURCE_MIME,
+  PANEL_RESOURCE_URI,
+} from "../../antigravity/server.mjs";
+import { createHookRuntimeFromEnv } from "../../antigravity/hook.mjs";
+import { createConflictStore } from "../../src/storage/conflict-store.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, "../..");
+const AG_DIR = path.join(REPO_ROOT, "antigravity");
+const RM_OPTS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 };
+
+async function exists(p) {
+  try { await stat(p); return true; } catch (e) { if (e?.code === "ENOENT") return false; throw e; }
+}
+
+async function snapshotTreeHashes(dir, rel = "") {
+  const out = {};
+  const entries = await readdir(dir, { withFileTypes: true });
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    const key = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      Object.assign(out, await snapshotTreeHashes(full, key));
+    } else if (entry.isFile()) {
+      const buf = await readFile(full);
+      out[key] = createHash("sha256").update(buf).digest("hex");
+    }
+  }
+  return out;
+}
+
+async function callRpc(handler, action, payload = {}) {
+  return handler.handleMethod("tools/call", {
+    name: "shiori_app_rpc",
+    arguments: { action, payload },
+  });
+}
+
+function spawnStandaloneMcp(env = {}) {
+  const child = spawn(process.execPath, ["./server.mjs"], {
+    cwd: AG_DIR,
+    env: { ...process.env, SHIORI_REPO_ROOT: REPO_ROOT, ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const stderrChunks = [];
+  child.stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")));
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pending = new Map();
+  const rawLines = [];
+
+  rl.on("line", (line) => {
+    rawLines.push(line);
+    const parsed = JSON.parse(line);
+    if (Object.hasOwn(parsed, "id") && pending.has(parsed.id)) {
+      const resolve = pending.get(parsed.id);
+      pending.delete(parsed.id);
+      resolve(parsed);
+    }
+  });
+
+  let nextId = 1;
+  function request(method, params) {
+    const id = nextId++;
+    const msg = { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP timeout for ${method}: stderr=${stderrChunks.join("")}`));
+      }, 15_000);
+      pending.set(id, (resp) => {
+        clearTimeout(timer);
+        resolve(resp);
+      });
+      child.stdin.write(`${JSON.stringify(msg)}\n`);
+    });
+  }
+
+  async function close() {
+    child.stdin.end();
+    await new Promise((resolve) => {
+      if (child.exitCode !== null) return resolve();
+      child.once("exit", resolve);
+    });
+    rl.close();
+  }
+
+  return { request, rawLines, stderrChunks, close };
+}
+
+test("MCP Apps 协议元数据：resources/list、resources/read、tools/list 入口与向后兼容", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-mcp-app-proto-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const cfgFile = path.join(base, "shiori-antigravity.json");
+  const mockPanelHtml = path.join(base, "mock-panel.html");
+  await writeFile(mockPanelHtml, "<!doctype html><html><body>Shiori Mock Panel</body></html>", "utf8");
+
+  const env = {
+    PLUGIN_DATA: path.join(base, "plugin-data"),
+    SHIORI_AG_CONFIG: cfgFile,
+    SHIORI_AG_PANEL_HTML: mockPanelHtml,
+  };
+
+  // 1) 未传 appBackend 时保持与 0.7-02 逐字节向后兼容
+  const legacyAdapter = await createServerAdapterFromEnv(env);
+  const legacyHandler = createMcpHandler({ adapter: legacyAdapter });
+  assert.deepEqual((await legacyHandler.handleMethod("resources/list", {})).resources, []);
+  const legacyToolNames = (await legacyHandler.handleMethod("tools/list", {})).tools.map((tool) => tool.name);
+  assert.equal(legacyToolNames.includes("shiori_open_panel"), false);
+  assert.equal(legacyToolNames.includes("shiori_app_rpc"), false);
+
+  // 2) 挂载 appBackend 时暴露 SEP-1865 + Antigravity 扩展元数据
+  const runtime = await createStandaloneMcpRuntime({ env });
+  const { handler } = runtime;
+
+  const init = await handler.handleMethod("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  assert.equal(init.capabilities.extensions?.["io.modelcontextprotocol/ui"]?.mimeTypes?.[0], PANEL_RESOURCE_MIME);
+
+  const resList = await handler.handleMethod("resources/list", {});
+  assert.equal(resList.resources.length, 1);
+  assert.equal(resList.resources[0].uri, PANEL_RESOURCE_URI);
+  assert.equal(resList.resources[0].mimeType, PANEL_RESOURCE_MIME);
+  assert.equal(resList.resources[0]._meta?.ui?.prefersBorder, false);
+
+  const resRead = await handler.handleMethod("resources/read", { uri: PANEL_RESOURCE_URI });
+  assert.equal(resRead.contents.length, 1);
+  assert.equal(resRead.contents[0].uri, PANEL_RESOURCE_URI);
+  assert.equal(resRead.contents[0].mimeType, PANEL_RESOURCE_MIME);
+  assert.equal(resRead.contents[0]._meta?.ui?.prefersBorder, false);
+  assert.match(resRead.contents[0].text, /Shiori Mock Panel/);
+
+  const badRead = await handler.processMessage({
+    jsonrpc: "2.0",
+    id: 99,
+    method: "resources/read",
+    params: { uri: "ui://shiori/missing.html" },
+  });
+  assert.equal(badRead.error?.code, -32602);
+
+  const tools = (await handler.handleMethod("tools/list", {})).tools;
+  const openPanel = tools.find((tool) => tool.name === "shiori_open_panel");
+  const appRpc = tools.find((tool) => tool.name === "shiori_app_rpc");
+  assert.ok(openPanel, "tools/list must expose shiori_open_panel");
+  assert.ok(appRpc, "tools/list must expose shiori_app_rpc");
+
+  assert.equal(openPanel._meta?.ui?.resourceUri, PANEL_RESOURCE_URI);
+  const entrypoints = openPanel._meta?.["com.google.antigravity/ui"]?.entrypoints ?? [];
+  assert.deepEqual(entrypoints, [
+    { type: "aux_pane", title: "Shiori 记忆", hideFloatingComposer: true },
+    { type: "global", title: "Shiori 记忆" },
+  ]);
+  assert.deepEqual(appRpc._meta?.ui?.visibility, ["app"]);
+
+  // 3) shiori_open_panel 在未初始化时纯只读返回 needsInit:true，不向磁盘写任何目录
+  const opened = await handler.handleMethod("tools/call", { name: "shiori_open_panel", arguments: {} });
+  assert.equal(opened.isError, undefined);
+  assert.equal(opened.content[0].text, "Shiori 0.7 管理面板已就绪。");
+  assert.equal(opened.structuredContent.ok, true);
+  assert.equal(opened.structuredContent.needsInit, true);
+  assert.equal(opened.structuredContent.upgradeRequired, false);
+  assert.equal(opened.structuredContent.libraryKind, "root-missing");
+  assert.equal(opened.structuredContent.suggestedDataRoot, path.join(base, "plugin-data", "shiori-data"));
+  assert.equal(await exists(opened.structuredContent.suggestedDataRoot), false, "getSnapshot/open_panel 不得写盘");
+  assert.equal(await exists(cfgFile), false, "open_panel 不得写出配置文件");
+});
+
+test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连线/授权/冲突裁决/设置 -> 热重载后模型工具立即可读", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-mcp-app-e2e-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const pluginData = path.join(base, "plugin-data");
+  const cfgFile = path.join(pluginData, "shiori-antigravity.json");
+  const stateDir = path.join(pluginData, "ag-state");
+  const wsA = await mkdir(path.join(base, "workspace-a"), { recursive: true }).then(() => path.join(base, "workspace-a"));
+  const wsB = await mkdir(path.join(base, "workspace-b"), { recursive: true }).then(() => path.join(base, "workspace-b"));
+  const mockPanelHtml = path.join(base, "panel.html");
+  await writeFile(mockPanelHtml, "<!doctype html><html><body>Panel</body></html>", "utf8");
+
+  const env = {
+    PLUGIN_DATA: pluginData,
+    SHIORI_AG_CONFIG: cfgFile,
+    SHIORI_AG_STATE_DIR: stateDir,
+    SHIORI_AG_PANEL_HTML: mockPanelHtml,
+  };
+
+  const runtime = await createStandaloneMcpRuntime({ env });
+  const { handler } = runtime;
+
+  // 1) 未初始化快照
+  const snap0Res = await callRpc(handler, "getSnapshot", {});
+  assert.equal(snap0Res.isError, undefined);
+  const snap0 = snap0Res.structuredContent;
+  assert.equal(snap0.ok, true);
+  assert.equal(snap0.needsInit, true);
+  assert.equal(snap0.suggestedDataRoot, path.join(pluginData, "shiori-data"));
+
+  // 2) 一键独立初始化（使用建议目录）
+  const initRes = await callRpc(handler, "initLibrary", {
+    dataRoot: snap0.suggestedDataRoot,
+    defaultPersona: "amber",
+    workspacePaths: [wsA],
+    writeMode: "controlled",
+    toolMode: "full",
+    l2Enabled: true,
+  });
+  assert.equal(initRes.isError, undefined, JSON.stringify(initRes.structuredContent));
+  const dataRoot = snap0.suggestedDataRoot;
+  assert.equal(initRes.structuredContent.ok, true);
+  assert.equal(initRes.structuredContent.snapshot.needsInit, false);
+  assert.equal(initRes.structuredContent.snapshot.libraryKind, "v07");
+  assert.equal(initRes.structuredContent.snapshot.scopeId, "amber");
+  assert.equal(initRes.structuredContent.snapshot.personas.length, 1);
+  assert.equal(initRes.structuredContent.snapshot.sharing.globalDefault, "amber");
+  assert.equal(initRes.structuredContent.snapshot.sharing.workspaceDefaults.length, 1);
+  assert.equal(await exists(path.join(dataRoot, ".shiori-library.json")), true);
+  assert.equal(await exists(path.join(dataRoot, ".shiori-tx", "state.json")), true);
+  assert.equal(await exists(cfgFile), true);
+
+  // 热重载验证：tools/list 立即反映 full + controlled 写工具
+  const toolsAfterInit = (await handler.handleMethod("tools/list", {})).tools.map((tool) => tool.name);
+  assert.ok(toolsAfterInit.includes("memory_append"), "热重载后应立即暴露 controlled 写工具");
+  assert.ok(toolsAfterInit.includes("spark_graph"), "热重载后应立即反映 full 档位工具");
+  assert.ok(toolsAfterInit.includes("shiori_open_panel"));
+  assert.ok(toolsAfterInit.includes("shiori_app_rpc"));
+
+  // 3) 创建第二人设 + 保存人设
+  const createIris = await callRpc(handler, "createPersona", {
+    personaId: "iris",
+    content: "# 鸢尾\n\n冷静克制的架构师。",
+  });
+  assert.equal(createIris.isError, undefined);
+  assert.equal(createIris.structuredContent.snapshot.personas.some((p) => p.id === "iris"), true);
+
+  const dupIris = await callRpc(handler, "createPersona", {
+    personaId: "iris",
+    content: "# 重复",
+  });
+  assert.equal(dupIris.isError, true);
+  assert.equal(dupIris.structuredContent.error.code, "ALREADY_EXISTS");
+
+  const saveAmber = await callRpc(handler, "savePersona", {
+    personaId: "amber",
+    content: "# 琥珀\n\n独立面板写入暗号：STANDALONE-AMBER-V2\n",
+  });
+  assert.equal(saveAmber.isError, undefined);
+  assert.match(saveAmber.structuredContent.snapshot.personas.find((p) => p.id === "amber").content, /STANDALONE-AMBER-V2/);
+
+  // 4) 保存核心记忆
+  const saveCoreRes = await callRpc(handler, "saveCore", {
+    scopeId: "amber",
+    content: "# 核心记忆\n\n- 长期偏好：STANDALONE-CORE-V2\n",
+  });
+  assert.equal(saveCoreRes.isError, undefined);
+  assert.match(saveCoreRes.structuredContent.snapshot.core.body, /STANDALONE-CORE-V2/);
+  assert.ok(saveCoreRes.structuredContent.snapshot.occupancy.coreChars > 0);
+
+  // 5) 新建分组 + 新建专题 + 修改专题(公开可见) + 归档/恢复
+  const grpRes = await callRpc(handler, "createGroup", {
+    scopeId: "amber",
+    key: "projects",
+    title: "项目资料",
+    summary: "长期工程与架构记录",
+  });
+  assert.equal(grpRes.isError, undefined);
+  assert.equal(grpRes.structuredContent.snapshot.groups.some((g) => g.key === "projects"), true);
+
+  const createTopicRes = await callRpc(handler, "createTopic", {
+    scopeId: "amber",
+    key: "arch-guide",
+    title: "架构规范",
+    summary: "独立模式架构约定",
+    group: ["projects"],
+    content: "初版架构正文",
+  });
+  assert.equal(createTopicRes.isError, undefined, JSON.stringify(createTopicRes.structuredContent));
+  let archTopic = createTopicRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide");
+  assert.ok(archTopic);
+  assert.equal(archTopic.visibility, "private");
+  assert.deepEqual(archTopic.group, ["projects"]);
+
+  const saveTopicRes = await callRpc(handler, "saveTopic", {
+    scopeId: "amber",
+    key: "arch-guide",
+    title: "架构规范（公开版）",
+    summary: "对外可见架构约定",
+    content: "PUBLIC-TOPIC-STANDALONE-BODY",
+    visibility: "public",
+    expectedRevision: archTopic.revision,
+  });
+  assert.equal(saveTopicRes.isError, undefined, JSON.stringify(saveTopicRes.structuredContent));
+  archTopic = saveTopicRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide");
+  assert.equal(archTopic.visibility, "public");
+  assert.match(archTopic.body, /PUBLIC-TOPIC-STANDALONE-BODY/);
+
+  const archRes = await callRpc(handler, "archiveTopic", { scopeId: "amber", key: "arch-guide", archive: true });
+  assert.equal(archRes.isError, undefined);
+  assert.equal(archRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide").archived, true);
+
+  const unarchRes = await callRpc(handler, "archiveTopic", { scopeId: "amber", key: "arch-guide", archive: false });
+  assert.equal(unarchRes.isError, undefined);
+  assert.equal(unarchRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide").archived, false);
+
+  // 6) 闪回卡保存 / 更新 / 连线 / 取消连线
+  const spk1Res = await callRpc(handler, "saveSpark", {
+    scopeId: "amber",
+    title: "咖啡偏好",
+    content: "喜欢耶加雪菲手冲，不加糖。",
+    triggers: ["咖啡", "手冲"],
+    entities: ["耶加雪菲"],
+    vitality: "evergreen",
+  });
+  assert.equal(spk1Res.isError, undefined);
+  const spk1Id = spk1Res.structuredContent.spark.id;
+
+  const spk2Res = await callRpc(handler, "saveSpark", {
+    scopeId: "amber",
+    title: "午后作息",
+    content: "下午三点习惯喝一杯咖啡提神。",
+    triggers: ["午后", "提神"],
+    vitality: "ephemeral",
+  });
+  assert.equal(spk2Res.isError, undefined);
+  const spk2Id = spk2Res.structuredContent.spark.id;
+
+  const updSpkRes = await callRpc(handler, "updateSpark", {
+    scopeId: "amber",
+    id: spk1Id,
+    patch: { content: "喜欢浅烘耶加雪菲手冲，不加糖不加奶。" },
+    expectedRevision: 1,
+  });
+  assert.equal(updSpkRes.isError, undefined);
+  assert.equal(updSpkRes.structuredContent.snapshot.sparks.find((s) => s.id === spk1Id).revision, 2);
+
+  const linkRes = await callRpc(handler, "linkSpark", {
+    scopeId: "amber",
+    sourceId: spk1Id,
+    targetId: spk2Id,
+    rel: "related",
+  });
+  assert.equal(linkRes.isError, undefined);
+  assert.deepEqual(
+    linkRes.structuredContent.snapshot.sparks.find((s) => s.id === spk1Id).links,
+    [{ target: spk2Id, rel: "related" }],
+  );
+
+  const unlinkRes = await callRpc(handler, "unlinkSpark", {
+    scopeId: "amber",
+    sourceId: spk1Id,
+    targetId: spk2Id,
+  });
+  assert.equal(unlinkRes.isError, undefined);
+  assert.deepEqual(unlinkRes.structuredContent.snapshot.sparks.find((s) => s.id === spk1Id).links, []);
+
+  // 7) 共享授权管理：toggle-grant / workspace-default / global-default
+  const wsDefaultRes = await callRpc(handler, "updateSharing", {
+    action: "set-workspace-default",
+    host: "antigravity",
+    workspacePath: wsB,
+    personaId: "iris",
+  });
+  assert.equal(wsDefaultRes.isError, undefined);
+  assert.equal(wsDefaultRes.structuredContent.snapshot.sharing.workspaceDefaults.length, 2);
+
+  const rmWsRes = await callRpc(handler, "updateSharing", {
+    action: "remove-workspace-default",
+    host: "antigravity",
+    workspacePath: wsB,
+  });
+  assert.equal(rmWsRes.isError, undefined);
+  assert.equal(rmWsRes.structuredContent.snapshot.sharing.workspaceDefaults.length, 1);
+
+  const revokeIris = await callRpc(handler, "updateSharing", {
+    action: "toggle-grant",
+    personaId: "iris",
+    granted: false,
+  });
+  assert.equal(revokeIris.isError, undefined);
+  assert.equal(revokeIris.structuredContent.snapshot.sharing.personas.find((p) => p.personaId === "iris").granted, false);
+  const authGenAfterRevoke = revokeIris.structuredContent.snapshot.sharing.authGen;
+  assert.ok(authGenAfterRevoke >= 2);
+
+  // 8) 冲突处理：人设并发冲突冻结 -> savePersona 拦截 CONFLICT_LOCKED -> resolveConflict(manual-merge) 解锁并落盘
+  const conflictStore = createConflictStore({
+    dataRoot,
+    authorize: () => ({ allowed: true, trustedAdmin: true, admin: true, isAdmin: true }),
+    verifyAdmin: () => ({ allowed: true, trustedAdmin: true, admin: true, isAdmin: true }),
+  });
+  const currentAmber = (await callRpc(handler, "getSnapshot", { scopeId: "amber" })).structuredContent.personas.find((p) => p.id === "amber");
+  const conflictRec = await conflictStore.recordPersonaConflictAndFreeze({
+    scopeId: "amber",
+    operationId: "op-test-conflict-persona",
+    actor: "dsh",
+    candidate: {
+      target: "amber",
+      base: "# 琥珀\n\n基线",
+      current: currentAmber.content,
+      proposed: "# 琥珀\n\n另一端修改版本",
+      currentRevision: currentAmber.revision,
+      reason: "人设并发修改冲突",
+    },
+  });
+
+  const snapFrozen = (await callRpc(handler, "getSnapshot", { scopeId: "amber" })).structuredContent;
+  assert.equal(snapFrozen.personas.find((p) => p.id === "amber").frozen, true);
+  assert.equal(snapFrozen.conflicts.some((c) => c.id === conflictRec.candidateId && c.status === "pending"), true);
+
+  const blockedSave = await callRpc(handler, "savePersona", {
+    personaId: "amber",
+    content: "# 琥珀\n\n冻结期间尝试覆盖",
+  });
+  assert.equal(blockedSave.isError, true);
+  assert.equal(blockedSave.structuredContent.error.code, "CONFLICT_LOCKED");
+
+  const resolvedRes = await callRpc(handler, "resolveConflict", {
+    scopeId: "amber",
+    candidateId: conflictRec.candidateId,
+    resolution: "manual-merge",
+    expectedRev: currentAmber.revision,
+    manualBody: "# 琥珀\n\n人工合并定稿：MERGED-AMBER-FINAL\n",
+  });
+  assert.equal(resolvedRes.isError, undefined, JSON.stringify(resolvedRes.structuredContent));
+  assert.equal(resolvedRes.structuredContent.snapshot.personas.find((p) => p.id === "amber").frozen, false);
+  assert.match(await readFile(path.join(dataRoot, "persona", "amber.md"), "utf8"), /MERGED-AMBER-FINAL/);
+
+  // 9) 模型实时工具验证：Hook 绑定 wsA 后，同一个 MCP handler 无需重启立即可读新库人设、核心记忆与公开专题
+  const hookAdapter = await createHookRuntimeFromEnv(env);
+  const startOutcome = await hookAdapter.handleSessionStart({
+    hookEventName: "SessionStart",
+    conversationId: "conv-standalone-1",
+    rootConversationId: "conv-standalone-1",
+    workspacePaths: [wsA],
+  });
+  assert.equal(startOutcome.decision, "bound");
+  assert.match(startOutcome.hookResult.injectSteps[0].systemMessage.systemMessage, /MERGED-AMBER-FINAL/);
+
+  const meta = {
+    "antigravity.google/conversation_id": "conv-standalone-1",
+    "antigravity.google/root_conversation_id": "conv-standalone-1",
+  };
+  const soulRead = await handler.handleMethod("tools/call", { name: "soul_read", arguments: {}, _meta: meta });
+  assert.equal(soulRead.isError, undefined);
+  assert.equal(soulRead.structuredContent.persona, "amber");
+  assert.match(soulRead.structuredContent.content, /MERGED-AMBER-FINAL/);
+
+  const coreRead = await handler.handleMethod("tools/call", { name: "memory_read", arguments: {}, _meta: meta });
+  assert.equal(coreRead.isError, undefined);
+  assert.match(coreRead.structuredContent.content, /STANDALONE-CORE-V2/);
+
+  const pubTopicRead = await handler.handleMethod("tools/call", {
+    name: "memory_read",
+    arguments: { topic: "arch-guide" },
+    _meta: {},
+  });
+  assert.equal(pubTopicRead.isError, undefined);
+  assert.match(pubTopicRead.structuredContent.content, /PUBLIC-TOPIC-STANDALONE-BODY/);
+
+  // 10) saveSettings 热重载：切为 read-only + lite 后 tools/list 立即收口
+  const settingsRes = await callRpc(handler, "saveSettings", {
+    writeMode: "read-only",
+    toolMode: "lite",
+    l2Enabled: false,
+  });
+  assert.equal(settingsRes.isError, undefined);
+  assert.equal(settingsRes.structuredContent.snapshot.settings.writeMode, "read-only");
+  assert.equal(settingsRes.structuredContent.snapshot.settings.toolMode, "lite");
+  assert.equal(settingsRes.structuredContent.snapshot.settings.l2Enabled, false);
+  const toolsAfterReadonly = (await handler.handleMethod("tools/list", {})).tools.map((tool) => tool.name);
+  assert.equal(toolsAfterReadonly.includes("memory_append"), false, "切回 read-only 后写工具应立即消失");
+  assert.equal(toolsAfterReadonly.includes("shiori_open_panel"), true);
+  assert.ok(settingsRes.structuredContent.snapshot.timeline.length >= 2, "时间线应记录本次闭环产生的变更");
+});
+
+test("0.6 旧库保护：getSnapshot 提示升级、initLibrary 拒写 UPGRADE_REQUIRED、upgradeCopy 复制升级且源库逐字节不变", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-mcp-app-upgrade06-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const legacyRoot = path.join(base, "legacy-06");
+  const targetRoot = path.join(base, "upgraded-07");
+  const cfgFile = path.join(base, "shiori-antigravity.json");
+
+  await mkdir(path.join(legacyRoot, "persona"), { recursive: true });
+  await mkdir(path.join(legacyRoot, "scopes", "amber", "topics"), { recursive: true });
+  await writeFile(path.join(legacyRoot, "persona", "amber.md"), "# 0.6 琥珀\n\nLEGACY-06-PERSONA\n", "utf8");
+  await writeFile(path.join(legacyRoot, "scopes", "amber", "core.md"), "# 0.6 核心\n- LEGACY-06-CORE\n", "utf8");
+  await writeFile(
+    path.join(legacyRoot, "scopes", "amber", "topics", "old-note.md"),
+    '---\nkey: "old-note"\ntitle: "旧专题"\nsummary: "0.6 遗留专题"\nupdated: "2026-11-01T00:00:00.000Z"\nscopeId: "amber"\n---\nLEGACY-06-TOPIC-BODY\n',
+    "utf8",
+  );
+  const beforeHashes = await snapshotTreeHashes(legacyRoot);
+
+  // 指向 0.6 旧库（且故意开启 controlled），standalone runtime 应降级只读启动而非崩溃
+  await writeFile(cfgFile, `${JSON.stringify({ dataRoot: legacyRoot, writeMode: "controlled" }, null, 2)}\n`, "utf8");
+  const runtime = await createStandaloneMcpRuntime({ env: { SHIORI_AG_CONFIG: cfgFile } });
+  const { handler } = runtime;
+
+  const snapLegacy = (await callRpc(handler, "getSnapshot", {})).structuredContent;
+  assert.equal(snapLegacy.ok, true);
+  assert.equal(snapLegacy.upgradeRequired, true);
+  assert.equal(snapLegacy.needsInit, false);
+  assert.equal(snapLegacy.libraryKind, "legacy-0.6");
+
+  // initLibrary 必须拦截 0.6 旧库
+  const initBlocked = await callRpc(handler, "initLibrary", { dataRoot: legacyRoot });
+  assert.equal(initBlocked.isError, true);
+  assert.equal(initBlocked.structuredContent.error.code, "UPGRADE_REQUIRED");
+
+  // 直接写旧库也必须拦截
+  const writeBlocked = await callRpc(handler, "saveCore", { scopeId: "amber", content: "illegal" });
+  assert.equal(writeBlocked.isError, true);
+  assert.equal(writeBlocked.structuredContent.error.code, "UPGRADE_REQUIRED");
+
+  // 源库此时必须逐字节不变
+  assert.deepEqual(await snapshotTreeHashes(legacyRoot), beforeHashes);
+
+  // upgradeCopy 独立复制升级
+  const upgradeRes = await callRpc(handler, "upgradeCopy", {
+    sourceRoot: legacyRoot,
+    targetRoot,
+  });
+  assert.equal(upgradeRes.isError, undefined, JSON.stringify(upgradeRes.structuredContent));
+  assert.equal(upgradeRes.structuredContent.ok, true);
+  assert.ok(upgradeRes.structuredContent.copiedFiles.length >= 3);
+  assert.equal(upgradeRes.structuredContent.snapshot.libraryKind, "v07");
+  assert.equal(upgradeRes.structuredContent.snapshot.upgradeRequired, false);
+  assert.match(upgradeRes.structuredContent.snapshot.core.body, /LEGACY-06-CORE/);
+  assert.match(
+    upgradeRes.structuredContent.snapshot.personas.find((p) => p.id === "amber").content,
+    /LEGACY-06-PERSONA/,
+  );
+
+  // 验证 0.6 源库升级后依然逐字节完全一致（无任何新建文件或修改）
+  assert.deepEqual(await snapshotTreeHashes(legacyRoot), beforeHashes);
+  assert.equal(await exists(path.join(legacyRoot, ".shiori-library.json")), false);
+  assert.equal(await exists(path.join(legacyRoot, ".shiori-tx")), false);
+  assert.equal(await exists(path.join(legacyRoot, ".shiori-binding")), false);
+});
+
+test("真实 stdio 子进程：server.mjs 启动 MCP App 面板、独立初始化并热重载服务模型工具", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-mcp-app-stdio-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const pluginData = path.join(base, "plugin-data");
+  const cfgFile = path.join(pluginData, "shiori-antigravity.json");
+  const mockPanelHtml = path.join(base, "panel.html");
+  await writeFile(mockPanelHtml, "<!doctype html><html><body>Stdio Panel</body></html>", "utf8");
+
+  const mcp = spawnStandaloneMcp({
+    PLUGIN_DATA: pluginData,
+    SHIORI_AG_CONFIG: cfgFile,
+    SHIORI_AG_PANEL_HTML: mockPanelHtml,
+  });
+  t.after(() => mcp.close());
+
+  const init = await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  assert.equal(init.result.serverInfo.name, "shiori");
+
+  const resList = await mcp.request("resources/list", {});
+  assert.equal(resList.result.resources[0].uri, PANEL_RESOURCE_URI);
+
+  const resRead = await mcp.request("resources/read", { uri: PANEL_RESOURCE_URI });
+  assert.match(resRead.result.contents[0].text, /Stdio Panel/);
+
+  const opened = await mcp.request("tools/call", { name: "shiori_open_panel", arguments: {} });
+  assert.equal(opened.result.structuredContent.needsInit, true);
+
+  const inited = await mcp.request("tools/call", {
+    name: "shiori_app_rpc",
+    arguments: {
+      action: "initLibrary",
+      payload: {
+        defaultPersona: "amber",
+        writeMode: "controlled",
+        toolMode: "standard",
+      },
+    },
+  });
+  assert.equal(inited.result.isError, undefined);
+  assert.equal(inited.result.structuredContent.snapshot.libraryKind, "v07");
+
+  // 确认 stdout 全行均为严格 JSON-RPC 2.0
+  for (const line of mcp.rawLines) {
+    const frame = JSON.parse(line);
+    assert.equal(frame.jsonrpc, "2.0");
+  }
+});
