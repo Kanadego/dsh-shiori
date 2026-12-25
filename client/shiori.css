@@ -402,22 +402,22 @@
 .si-root .si-auto-actions{min-width:0;margin:0;padding:0;border:0}
 .si-legacy [data-role="soul-edit-card"]>.dshi_row:first-child,.si-legacy [data-role="soul-edit-persona"]{display:none}
 .si-legacy .dshi_memEditor{width:100%;min-height:285px}
-.si-layout.compact{grid-template-columns:62px minmax(0,1fr)}
-.si-layout.compact nav :is(span,small,.si-usage){display:none}
+.si-root:not(.si-v07) .si-layout.compact{grid-template-columns:62px minmax(0,1fr)}
+.si-root:not(.si-v07) .si-layout.compact nav :is(span,small,.si-usage){display:none}
 @container shiori (max-width:1080px){
-.si-layout{grid-template-columns:62px minmax(0,1fr)}
-.si-layout nav :is(span,small,.si-usage,.fold){display:none}
-.si-columns aside{display:none}
-.si-columns,.si-columns:not(.reading){grid-template-columns:minmax(0,1fr)}
-.si-columns.reading{grid-template-columns:minmax(235px,40%) minmax(0,1fr)}
+.si-root:not(.si-v07) .si-layout{grid-template-columns:62px minmax(0,1fr)}
+.si-root:not(.si-v07) .si-layout nav :is(span,small,.si-usage,.fold){display:none}
+.si-root:not(.si-v07) .si-columns aside{display:none}
+.si-root:not(.si-v07) .si-columns,.si-root:not(.si-v07) .si-columns:not(.reading){grid-template-columns:minmax(0,1fr)}
+.si-root:not(.si-v07) .si-columns.reading{grid-template-columns:minmax(235px,40%) minmax(0,1fr)}
 }
 @container shiori (max-width:775px){
-.si-layout,.si-layout.compact{display:block}
-.si-root .si-btn.mobile{display:flex}
-.si-layout nav{display:none}
-.si-layout.opened nav{display:flex;position:absolute;inset:0 auto auto 0;width:190px;max-height:80vh;z-index:6;box-shadow:10px 14px 22px #190d1324}
-.si-layout.opened nav :is(span,small){display:inline}
-.si-layout main{padding:0 10px 12px;height:100%;scrollbar-gutter:auto}
+.si-root:not(.si-v07) .si-layout,.si-root:not(.si-v07) .si-layout.compact{display:block}
+.si-root:not(.si-v07) .si-btn.mobile{display:flex}
+.si-root:not(.si-v07) .si-layout nav{display:none}
+.si-root:not(.si-v07) .si-layout.opened nav{display:flex;position:absolute;inset:0 auto auto 0;width:190px;max-height:80vh;z-index:6;box-shadow:10px 14px 22px #190d1324}
+.si-root:not(.si-v07) .si-layout.opened nav :is(span,small){display:inline}
+.si-root:not(.si-v07) .si-layout main{padding:0 10px 12px;height:100%;scrollbar-gutter:auto}
 .si-columns.reading{display:block}
 .si-columns.reading .si-list{display:none}
 .si-gauges,.si-compare,.si-shortcuts{grid-template-columns:1fr}

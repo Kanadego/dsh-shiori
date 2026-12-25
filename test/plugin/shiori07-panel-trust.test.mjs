@@ -1280,3 +1280,88 @@ test("T27 R4：panelConflictAuthorize 仅放行 DSH 且 trustedAdmin/admin 严�
     assert.deepEqual(panelConflictAuthorize(null, access), { allowed: false, reason: "panel-admin-required" });
   }
 });
+
+test("真机联调回归：DSH 0.3.0-rc.4 systemPrompt 数组注册项探测、无外置 bindingPolicy 的共享授权与 resolveConflict 正文真落盘", async (t) => {
+  const { detectCompletePromptSections, detectCompleteSectionsForScope } = await import("../../src/plugin/bindings.mjs");
+  const spV03 = {
+    layers: {
+      global: {
+        sections: new Map([
+          ["active-complete", [{ definition: { name: "active-complete", complete: true }, disposedAt: undefined }]],
+          ["retired-complete", [{ definition: { name: "retired-complete", complete: true }, disposedAt: 100 }]],
+        ]),
+      },
+      chainLayers(scope) {
+        return scope === "custom"
+          ? [{ sections: new Map([["scoped-complete", [{ definition: { name: "scoped-complete", complete: true } }]]]) }]
+          : [];
+      },
+    },
+  };
+  const globalProbe = detectCompletePromptSections(spV03);
+  assert.equal(globalProbe.state, "ok");
+  assert.deepEqual(globalProbe.sections, [{ name: "active-complete", scope: "global" }]);
+  const scopedProbe = detectCompleteSectionsForScope(spV03, "custom");
+  assert.equal(scopedProbe.state, "ok");
+  assert.deepEqual(scopedProbe.sections.map((s) => s.name).sort(), ["active-complete", "scoped-complete"]);
+
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-live-regress-"));
+  t.after(() => rm(roots, RM_OPTS));
+  const dataRoot = path.join(roots, "data");
+  const stateRoot = path.join(roots, "state");
+  const controller = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "amber", l2: { enabled: false },
+  }, { bindings: controllerBindings() });
+  await controller.start();
+  try {
+    const rpcCtx = {
+      source: "panel-rpc",
+      principal: { kind: "owner", id: "local" },
+      session: { id: "sess-live-1", header: {} },
+    };
+
+    // 1) 无外置 bindingPolicy 时，真实 DSH 生产模式仍可读写共享授权
+    const shareRes = await controller.management.updateSharingAccess(rpcCtx, {
+      action: "onboarding-share", personaIds: ["amber"], hosts: ["dsh", "antigravity"],
+    });
+    assert.equal(shareRes.ok, true);
+    const overview = await controller.management.getSharingOverview(rpcCtx, {});
+    assert.equal(overview.ok, true);
+    const amberGrant = overview.personas.find((p) => p.personaId === "amber");
+    assert.equal(amberGrant?.antigravity?.granted, true);
+
+    // 2) resolveConflict manual-merge 必须把 merged 正文真落盘到 persona/amber.md 并解冻
+    const cStore = createConflictStore({ dataRoot });
+    const rec = await cStore.recordPersonaConflictAndFreeze({
+      scopeId: "amber",
+      operationId: "live-reg-conflict-1",
+      candidate: {
+        kind: "persona",
+        target: "amber",
+        base: "原人设正文",
+        current: "DSH 修订正文",
+        proposed: "AG 修订正文",
+        baseRevision: "rev-0",
+        currentRevision: "rev-1",
+        reason: "并发人设修改",
+      },
+    });
+    const listBefore = await controller.management.listConflicts(rpcCtx, { includeResolved: false });
+    assert.equal(listBefore.conflicts.length, 1);
+    const resolved = await controller.management.resolveConflict(rpcCtx, {
+      candidateId: listBefore.conflicts[0].candidateId,
+      resolution: "manual-merge",
+      expectedRev: "rev-1",
+      operationId: "live-reg-resolve-1",
+      manualBody: "最终人工合并定稿正文",
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.status, "resolved");
+    assert.equal(resolved.unfreeze, true);
+    const viewAfter = await controller.management.getMemoryView(rpcCtx, {});
+    assert.equal(viewAfter.l0.text, "最终人工合并定稿正文");
+  } finally {
+    await controller.stop();
+  }
+});

@@ -1218,7 +1218,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.match(textOf(panel), /只删 dataRoot，stateRoot 与 DSH 配置不受影响/);
 });
 
-test("RPC 与降级：只调用既有 0.6 方法、真实加载适配、配置命名空间缺失提示与 Ctrl/Cmd+K 搜索", async t => {
+test("RPC 与降级：wire 28 真实加载适配、旧端降级、配置命名空间缺失提示与 Ctrl/Cmd+K 搜索", async t => {
   const loaded = await mountPanel(t, fixture(), {
     noInject: true,
     callV07: true,
@@ -1230,6 +1230,10 @@ test("RPC 与降级：只调用既有 0.6 方法、真实加载适配、配置�
         return { scope: "amber", nodes: [{ id: "s1", title: "验收节奏", vitality: "evergreen", triggers: ["验收"], content: "正文", revision: "rev-s1" }], edges: [], deliveries: [{ deliveryId: "d1", at: "2026-12-24 21:00", cards: [{ sparkId: "s1" }], source: "对话" }], deliveryStats: { rounds: 10, totalDelivered: 8 } };
       },
       getTimeline: () => ({ items: [{ id: "tl1", at: "2026-12-24 21:10", host: "DSH 端", kind: "人设与核心", target: "琥珀 人设卡", detail: "更新了一句正文", runId: "run-h1" }] }),
+      getPanelContext: () => ({ ok: true, entry: "dsh-admin", host: "dsh", allowed: true, trustedAdmin: true, publicOnly: false }),
+      listConflicts: () => ({ ok: true, scopeId: "amber", conflicts: [], total: 0 }),
+      getSharingOverview: () => ({ ok: true, scopeId: "amber", personas: [{ personaId: "amber", name: "amber", granted: true, dsh: { granted: true }, antigravity: { granted: false } }] }),
+      getRecallDiagnostics: () => ({ ok: true, scopeId: "amber", days: 7, totalRounds: 10, deliveredRounds: 8, neverTriggered: [], highFrequencyLowUse: [], recentRecords: { items: [] } }),
     },
   });
   assert.ok(loaded.panel.find(".si-v07"), "真实加载路径也应渲染 0.7 面板");
@@ -1239,14 +1243,19 @@ test("RPC 与降级：只调用既有 0.6 方法、真实加载适配、配置�
   assert.match(textOf(loaded.panel), /验收流程/);
   assert.match(textOf(loaded.panel), /1 篇/);
   assertNoRawTerms(loaded.panel, "真实加载专题页");
+  await tap(loaded.panel, "[data-goto=\"sharing\"]");
+  assert.match(textOf(loaded.panel), /各端与文件夹访问权限/);
   const methods = loaded.requests.map(r => r.method);
-  for (const m of methods) assert.ok(["getStatus", "getMemoryView", "getGraph", "getTimeline", "getAutoStatus"].includes(m), "真实加载不应调用未注册方法 " + m);
+  const allowedWire28 = ["getStatus", "getMemoryView", "getGraph", "getTimeline", "getAutoStatus", "getPanelContext", "listConflicts", "getSharingOverview", "getRecallDiagnostics"];
+  for (const m of methods) assert.ok(allowedWire28.includes(m), "真实加载不应调用非预期方法 " + m);
   assert.ok(methods.includes("getStatus"));
   assert.ok(methods.includes("getMemoryView"));
   assert.ok(methods.includes("getGraph"));
   assert.ok(methods.includes("getTimeline"));
-  assert.equal(loaded.requests.filter(r => r.via === "callV07").length, 0, "不得调用任何未注册的 callV07 通道");
-  assert.equal(loaded.requests.filter(r => ["getPanelContext", "listConflicts", "getSharingOverview", "getRecallDiagnostics", "resolveConflict", "updateSharingAccess", "mutateSparkLink"].includes(r.method)).length, 0);
+  assert.ok(methods.includes("getPanelContext"));
+  assert.ok(methods.includes("listConflicts"));
+  assert.ok(methods.includes("getSharingOverview"));
+  assert.ok(methods.includes("getRecallDiagnostics"));
 
   const noScope = await mountPanel(t, fixture(), { tab: "settings", noConfigScope: true });
   assert.ok(noScope.panel.find("#v07SettingsUnavailable"), "无设置命名空间时应明确提示");

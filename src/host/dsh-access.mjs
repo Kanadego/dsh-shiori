@@ -36,7 +36,7 @@ export const DSH_DANGEROUS_IDENTITY_FIELDS = Object.freeze([
   'visibility',
 ]);
 
-const DSH_ALLOWED_MAIN_ORIGINS = new Set(['main', 'user', 'direct', 'host']);
+const DSH_ALLOWED_MAIN_ORIGINS = new Set(['main', 'user', 'direct', 'host', 'rewind', 'side']);
 const DSH_POLICY_EVENTS = new Set(['session-start', 'turn', 'tool', 'resume', 'compact']);
 export const DSH_POLICY_ACTIONS = Object.freeze(['read', 'search', 'inject', 'write', 'resolve', 'manage']);
 export const DSH_POLICY_RESOURCE_KINDS = Object.freeze(['persona', 'core', 'topic', 'spark', 'candidate', 'group']);
@@ -45,6 +45,29 @@ export function isPlainRecord(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+/**
+ * 宿主运行期对象判定（用于真实 DSH 的 Session / Agent / Principal / Header）：
+ * 既接受普通字面量对象，也接受真实宿主的类实例与 Proxy，同时拒绝原始值、数组、函数及内建非记录类型。
+ */
+export function isHostRecord(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (
+    value instanceof Date
+    || value instanceof RegExp
+    || value instanceof Map
+    || value instanceof Set
+    || value instanceof WeakMap
+    || value instanceof WeakSet
+    || value instanceof Error
+    || value instanceof Promise
+    || ArrayBuffer.isView(value)
+    || value instanceof ArrayBuffer
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -98,7 +121,7 @@ export function resolveDshWorkspace({
   }
 
   const targetSession = session ?? agent?.session ?? null;
-  if (!isPlainRecord(targetSession) || typeof targetSession.id !== 'string' || targetSession.id.length === 0) {
+  if (!isHostRecord(targetSession) || typeof targetSession.id !== 'string' || targetSession.id.length === 0) {
     return Object.freeze({ kind: 'unknown' });
   }
 
@@ -142,7 +165,7 @@ function normalizePrincipalCheck(trustedContext, requireOwnerPrincipal) {
   const principal = hasPrincipalField ? trustedContext.principal : null;
 
   if (hasPrincipalField) {
-    if (!isPlainRecord(principal)
+    if (!isHostRecord(principal)
       || principal.kind !== 'owner'
       || principal.verified === false
       || ['tool', 'model', 'subagent', 'untrusted'].includes(principal.source)) {
@@ -178,17 +201,17 @@ export function inspectDshIdentity({
     }
     const principalCheck = normalizePrincipalCheck(trustedContext, requireOwnerPrincipal);
     forgedReasons.push(...principalCheck.reasons);
-    if (hasRpcSource && trustedContext.agent !== undefined && trustedContext.agent !== null && !isPlainRecord(trustedContext.agent)) {
+    if (hasRpcSource && trustedContext.agent !== undefined && trustedContext.agent !== null && !isHostRecord(trustedContext.agent)) {
       forgedReasons.push('malformed-agent');
     }
   } else if (requireOwnerPrincipal) {
     forgedReasons.push('missing-owner-principal');
   }
 
-  if (agent !== null && agent !== undefined && !isPlainRecord(agent)) {
+  if (agent !== null && agent !== undefined && !isHostRecord(agent)) {
     forgedReasons.push('malformed-agent');
   }
-  if (isPlainRecord(agent)) {
+  if (isHostRecord(agent)) {
     // 禁止从 agent 顶层伪造 rootSessionId / role / principal（只能来自 session.header / trustedContext）
     if (Object.hasOwn(agent, 'rootSessionId') || Object.hasOwn(agent, 'role') || Object.hasOwn(agent, 'principal')) {
       forgedReasons.push('forged-agent-identity-override');
@@ -197,25 +220,25 @@ export function inspectDshIdentity({
 
   const targetSession = (isPlainRecord(trustedContext) ? (trustedContext.session ?? trustedContext.agent?.session) : null)
     ?? session
-    ?? (isPlainRecord(agent) ? agent.session : null)
+    ?? (isHostRecord(agent) ? agent.session : null)
     ?? null;
 
-  if (targetSession !== null && targetSession !== undefined && !isPlainRecord(targetSession)) {
+  if (targetSession !== null && targetSession !== undefined && !isHostRecord(targetSession)) {
     forgedReasons.push('malformed-session');
   }
-  if (isPlainRecord(targetSession) && (Object.hasOwn(targetSession, 'role') || Object.hasOwn(targetSession, 'principal'))) {
+  if (isHostRecord(targetSession) && (Object.hasOwn(targetSession, 'role') || Object.hasOwn(targetSession, 'principal'))) {
     forgedReasons.push('forged-session-identity-override');
   }
 
-  const rawSessionId = isPlainRecord(targetSession) ? targetSession.id : null;
+  const rawSessionId = isHostRecord(targetSession) ? targetSession.id : null;
   const sessionId = typeof rawSessionId === 'string' && rawSessionId.length > 0 ? rawSessionId : null;
-  const header = isPlainRecord(targetSession) ? targetSession.header : undefined;
+  const header = isHostRecord(targetSession) ? targetSession.header : undefined;
 
   let hasSubagentSignal = false;
   let resolvedRootSessionId = null;
 
   if (header !== undefined && header !== null) {
-    if (!isPlainRecord(header)) {
+    if (!isHostRecord(header)) {
       forgedReasons.push('malformed-header');
     } else {
       const origin = header.origin;
@@ -253,7 +276,7 @@ export function inspectDshIdentity({
   }
 
   // session 顶层 rootSessionId（若宿主直接挂在 session 上）需与 header 保持一致，不得借权
-  if (isPlainRecord(targetSession) && Object.hasOwn(targetSession, 'rootSessionId')
+  if (isHostRecord(targetSession) && Object.hasOwn(targetSession, 'rootSessionId')
     && targetSession.rootSessionId !== undefined && targetSession.rootSessionId !== null) {
     const sRoot = targetSession.rootSessionId;
     if (typeof sRoot !== 'string' || sRoot.length === 0) {
@@ -270,8 +293,8 @@ export function inspectDshIdentity({
   }
 
   const candidateStoreId = storeId
-    ?? (isPlainRecord(targetSession) ? targetSession.storeId : null)
-    ?? (isPlainRecord(header) ? header.storeId : null)
+    ?? (isHostRecord(targetSession) ? targetSession.storeId : null)
+    ?? (isHostRecord(header) ? header.storeId : null)
     ?? null;
   const resolvedStoreId = typeof candidateStoreId === 'string' && candidateStoreId.length > 0
     ? candidateStoreId

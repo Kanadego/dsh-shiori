@@ -85,23 +85,47 @@ async function resolveDshModule(specifier, expectedExports, injected) {
  *   调用方绝不得据此宣称 L0/L1 有效（诚实度要求，见 controller completeProbe）。
  * systemPrompt 本身不存在（无 complete-prompt 组合服务）视为未命中（none）。
  */
+function sectionEntryEntries(sections) {
+  if (sections === null || typeof sections !== "object") return null;
+  if (typeof sections.entries === "function") return sections.entries();
+  if (sections.data instanceof Map) return sections.data.entries();
+  return null;
+}
+
+/**
+ * 解析单条 section 注册项（兼容 DSH 0.2.x 的 definition 对象与 0.3.0-rc.4 的
+ * Array<{ definition, disposedAt? }> 注册列表）：返回当前生效的 definition，无则返回 null。
+ */
+function activeSectionDefinition(entry) {
+  if (Array.isArray(entry)) {
+    let active = null;
+    for (const registration of entry) {
+      if (registration && typeof registration === "object" && registration.disposedAt === undefined) {
+        active = registration.definition ?? registration;
+      }
+    }
+    return active;
+  }
+  if (entry && typeof entry === "object") {
+    if (Object.hasOwn(entry, "definition")) {
+      return entry.disposedAt === undefined ? entry.definition : null;
+    }
+    return entry;
+  }
+  return null;
+}
+
 export function detectCompletePromptSections(systemPrompt) {
   if (systemPrompt === null || systemPrompt === undefined) return { state: "none", sections: [] };
-  let sections;
   try {
     const layers = systemPrompt.layers;
     if (layers === null || typeof layers !== "object") return { state: "unavailable", sections: [] };
-    sections = layers.global?.sections;
-    if (sections === null || typeof sections !== "object") return { state: "unavailable", sections: [] };
-    const entries = typeof sections.entries === "function"
-      ? sections.entries()
-      : sections.data instanceof Map
-        ? sections.data.entries()
-        : null;
+    const entries = sectionEntryEntries(layers.global?.sections);
     if (entries === null) return { state: "unavailable", sections: [] };
     const found = [];
-    for (const [name, section] of entries) {
-      if (section?.complete === true) found.push({ name: String(name), scope: "global" });
+    for (const [name, entry] of entries) {
+      const def = activeSectionDefinition(entry);
+      if (def?.complete === true) found.push({ name: String(name), scope: "global" });
     }
     return { state: found.length > 0 ? "ok" : "none", sections: found };
   } catch {
@@ -112,16 +136,12 @@ export function detectCompletePromptSections(systemPrompt) {
 /**
  * B2 运行期探测：**本次 assembly 的 scope** 里生效的 complete:true section。
  *
- * 宿主 dsh-system-prompt 的 enforce 逻辑（lib/index.js:380-403）在 waterfall
- * 之前就按本次 scope 合并 sectionDefinitions 并收集 completeSections，而交给
- * waterfall 的 assembly.sections 已被映射成 {name,text[,interpolate]}——**不再
- * 携带 complete 标记**（:385-393）。因此运行期不能用入口 section 的 complete
- * 字段判定；这里用与宿主同一份合并结果（layers.merge(scope, layer=>layer.sections)）
- * 在本 scope 内判定，绝不跨 scope 推断全局。
+ * 宿主 dsh-system-prompt 在 waterfall 之前按本次 scope 合并 sectionDefinitions
+ * 并收集 completeSections，而交给 waterfall 的 assembly.sections 不再携带
+ * complete 标记。本函数兼容 0.3.0-rc.4 的 layers.chainLayers(scope) + 注册数组
+ * 以及 0.2.x 的 layers.merge(scope, layer => layer.sections)。
  *
- * 返回三态：{ state: "ok", sections }（本 scope 确实有 complete section，
- * 本次装配的 sections 会被 [completeSection] 整体替换）/
- * { state: "none", sections: [] }（本 scope 没有）/
+ * 返回三态：{ state: "ok", sections } / { state: "none", sections: [] } /
  * { state: "unavailable", sections: [] }（注册表不可读——不可判定）。
  */
 export function detectCompleteSectionsForScope(systemPrompt, scope) {
@@ -129,12 +149,32 @@ export function detectCompleteSectionsForScope(systemPrompt, scope) {
   try {
     const layers = systemPrompt.layers;
     if (layers === null || typeof layers !== "object") return { state: "unavailable", sections: [] };
-    if (typeof layers.merge !== "function") return { state: "unavailable", sections: [] };
-    const merged = layers.merge(scope, (layer) => layer.sections);
-    if (!(merged instanceof Map)) return { state: "unavailable", sections: [] };
+    const effective = new Map();
+    if (typeof layers.chainLayers === "function" && layers.global) {
+      const scopeLayers = layers.chainLayers(scope);
+      if (!Array.isArray(scopeLayers)) return { state: "unavailable", sections: [] };
+      const visibleLayers = [layers.global, ...scopeLayers];
+      for (const layer of visibleLayers) {
+        const entries = sectionEntryEntries(layer?.sections);
+        if (entries === null) return { state: "unavailable", sections: [] };
+        for (const [name, entry] of entries) {
+          const def = activeSectionDefinition(entry);
+          if (def !== null) effective.set(String(name), def);
+        }
+      }
+    } else if (typeof layers.merge === "function") {
+      const merged = layers.merge(scope, (layer) => layer.sections);
+      if (!(merged instanceof Map)) return { state: "unavailable", sections: [] };
+      for (const [name, entry] of merged) {
+        const def = activeSectionDefinition(entry);
+        if (def !== null) effective.set(String(name), def);
+      }
+    } else {
+      return { state: "unavailable", sections: [] };
+    }
     const found = [];
-    for (const [name, section] of merged) {
-      if (section?.complete === true) found.push({ name: String(name), scope: scope === undefined ? "global" : String(scope) });
+    for (const [name, def] of effective) {
+      if (def?.complete === true) found.push({ name, scope: scope === undefined ? "global" : String(scope) });
     }
     return { state: found.length > 0 ? "ok" : "none", sections: found };
   } catch {

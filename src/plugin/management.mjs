@@ -2440,6 +2440,7 @@ export function createManagement(deps) {
     getSemanticConfig: deps.getSemanticConfig ?? null,
     getNotificationSupport: deps.getNotificationSupport ?? null,
     maxCharsFor: deps.maxCharsFor ?? null,
+    applyResolvedContent: deps.applyResolvedContent ?? null,
   });
 
   // 当调用来自 DSH Gateway 认证的 owner panel-rpc 且调用方未显式覆写 panel 信封时，

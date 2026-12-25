@@ -439,22 +439,22 @@ window.__ModuleLoader__.load({
       ".si-root .si-auto-actions{min-width:0;margin:0;padding:0;border:0}" +
       ".si-legacy [data-role=\"soul-edit-card\"]>.dshi_row:first-child,.si-legacy [data-role=\"soul-edit-persona\"]{display:none}" +
       ".si-legacy .dshi_memEditor{width:100%;min-height:285px}" +
-      ".si-layout.compact{grid-template-columns:62px minmax(0,1fr)}" +
-      ".si-layout.compact nav :is(span,small,.si-usage){display:none}" +
+      ".si-root:not(.si-v07) .si-layout.compact{grid-template-columns:62px minmax(0,1fr)}" +
+      ".si-root:not(.si-v07) .si-layout.compact nav :is(span,small,.si-usage){display:none}" +
       "@container shiori (max-width:1080px){" +
-      ".si-layout{grid-template-columns:62px minmax(0,1fr)}" +
-      ".si-layout nav :is(span,small,.si-usage,.fold){display:none}" +
-      ".si-columns aside{display:none}" +
-      ".si-columns,.si-columns:not(.reading){grid-template-columns:minmax(0,1fr)}" +
-      ".si-columns.reading{grid-template-columns:minmax(235px,40%) minmax(0,1fr)}" +
+      ".si-root:not(.si-v07) .si-layout{grid-template-columns:62px minmax(0,1fr)}" +
+      ".si-root:not(.si-v07) .si-layout nav :is(span,small,.si-usage,.fold){display:none}" +
+      ".si-root:not(.si-v07) .si-columns aside{display:none}" +
+      ".si-root:not(.si-v07) .si-columns,.si-root:not(.si-v07) .si-columns:not(.reading){grid-template-columns:minmax(0,1fr)}" +
+      ".si-root:not(.si-v07) .si-columns.reading{grid-template-columns:minmax(235px,40%) minmax(0,1fr)}" +
       "}" +
       "@container shiori (max-width:775px){" +
-      ".si-layout,.si-layout.compact{display:block}" +
-      ".si-root .si-btn.mobile{display:flex}" +
-      ".si-layout nav{display:none}" +
-      ".si-layout.opened nav{display:flex;position:absolute;inset:0 auto auto 0;width:190px;max-height:80vh;z-index:6;box-shadow:10px 14px 22px #190d1324}" +
-      ".si-layout.opened nav :is(span,small){display:inline}" +
-      ".si-layout main{padding:0 10px 12px;height:100%;scrollbar-gutter:auto}" +
+      ".si-root:not(.si-v07) .si-layout,.si-root:not(.si-v07) .si-layout.compact{display:block}" +
+      ".si-root:not(.si-v07) .si-btn.mobile{display:flex}" +
+      ".si-root:not(.si-v07) .si-layout nav{display:none}" +
+      ".si-root:not(.si-v07) .si-layout.opened nav{display:flex;position:absolute;inset:0 auto auto 0;width:190px;max-height:80vh;z-index:6;box-shadow:10px 14px 22px #190d1324}" +
+      ".si-root:not(.si-v07) .si-layout.opened nav :is(span,small){display:inline}" +
+      ".si-root:not(.si-v07) .si-layout main{padding:0 10px 12px;height:100%;scrollbar-gutter:auto}" +
       ".si-columns.reading{display:block}" +
       ".si-columns.reading .si-list{display:none}" +
       ".si-gauges,.si-compare,.si-shortcuts{grid-template-columns:1fr}" +
@@ -10575,8 +10575,35 @@ window.__ModuleLoader__.load({
     function v07AdoptSharing(S, raw) {
       var value = v07Unwrap(raw);
       if (!value || typeof value !== "object") return;
+      S._sharingReady = true;
       var list = Array.isArray(value) ? value : (Array.isArray(value.personas) ? value.personas : null);
-      if (list) { S.personas = list.map(v07NormalizePersona); return; }
+      if (list) {
+        var existingById = {};
+        (Array.isArray(S.personas) ? S.personas : []).forEach(function (item) { existingById[String(item.id)] = item; });
+        list.forEach(function (item) {
+          var pid = String(item.personaId || item.id || item.name || "");
+          if (!pid) return;
+          var prev = existingById[pid];
+          var agGranted = Boolean((item.antigravity && (item.antigravity.granted || item.antigravity.hostAllowed)) || item.sharedToAg);
+          var dshGranted = item.dsh ? Boolean(item.dsh.granted || item.dsh.hostAllowed) : true;
+          var grants = Array.isArray(item.grants) ? item.grants.slice() : [
+            { host: "DSH 端", workspace: "全部工作区", status: dshGranted ? "active" : "revoked" },
+            { host: "Antigravity 端", workspace: "全部工作区", status: agGranted ? "active" : "revoked" }
+          ];
+          if (prev) {
+            prev.sharedToAg = agGranted;
+            prev.grants = grants;
+          } else {
+            var created = v07NormalizePersona({ id: pid, name: item.name || pid, sharedToAg: agGranted, grants: grants });
+            S.personas.push(created);
+            existingById[pid] = created;
+          }
+        });
+        if (value.globalFallbackPersona && typeof value.globalFallbackPersona === "object" && value.globalFallbackPersona.dsh) {
+          S.globalFallbackPersona = String(value.globalFallbackPersona.dsh);
+        }
+        return;
+      }
       if (Array.isArray(value.grants)) {
         S.personas.forEach(function (p) { p.grants = []; });
         value.grants.forEach(function (g) {
@@ -10592,7 +10619,20 @@ window.__ModuleLoader__.load({
       var d = value.diag && typeof value.diag === "object" ? value.diag : value;
       Object.keys(d).forEach(function (k) {
         if (k === "neverDelivered" || k === "lowUse" || k === "recentRounds") { if (Array.isArray(d[k])) S.diag[k] = d[k]; }
-        else if (d[k] !== undefined && typeof d[k] !== "object") S.diag[k] = d[k];
+        else if (k === "neverTriggered" && Array.isArray(d[k])) {
+          S.diag.neverDelivered = d[k].map(function (x) {
+            var node = typeof x === "string" ? S.sparks.find(function (sp) { return sp.id === x; }) : x;
+            return { id: String(node && (node.id || node.sparkId) || x.id || x), title: (node && node.title) || "闪回卡片", tag: (node && node.tag) || "", reason: (node && node.reason) || "尚未被对话触发过", draft: "" };
+          });
+        } else if (k === "highFrequencyLowUse" && Array.isArray(d[k])) {
+          S.diag.lowUse = d[k].map(function (x) {
+            return { id: String(x.id || x.sparkId || ""), title: x.title || "闪回卡片", deliveries: Number(x.deliveries || x.delivered || 0), reason: x.reason || "弹出过多次但没有被继续使用" };
+          });
+        } else if (k === "recentRecords" && d[k] && Array.isArray(d[k].items)) {
+          S.diag.recentRounds = d[k].items.map(function (r) {
+            return { time: r.at || "", host: "DSH 端", cards: Array.isArray(r.deliveredIds) ? r.deliveredIds.map(function (id) { var sp = S.sparks.find(function (x) { return x.id === String(id); }); return sp ? sp.title : String(id); }) : [], outcome: Array.isArray(r.deliveredIds) && r.deliveredIds.length ? "已送达" : "未命中", note: "", detail: "" };
+          });
+        } else if (d[k] !== undefined && typeof d[k] !== "object") S.diag[k] = d[k];
       });
     }
     function v07AdoptRealReview(Ss, view) {
@@ -10726,12 +10766,14 @@ window.__ModuleLoader__.load({
         if (cfgSnap) applyConfigToModel(S, cfgSnap);
         var viewR = await rpc("getMemoryView", { includeDirectory: true, review: "all", archivedSparks: true });
         var results = await Promise.all([
-          Promise.resolve({ ok: true, value: null }),
-          Promise.resolve({ ok: true, value: null }),
+          callV07("getPanelContext", { entry: "dsh-admin" }),
+          callV07("listConflicts", { includeResolved: false }),
           rpc("getGraph", {}).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }),
           rpc("getGraph", { level: 1 }).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }),
           rpc("getTimeline", { offset: 0, limit: 100 }).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }),
-          rpc("getAutoStatus", {}).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; })
+          rpc("getAutoStatus", {}).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }),
+          callV07("getSharingOverview", {}),
+          callV07("getRecallDiagnostics", { days: 7 })
         ]);
         var view = v07Unwrap(viewR) || {};
         var statusCaps = S.rawStatus.capabilities || {};
@@ -10844,6 +10886,29 @@ window.__ModuleLoader__.load({
         });
         S.history.sort(function (a, b) { return String(b.time).localeCompare(String(a.time)); });
         S.conflicts = [];
+        if (results[0] && results[0].ok && results[0].value) {
+          var pctx = v07Unwrap(results[0].value);
+          if (pctx && typeof pctx === "object") {
+            if (pctx.host === "antigravity") S.hostMode = "antigravity";
+            else if (pctx.publicOnly === true) S.hostMode = "public";
+            if (typeof pctx.trustedAdmin === "boolean") S.trustedAdmin = pctx.trustedAdmin && !(S.rawStatus.readOnly === true || p.readOnly === true);
+          }
+        }
+        if (results[1] && results[1].ok && results[1].value) {
+          v07AdoptConflicts(S, results[1].value);
+          S.conflicts.forEach(function (cf) {
+            if (cf.kind === "persona" && cf.status !== "resolved") {
+              var ps = S.personas.find(function (x) { return x.id === cf.targetId; });
+              if (ps) ps.frozen = true;
+            }
+          });
+        }
+        if (results[6] && results[6].ok && results[6].value) {
+          v07AdoptSharing(S, results[6].value);
+        }
+        if (results[7] && results[7].ok && results[7].value) {
+          v07AdoptDiagnostics(S, results[7].value);
+        }
       }
 
       useEffect(function () {
@@ -11931,9 +11996,19 @@ window.__ModuleLoader__.load({
         if (!g || !canAdmin() || g.workspace === "全部公开") return;
         var next = g.status === "active" ? "revoked" : "active";
         var hostKey = v07HostKey(g.host);
-        var payload = { action: "toggle-grant", personaId: String(persona.id), granted: next === "active" };
-        if (hostKey) payload.hosts = [hostKey];
-        if (typeof g.workspace === "string" && g.workspace.length > 0 && g.workspace !== "all" && g.workspace !== "全部公开") {
+        var payload;
+        if (hostKey === "antigravity" && next === "revoked") {
+          var dshGrant = (persona.grants || []).find(function (x) { return v07HostKey(x.host) === "dsh" && x.status === "active"; });
+          payload = dshGrant
+            ? { action: "toggle-grant", personaId: String(persona.id), granted: true, hosts: ["dsh"] }
+            : { action: "toggle-grant", personaId: String(persona.id), granted: false };
+        } else if (hostKey === "antigravity" && next === "active") {
+          payload = { action: "toggle-grant", personaId: String(persona.id), granted: true, hosts: ["dsh", "antigravity"] };
+        } else {
+          payload = { action: "toggle-grant", personaId: String(persona.id), granted: next === "active" };
+          if (hostKey) payload.hosts = [hostKey];
+        }
+        if (typeof g.workspace === "string" && g.workspace.length > 0 && g.workspace !== "all" && g.workspace !== "全部公开" && g.workspace !== "全部工作区" && g.workspace !== "默认全部") {
           payload.workspaces = [g.workspace];
         }
         var res = await callV07("updateSharingAccess", payload);
@@ -11941,7 +12016,12 @@ window.__ModuleLoader__.load({
           toast("调整授权失败：" + v07Error(res.error), "err");
           return;
         }
-        g.status = next;
+        if (res.ok && res.value && res.value.overview && Array.isArray(res.value.overview.personas)) {
+          v07AdoptSharing(S, res.value.overview);
+        } else {
+          g.status = next;
+          if (hostKey === "antigravity") persona.sharedToAg = next === "active";
+        }
         paint();
         toast(next === "revoked" ? "已停用「" + persona.name + "」在 " + g.workspace + " 的授权" : "已重新允许「" + persona.name + "」在 " + g.workspace + " 的授权");
       }
@@ -11951,12 +12031,14 @@ window.__ModuleLoader__.load({
         var cards = S.personas.filter(function (x) { return x.id !== "global"; });
         var sharedIds = cards.filter(function (x) { return !!x.sharedToAg; }).map(function (x) { return String(x.id); });
         var unsharedIds = cards.filter(function (x) { return !x.sharedToAg; }).map(function (x) { return String(x.id); });
+        var lastOverview = null;
         if (sharedIds.length > 0) {
           var resShare = await callV07("updateSharingAccess", { action: "onboarding-share", personaIds: sharedIds, hosts: ["dsh", "antigravity"] });
           if (!resShare.ok && !resShare.unavailable) {
             toast("保存共享选择失败：" + v07Error(resShare.error), "err");
             return;
           }
+          if (resShare.ok && resShare.value && resShare.value.overview && Array.isArray(resShare.value.overview.personas)) lastOverview = resShare.value.overview;
         }
         for (var uiIdx = 0; uiIdx < unsharedIds.length; uiIdx++) {
           var resLimit = await callV07("updateSharingAccess", { action: "toggle-grant", personaId: unsharedIds[uiIdx], granted: true, hosts: ["dsh"] });
@@ -11964,21 +12046,26 @@ window.__ModuleLoader__.load({
             toast("保存共享选择失败：" + v07Error(resLimit.error), "err");
             return;
           }
+          if (resLimit.ok && resLimit.value && resLimit.value.overview && Array.isArray(resLimit.value.overview.personas)) lastOverview = resLimit.value.overview;
         }
-        S.personas.forEach(function (x) {
-          if (x.id !== "global" && Array.isArray(x.grants)) {
-            x.grants.forEach(function (g) {
-              if (String(g.host).toLowerCase().indexOf("antigravity") >= 0 && g.workspace !== "全部公开") g.status = x.sharedToAg ? "active" : "revoked";
-            });
-          }
-        });
+        if (lastOverview) {
+          v07AdoptSharing(S, lastOverview);
+        } else {
+          S.personas.forEach(function (x) {
+            if (x.id !== "global" && Array.isArray(x.grants)) {
+              x.grants.forEach(function (g) {
+                if (String(g.host).toLowerCase().indexOf("antigravity") >= 0 && g.workspace !== "全部公开") g.status = x.sharedToAg ? "active" : "revoked";
+              });
+            }
+          });
+        }
         closeDialog();
         toast("已保存共享选择：勾选的人设卡会共享给 Antigravity 使用");
       }
 
       function renderSharingPage() {
         if (restricted()) return h("div", { className: "si-stack" }, h("h2", null, "共享与授权"), h("div", { className: "si-paper" }, small("当前仅可查看公开内容，不展示私人人设、工作区路径与授权清单。")));
-        if (!p.v07Context || !p.v07Context.hostMode) return h("div", { className: "si-stack" }, h("h2", null, "共享与授权"), h("div", { className: "si-paper" }, small("当前宿主尚未提供跨端共享授权数据，请升级另一端的共享服务后再查看或调整。")));
+        if (!S._sharingReady && !(p.v07Context && p.v07Context.hostMode)) return h("div", { className: "si-stack" }, h("h2", null, "共享与授权"), h("div", { className: "si-paper" }, small("当前宿主尚未提供跨端共享授权数据，请升级另一端的共享服务后再查看或调整。")));
         var rows = [];
         S.personas.forEach(function (persona) {
           (Array.isArray(persona.grants) ? persona.grants : []).forEach(function (g, gi) { rows.push({ persona: persona, grant: g, gi: gi }); });
@@ -12016,12 +12103,18 @@ window.__ModuleLoader__.load({
           )
         );
       }      async function commitPlan(fields, content) {
-        var request = fields.kind === "archive-topic" ? fields : Object.assign({ kind: "group-adjustment", expectedBinding: S._reviewBinding || S._directoryBinding || S.scope }, S._reviewSignature ? { expectedSignature: S._reviewSignature } : {}, fields);
+        var useSig = fields.action !== "edit-topic" && S._reviewSignature;
+        var request = fields.kind === "archive-topic" ? fields : Object.assign({ kind: "group-adjustment", expectedBinding: S._reviewBinding || S._directoryBinding || S.scope }, useSig ? { expectedSignature: S._reviewSignature } : {}, fields);
         var plan = await rpc("previewPlan", request);
         if (!plan || !plan.planId) throw new Error("整理方案预览失败");
         var payload = { operationId: newOpId(), planId: plan.planId, planDigest: plan.planDigest, confirmed: true };
         if (fields.action === "edit-topic") payload.content = content;
-        return await rpc("executePlan", payload);
+        var receipt = await rpc("executePlan", payload);
+        try {
+          var freshView = await rpc("getMemoryView", { includeDirectory: true, review: S._reviewMode || "all", archivedSparks: false });
+          v07AdoptRealReview(S, freshView);
+        } catch (refreshError) { /* 刷新签名失败不掩盖已成功提交 */ }
+        return receipt;
       }
       async function recheckSuggestions() {
         if (restricted() || !canAdmin()) return;
@@ -12899,7 +12992,7 @@ window.__ModuleLoader__.load({
       return h("div", { className: "si-root si-v07 si-theme-scope dshi_rootMain", "data-main": true, "data-theme": ui.theme === "dark" ? "dark" : "light" },
         h("div", { className: "si-frame" },
           renderHeader(),
-          h("div", { className: "si-layout" },
+          h("div", { className: "si-layout" + (ui.compactNav ? " compact" : "") },
             renderNav(),
             h("main", null,
               renderScopeBar(),

@@ -1256,3 +1256,52 @@ test('T10（R1 公开兜底与子代理目录回归）：工作区抛错/缺失/
   const subNoneRead = await host.getTool('memory_read').execute({ topic: 'jpub' }, { agent: subNone });
   assert.match(subNoneRead.content, /JIA-PUBLIC-BODY-HIDDEN-BY-YI-OVERRIDE/);
 });
+
+test('真机联调回归：接受 DSH 0.3.0-rc.4 Session/Agent/Principal 类实例与 rewind/side origin，仍拒原始值与内建集合', () => {
+  class DshSession {
+    constructor(id, header) {
+      this.id = id;
+      this.header = header;
+    }
+  }
+  class DshAgent {
+    constructor(session) {
+      this.session = session;
+    }
+  }
+  class DshPrincipal {
+    constructor(kind, id) {
+      this.kind = kind;
+      this.id = id;
+    }
+  }
+
+  for (const origin of [undefined, 'main', 'rewind', 'side']) {
+    const sess = new DshSession(`sess-${origin ?? 'default'}`, origin ? { origin } : {});
+    const agent = new DshAgent(sess);
+    const principal = new DshPrincipal('owner', 'local-owner');
+    const id = inspectDshIdentity({
+      trustedContext: { source: 'panel-rpc', session: sess, agent, principal },
+      requireOwnerPrincipal: true,
+    });
+    assert.equal(id.forged, false, `origin=${origin} should not be flagged forged: ${id.forgedReasons.join(',')}`);
+    assert.equal(id.role, 'main');
+    assert.equal(id.sessionId, sess.id);
+
+    const ws = resolveDshWorkspace({ session: sess, projectWorkspace: () => 'D:/proj' });
+    assert.deepEqual(ws, { kind: 'single', path: 'D:/proj' });
+  }
+
+  // 子代理类实例仍被严格判为 subagent
+  const subSess = new DshSession('sess-sub', { origin: 'subagent', rootSessionId: 'sess-root', delegationDepth: 1 });
+  const subId = inspectDshIdentity({ agent: new DshAgent(subSess) });
+  assert.equal(subId.forged, false);
+  assert.equal(subId.role, 'subagent');
+  assert.equal(subId.subagent, true);
+
+  // 非宿主记录类型（Date / Map / Array / string）仍报 malformed
+  const badId = inspectDshIdentity({ agent: new Map(), session: new Date() });
+  assert.equal(badId.forged, true);
+  assert.ok(badId.forgedReasons.includes('malformed-agent'));
+  assert.ok(badId.forgedReasons.includes('malformed-session'));
+});

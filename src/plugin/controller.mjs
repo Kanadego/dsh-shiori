@@ -3279,7 +3279,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   async function getPanelBindingStore() {
     if (panelBindingStoreInstance !== null) return panelBindingStoreInstance;
-    if (bindingPolicy === null || typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return null;
+    if (typeof settings.dataRoot !== "string" || settings.dataRoot.length === 0) return null;
     if (!ctrl.started) return null;
     const libraryId = await resolveLibraryId();
     if (typeof libraryId !== "string" || libraryId.length === 0) return null;
@@ -3372,6 +3372,49 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     try { return await state.diagnosticsStore.readRecords(scopeId); } catch { return []; }
   }
 
+  async function applyPanelResolvedContent({ scopeId, kind, target, merged, operationId }) {
+    if (!ctrl.started || typeof scopeId !== "string" || scopeId.length === 0) return;
+    const resources = ctrl.scopes.get(scopeId) ?? await resourcesFor(scopeId);
+    const safeOp = String(operationId || "resolve").replace(/[^\x21-\x7e]/g, "_");
+    const applyOpId = `conflict-apply-${safeOp}`.slice(0, 128);
+    if (kind === "persona") {
+      const cur = await resources.personaAdapter.read();
+      await resources.personaAdapter.commit({
+        operationId: applyOpId,
+        changes: [{ kind: "persona", text: merged, expectedRevision: cur?.revision ?? null }],
+      });
+      return;
+    }
+    if (kind === "core") {
+      const cur = await resources.service.readCore();
+      await resources.service.mutate({
+        operationId: applyOpId,
+        changes: [{ kind: "core", text: merged, expectedRevision: cur?.revision ?? null }],
+      });
+      return;
+    }
+    if (kind === "topic") {
+      const topicKey = typeof target === "string" && target.startsWith("topic:") ? target.slice(6) : String(target || "");
+      if (!topicKey) return;
+      const cur = await resources.service.readTopic(topicKey);
+      await resources.service.mutate({
+        operationId: applyOpId,
+        changes: [{
+          kind: "topic",
+          key: topicKey,
+          text: merged,
+          ...(cur?.title !== undefined ? { title: cur.title } : {}),
+          ...(cur?.summary !== undefined ? { summary: cur.summary } : {}),
+          ...(Array.isArray(cur?.group) ? { group: cur.group } : {}),
+          ...(typeof cur?.pinned === "boolean" ? { pinned: cur.pinned } : {}),
+          ...(cur?.retention !== undefined ? { retention: cur.retention } : {}),
+          ...(cur?.archivedAt !== undefined ? { archivedAt: cur.archivedAt } : {}),
+          expectedRevision: cur?.revision ?? null,
+        }],
+      });
+    }
+  }
+
   let groupingBusy = false;
   const { management: managementFacade } = createManagement({
     async withGroupingModel(run) {
@@ -3406,6 +3449,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     getRecallStats: (args) => panelRecallStats(args),
     getSemanticStatus: (scopeId) => semanticDiagnostics(scopeId),
     getSemanticConfig: () => settings.semantic,
+    applyResolvedContent: applyPanelResolvedContent,
     notificationProbe,
     now: () => now(),
     async authorizeManagementAccess({

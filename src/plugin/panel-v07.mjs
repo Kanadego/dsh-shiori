@@ -810,6 +810,26 @@ export function createPanelV07Service(options = {}) {
     }
     const resolutionLabel = RESOLUTION_LABELS[payload.resolution] ?? null;
     if (result && result.status === "resolved") {
+      if (
+        typeof deps.applyResolvedContent === "function"
+        && typeof result.merged === "string"
+        && payload.resolution !== "keep-current"
+      ) {
+        try {
+          await deps.applyResolvedContent({
+            scopeId,
+            kind: detail.kind,
+            target: detail.target,
+            merged: result.merged,
+            resolution: payload.resolution,
+            operationId: payload.operationId,
+            detail,
+            result,
+          });
+        } catch (error) {
+          throw friendlyStoreError(error);
+        }
+      }
       return {
         ok: true,
         status: "resolved",
