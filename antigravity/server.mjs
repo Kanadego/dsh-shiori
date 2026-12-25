@@ -226,20 +226,23 @@ export async function createServerAdapterFromEnv(env = process.env) {
     if (dataRoot === null) {
       throw new Error("SHIORI_WRITE_MODE=controlled requires SHIORI_DATA_ROOT");
     }
-    // 外层受控写协调器锁专用目录 `.shiori-ag-tx`，不与服务内部的 `.shiori-lock`（dataRoot）
-    // 共用 ALS 键：人设提交会在 dataRoot/persona 下取锁并替换当前 ALS；若外层持 dataRoot 键，
-    // beforeCommit 再查冲突库（dataRoot 锁）会把外层误判成别人的锁而死等。
-    // 跨进程 AG 写者仍在同一专用锁上排队；与 DSH 的并发由服务内 CAS/冲突合并管线收敛。
-    const { withLock } = await import(resolveHostModule("src/storage/lockfile.mjs"));
-    const coordDir = path.join(dataRoot, ".shiori-ag-tx");
-    await mkdir(coordDir, { recursive: true });
-    const instance = "antigravity-mcp-" + process.pid;
-    writeCoordinator = {
-      async runTransaction(fn, opts = {}) {
-        return withLock(coordDir, { timeoutMs: opts.timeoutMs ?? 15000, retryMs: opts.retryMs ?? 50, owner: { app: "shiori", workspace: "antigravity-tx", instance } }, () => fn({ mode: "transaction", instance, dataRoot, operationId: opts.operationId ?? null }));
-      },
-    };
+    // 0.7-08：统一到 dataRoot/.shiori-tx + dataRoot/.shiori-lock（与 createFileStore 的
+    // tx-coordinator 共用协调目录）。先按 tx-coordinator schema 初始化共享 state.json
+    // （幂等；已有协调目录只校验不重建），再交给 write-coordinator 做外层短事务串行化。
+    // 嵌套锁 dataRoot -> persona -> dataRoot 由 lockfile 活跃链重入保障，不再需要隔离的
+    // 变通锁目录。
+    await mkdir(dataRoot, { recursive: true });
+    const [{ openTxCoordinator }, { createWriteCoordinator }] = await Promise.all([
+      import(resolveHostModule("src/storage/tx-coordinator.mjs")),
+      import(resolveHostModule("src/host/write-coordinator.mjs")),
+    ]);
+    await openTxCoordinator({ root: dataRoot });
+    const coordinator = await createWriteCoordinator({ dataRoot });
+    writeCoordinator = coordinator;
     writeMode = "controlled";
+    // 兼容占位：旧版本把 AG 外层锁放在 .shiori-ag-tx；现仅保留空目录以兼容既有诊断/
+    // 回归断言，实际锁与协调状态全部落在 .shiori-tx / .shiori-lock，此处不再取任何锁。
+    await mkdir(path.join(dataRoot, ".shiori-ag-tx"), { recursive: true });
   }
   return createAntigravityAdapter({
     bindingPolicy,

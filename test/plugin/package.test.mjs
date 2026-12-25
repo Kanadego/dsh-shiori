@@ -31,6 +31,9 @@ import {
   checkTarball,
   checkTarballCollect,
   checkImports,
+  checkAntigravityPackage,
+  checkAntigravityImports,
+  checkReleasePrivacy,
   COLLECT_FLOOR,
   EXPECTED_FROM_P,
 } from "../../scripts/verify-package.mjs";
@@ -179,13 +182,28 @@ test("package.json：npm test 显式纳入 test/plugin 且保留旧域脚本", (
   assert.ok(pkg.scripts["verify:package"].includes("verify-package.mjs"));
 });
 
+test("package.json：files 收入 antigravity 与发版必需文件，排除 docs/DESIGN/AGENTS/凭据", () => {
+  for (const required of ["index.mjs", "icon.png", "bin", "src", "client", "antigravity", "scripts", "test", "cordis.patch.yml", "README.md", "CHANGELOG.md", "LICENSE"]) {
+    assert.ok(pkg.files.includes(required), "files must include " + required);
+  }
+  for (const entry of pkg.files) {
+    assert.ok(!/^docs(?:\/|$)/i.test(entry), "files must not include docs: " + entry);
+    assert.ok(!/(^|\/)(?:DESIGN|AGENTS)\.md$/i.test(entry), "files must not include repo-only docs: " + entry);
+    assert.ok(!/\.token(?:\.|$)/i.test(entry), "files must not include token files: " + entry);
+  }
+});
+
 // R6：按树形态自适应（不把「Q 单槽提交态」当不变量）。
 //   - 单槽提交树：expectedFromP 恰为两个跨槽文件且 complete=false（诚实标注不可独立发行）；
 //   - owner 合并树（P 文件在位）：WORKQ 即完整闭包，complete=true、expectedFromP=[]。
-test("imports 核查：按树内 P 文件在位与否自适应（single 模式六项全过）", () => {
+test("imports 核查：按树内 P 文件在位与否自适应（single 模式全部通过）", () => {
   const checks = runChecks({ withTarball: false, mode: "single" });
   for (const check of checks) {
     assert.deepEqual(check.detail, [], `${check.name}: ${check.detail.join("; ")}`);
+  }
+  for (const name of ["antigravity package", "antigravity imports", "release privacy"]) {
+    const check = checks.find((candidate) => candidate.name === name);
+    assert.ok(check && check.ok, name + " must run and pass in single mode");
   }
   const imports = checks.find((c) => c.name === "relative imports");
   if (!hasPFilesInTree) {
@@ -298,9 +316,14 @@ test("tarball：真实 npm pack --dry-run 白名单", () => {
   assert.ok(result.files.includes("scripts/run-tests.mjs"), "tarball ships the in-package test runner");
   assert.ok(result.files.includes("scripts/verify-package.mjs"), "tarball ships the package verifier");
   assert.ok(result.files.includes("test/fixtures/stage.mjs"), "tarball ships the shared stage scaffold");
+  for (const file of ["antigravity/plugin.json", "antigravity/hooks.json", "antigravity/mcp_config.json", "antigravity/hook.mjs", "antigravity/server.mjs"]) {
+    assert.ok(result.files.includes(file), "tarball ships native Antigravity plugin file " + file);
+  }
   for (const file of result.files) {
-    assert.ok(!/^(phase\d|collab|_backup|node_modules)/i.test(file), `tarball excludes ${file}`);
+    assert.ok(!/^(phase\d|collab|_backup|node_modules|docs\/)/i.test(file), `tarball excludes ${file}`);
+    assert.ok(!/(^|\/)(DESIGN|AGENTS)\.md$/i.test(file), `tarball excludes repo-only doc ${file}`);
     assert.ok(!/REPORT\.md|RESULT\.json|\.tgz$|\.log$/i.test(file), `tarball excludes ${file}`);
+    assert.ok(!/\.token([.]|$)|(^|\/)(invite|invitation)([._-]|$)/i.test(file), `tarball excludes credentials ${file}`);
   }
 });
 
@@ -341,6 +364,107 @@ test("icon：包根 icon.png 为 ≤256KiB 的 PNG，package.json.icon 声明且
   const resolved = new URL(pkg.icon, "file:///" + WORKQ.replaceAll("\\", "/") + "/package.json");
   const rootUrl = new URL("file:///" + WORKQ.replaceAll("\\", "/") + "/");
   assert.ok(resolved.href.startsWith(rootUrl.href), "icon path stays inside the package directory");
+});
+
+test("antigravity 原生插件包：三份 JSON 合法、相对路径在位、运行时模块 import 闭包完整", () => {
+  const packageCheck = checkAntigravityPackage();
+  assert.equal(packageCheck.ok, true, packageCheck.detail.join("; "));
+  assert.deepEqual(packageCheck.detail, []);
+  const imports = checkAntigravityImports();
+  assert.equal(imports.ok, true, imports.detail.join("; "));
+  assert.deepEqual(imports.detail, []);
+  for (const file of [
+    "antigravity/hook.mjs",
+    "antigravity/server.mjs",
+    "src/host/antigravity-adapter.mjs",
+    "src/host/antigravity-reader.mjs",
+    "src/storage/lockfile.mjs",
+  ]) {
+    assert.ok(imports.files.includes(file), "antigravity closure must include " + file);
+  }
+  const privacy = checkReleasePrivacy();
+  assert.equal(privacy.ok, true, privacy.detail.join("; "));
+  assert.deepEqual(privacy.detail, []);
+  assert.ok(privacy.scanned > 100, "packed manifest should be scanned");
+  assert.ok(privacy.scannedContent > 0, "shipped runtime/docs content should be scanned");
+});
+
+test("antigravity/隐私核查坏输入：坏 JSON、缺相对路径、缺运行时模块、断相对 import、凭据与机器路径均失败", () => {
+  const agTmp = mkdtempSync(join(tmpdir(), "shiori-pkg-bad-ag-"));
+  try {
+    const agDir = join(agTmp, "antigravity");
+    cpSync(join(WORKQ, "antigravity"), agDir, { recursive: true });
+    writeFileSync(join(agDir, "hooks.json"), "{not json", "utf8");
+    let result = checkAntigravityPackage(agTmp);
+    assert.equal(result.ok, false);
+    assert.ok(result.detail.some((line) => line.includes("antigravity/hooks.json") && line.includes("invalid JSON")), result.detail.join("; "));
+
+    const badHooks = JSON.parse(readFileSync(join(WORKQ, "antigravity", "hooks.json"), "utf8"));
+    badHooks.shiori.SessionStart[0].command = "node ./missing-hook.mjs";
+    writeFileSync(join(agDir, "hooks.json"), JSON.stringify(badHooks, null, 2), "utf8");
+    result = checkAntigravityPackage(agTmp);
+    assert.equal(result.ok, false);
+    assert.ok(result.detail.some((line) => line.includes("relative path not found: ./missing-hook.mjs")), result.detail.join("; "));
+
+    const badMcp = JSON.parse(readFileSync(join(WORKQ, "antigravity", "mcp_config.json"), "utf8"));
+    badMcp.mcpServers.shiori.args = ["../outside-server.mjs"];
+    writeFileSync(join(agDir, "mcp_config.json"), JSON.stringify(badMcp, null, 2), "utf8");
+    result = checkAntigravityPackage(agTmp);
+    assert.equal(result.ok, false);
+    assert.ok(result.detail.some((line) => line.includes("relative path escapes antigravity plugin directory: ../outside-server.mjs")), result.detail.join("; "));
+  } finally {
+    rmSync(agTmp, { recursive: true, force: true });
+  }
+
+  const importsTmp = mkdtempSync(join(tmpdir(), "shiori-pkg-bad-imports-"));
+  try {
+    cpSync(join(WORKQ, "package.json"), join(importsTmp, "package.json"));
+    cpSync(join(WORKQ, "antigravity"), join(importsTmp, "antigravity"), { recursive: true });
+    cpSync(join(WORKQ, "src"), join(importsTmp, "src"), { recursive: true });
+    rmSync(join(importsTmp, "src", "storage", "lockfile.mjs"));
+    let broken = checkAntigravityImports(importsTmp);
+    assert.equal(broken.ok, false);
+    assert.ok(broken.detail.some((line) => line.includes("src/storage/lockfile.mjs")), broken.detail.join("; "));
+
+    cpSync(join(WORKQ, "src", "storage", "lockfile.mjs"), join(importsTmp, "src", "storage", "lockfile.mjs"));
+    const readerPath = join(importsTmp, "src", "host", "antigravity-reader.mjs");
+    const readerSource = readFileSync(readerPath, "utf8");
+    writeFileSync(readerPath, 'import "./missing-helper.mjs";' + String.fromCharCode(10) + readerSource, "utf8");
+    broken = checkAntigravityImports(importsTmp);
+    assert.equal(broken.ok, false);
+    assert.ok(broken.detail.some((line) => line.includes("src/host/missing-helper.mjs")), broken.detail.join("; "));
+  } finally {
+    rmSync(importsTmp, { recursive: true, force: true });
+  }
+
+  const privacyTmp = mkdtempSync(join(tmpdir(), "shiori-pkg-bad-privacy-"));
+  try {
+    writeFileSync(join(privacyTmp, "leak.mjs"), 'export const home = "C:/Users/example/private";', "utf8");
+    writeFileSync(join(privacyTmp, "leak2.mjs"), 'export const ai = "D:/AIagent/secret";', "utf8");
+    writeFileSync(join(privacyTmp, "leak-escaped.json"), JSON.stringify({ dataDir: "C:\\Users\\example\\data", toolDir: "D:\\AIagent\\secret" }), "utf8");
+    writeFileSync(join(privacyTmp, "leak-pem.mjs"), 'export const key = "-----BEGIN PRIVATE KEY-----";', "utf8");
+    writeFileSync(join(privacyTmp, "safe.mjs"), '// D:/AIagent/out is only a comment' + String.fromCharCode(10) + 'export const ok = true;', "utf8");
+    const packedFiles = ["leak.mjs", "leak2.mjs", "leak-escaped.json", "leak-pem.mjs", "safe.mjs", "credentials.token", "invite-code.json", "docs/guide.md", "DESIGN.md", "AGENTS.md", "test/fixture-ok.md", "scripts/verify-package.mjs"];
+    const result = checkReleasePrivacy(privacyTmp, { packedFiles });
+    assert.equal(result.ok, false);
+    for (const expected of [
+      "packed path forbidden (token/credential file): credentials.token",
+      "packed path forbidden (invitation credential): invite-code.json",
+      "packed path forbidden (internal workspace dir): docs/guide.md",
+      "packed path forbidden (repository-only doc): DESIGN.md",
+      "packed path forbidden (repository-only doc): AGENTS.md",
+      "leak.mjs:1: machine path pattern (Windows user directory)",
+      "leak2.mjs:1: machine path pattern (AIagent directory)",
+      "leak-escaped.json:1: machine path pattern (Windows user directory)",
+      "leak-escaped.json:1: machine path pattern (AIagent directory)",
+      "leak-pem.mjs:1: machine path pattern (PEM private key header)",
+    ]) {
+      assert.ok(result.detail.includes(expected), "missing expected privacy problem: " + expected + "; got " + result.detail.join("; "));
+    }
+    assert.ok(!result.detail.some((line) => line.includes("safe.mjs")), "comment-only machine path must not be flagged: " + result.detail.join("; "));
+  } finally {
+    rmSync(privacyTmp, { recursive: true, force: true });
+  }
 });
 
 test("单项核查函数可独立复用（坏输入报错）", () => {

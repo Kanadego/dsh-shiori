@@ -50,7 +50,7 @@ const RUNTIME_ONLY_NAMES = new Set([
 ]);
 // 0.6 真实数据布局（无清单时出现任一即判为未迁旧库）。
 const LEGACY_DATA_NAMES = new Set([
-  "scopes", "state", "journal", "staging", "sparks", "topics",
+  "scopes", "state", "journal", "staging", "sparks", "topics", "persona",
   "groups.json", "soul.md", "persona.md", "preferences.json", "settings.json",
 ]);
 const COPY_SKIP_NAMES = new Set([

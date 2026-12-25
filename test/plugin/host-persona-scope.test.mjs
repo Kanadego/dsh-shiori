@@ -70,10 +70,55 @@ test("真实宿主：preset-minimal 的 complete persona 不误杀 L0/L1，globa
   await writeFile(path.join(dataRoot, "persona", "amber.md"), CARD_TEXT, "utf8");
   await writeFile(path.join(dataRoot, "scopes", "amber", "core.md"), CORE_TEXT, "utf8");
 
+  // 0.7-08 基线修复（二）：当前宿主 @deepseek-ai/dsh-system-prompt 的 registry
+  // 形态升级为 ScopedLayers：layers.global.sections 与 layers.merge(scope, pick)
+  // 的值是「同名注册数组 [{definition}]」而非 section 定义对象。本包 bindings 的
+  // complete 探测（src/plugin/bindings.mjs detectCompletePromptSections /
+  // detectCompleteSectionsForScope）按 0.2.x 的值形状读 section?.complete，若把
+  // 未适配的宿主服务原样交给 controller，会对真实存在的 complete section 误报
+  // "none"（global 扫描函数按 entries 得到数组；merge 结果值也是数组）。此处用
+  // 透明视图只把只读探测面归一化为「name -> 当前生效 section 定义」（取该层最后
+  // 一次注册），section()/assemble()/事件仍全部委托真实宿主服务；complete 遮蔽
+  // 本身由宿主真实 assemble（completeSection → sections=[completeSection]）执行，
+  // 不改测试意图，不删断言。
+  const effectiveDefinition = (value) => {
+    if (!Array.isArray(value)) return value;
+    return value.length > 0 ? value[value.length - 1]?.definition : undefined;
+  };
+  const systemPromptLayersView = {
+    get global() {
+      const globalSections = root.systemPrompt.layers.global.sections;
+      return { sections: new Map([...globalSections].map(([name, regs]) => [name, effectiveDefinition(regs)])) };
+    },
+    merge(scope, pick) {
+      const merged = root.systemPrompt.layers.merge(scope, pick);
+      return new Map([...merged].map(([name, value]) => [name, effectiveDefinition(value)]));
+    },
+  };
   const root = new Context();
   try {
+    // 0.7-08 基线修复：当前宿主 SystemPrompt（@deepseek-ai/dsh-system-prompt）
+    // 声明 static inject = ["sessionProjections"]，并在 [Service.init] 里调用
+    // ctx.sessionProjections.register(sectionAdmissionsDefinition)。裸 new Context()
+    // 不提供该服务时 Cordis 不会激活 systemPrompt，root.systemPrompt 恒为 undefined，
+    // L76 的 assemble 断言在搭测试夹具前就失败（与 preset-minimal 缺陷无关）。
+    // 这里提供与真实宿主同形的最小 sessionProjections 注册表夹具：只返回一个永不
+    // 命中的 admission stateOf（sections: []），让真实 SystemPrompt 服务完成初始化；
+    // 不使用 skip/删断言，complete 遮蔽回归仍走宿主真实 section/assemble 实现。
+    root.provide("sessionProjections", {
+      register: async () => ({
+        stateOf: () => ({ sections: [], complete: false, needsRebuild: false }),
+      }),
+    });
     await root.plugin(SystemPrompt, {});
     assert.equal(typeof root.systemPrompt?.assemble, "function");
+    const systemPromptForBindings = new Proxy(root.systemPrompt, {
+      get(target, prop) {
+        if (prop === "layers") return systemPromptLayersView;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
 
     // 宿主同构：desktop/web 的 preset-minimal 子上下文注册 complete:true persona。
     const preset = createScope(root, "preset-minimal");
@@ -86,7 +131,7 @@ test("真实宿主：preset-minimal 的 complete persona 不误杀 L0/L1，globa
     // 本包控制器：真实 systemPrompt 服务 + 捕获 tools.register / 真实事件总线。
     const registeredTools = [];
     const hybrid = {
-      systemPrompt: root.systemPrompt,
+      systemPrompt: systemPromptForBindings,
       tools: {
         register: (def) => {
           registeredTools.push(def.name);

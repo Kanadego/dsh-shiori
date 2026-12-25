@@ -41,7 +41,14 @@ const RECOVERY_MARKERS = new Set([
   "recovery-required",
   "recovering",
   "migration-pending",
+  // 0.7-08：tx-coordinator 的恢复未完成标记（与 write-coordinator 共用 .shiori-tx）。
+  "recovery-incomplete.json",
 ]);
+// 0.7-08：tx-coordinator 在 .shiori-tx 下的合法内部条目（子目录/文件）；未知条目仍
+// 走 state-unknown fail-closed，绝不因兼容统一协调目录而放行任意内容。
+const TX_COORD_INTERNAL_ENTRIES = new Set(["receipts", "wal", "staged", "txs"]);
+const TX_COORD_STATE_VERSION = 1;
+const TX_COORD_STATUSES = new Set(["idle", "committing", "recovering", "recovery-incomplete"]);
 
 export function normalizeWriteMode(writeMode = DEFAULT_WRITE_MODE) {
   if (!WRITE_MODES.includes(writeMode)) {
@@ -73,8 +80,35 @@ function wrapFailure(reason, message, cause, extra = {}) {
   return error;
 }
 
+function isTxStateShape(payload) {
+  return isPlainObject(payload) && payload.schema === undefined && payload.version === TX_COORD_STATE_VERSION;
+}
+
 function validateState(payload) {
   if (!isPlainObject(payload)) return { ok: false, reason: "state-invalid", message: "state.json is not a JSON object" };
+  if (isTxStateShape(payload)) {
+    // 0.7-08：共享 .shiori-tx/state.json 也可能由 tx-coordinator 持有（schema-less，
+    // 以 version:1 + seq/status 判定）。只有 idle 才是 ready；恢复类状态 fail-closed。
+    if (!Number.isInteger(payload.seq) || payload.seq < 0) {
+      return { ok: false, reason: "state-invalid", message: "tx coordination seq must be a non-negative integer" };
+    }
+    if (typeof payload.status !== "string" || !TX_COORD_STATUSES.has(payload.status)) {
+      return { ok: false, reason: "state-invalid", message: `tx coordination status is ${JSON.stringify(payload.status)}` };
+    }
+    if (typeof payload.updatedAt !== "string" || payload.updatedAt.length === 0) {
+      return { ok: false, reason: "state-invalid", message: "coordination updatedAt must be a non-empty string" };
+    }
+    if (payload.operationId !== null && payload.operationId !== undefined && typeof payload.operationId !== "string") {
+      return { ok: false, reason: "state-invalid", message: "tx coordination operationId must be a string or null" };
+    }
+    if (payload.status === "recovery-incomplete") {
+      return { ok: false, reason: "recovery-pending", state: payload.status, message: "tx coordination state is \"recovery-incomplete\"; recovery must complete before writing" };
+    }
+    if (payload.status !== "idle") {
+      return { ok: false, reason: "state-not-ready", state: payload.status, message: `tx coordination state is ${JSON.stringify(payload.status)}; expected "idle"` };
+    }
+    return { ok: true, tx: true, state: "ready", generation: payload.seq + 1, payload };
+  }
   if (payload.schema !== WRITE_COORD_SCHEMA) {
     return { ok: false, reason: "state-schema-unknown", message: `unknown coordination schema ${JSON.stringify(payload.schema)}` };
   }
@@ -93,7 +127,7 @@ function validateState(payload) {
   if (payload.state !== WRITE_COORD_READY) {
     return { ok: false, reason: "state-not-ready", state: payload.state ?? null, message: `coordination state is ${JSON.stringify(payload.state)}; expected "ready"` };
   }
-  return { ok: true, payload };
+  return { ok: true, state: payload.state, generation: payload.generation, payload };
 }
 
 function freshState(nowMs) {
@@ -119,6 +153,7 @@ function unexpectedEntry(entries) {
     if (RECOVERY_MARKERS.has(name)) {
       return { reason: "recovery-pending", entry: name };
     }
+    if (TX_COORD_INTERNAL_ENTRIES.has(name)) continue;
     return { reason: "state-unknown", entry: name };
   }
   return null;
@@ -221,7 +256,7 @@ async function checkCoordinationAsync({ io, txDir, stateFile, now, runtime }) {
     try { await io.unlink(probeFile); } catch { /* leftover probe ignored by unexpectedEntry */ }
   }
 
-  return { state: verdict.payload.state, generation: verdict.payload.generation, updatedAt: verdict.payload.updatedAt };
+  return { state: verdict.state, generation: verdict.generation, updatedAt: verdict.payload.updatedAt };
 }
 
 // ── 同步检查（工具层 assertWritable 每次调用即验证，不依赖缓存）────────────────
@@ -331,7 +366,7 @@ function checkCoordinationSync({ syncIo, txDir, stateFile, now, runtime }) {
     try { syncIo.unlinkSync(probeFile); } catch { /* leftover probe ignored */ }
   }
 
-  return { state: verdict.payload.state, generation: verdict.payload.generation, updatedAt: verdict.payload.updatedAt };
+  return { state: verdict.state, generation: verdict.generation, updatedAt: verdict.payload.updatedAt };
 }
 
 function validateDataRoot(dataRoot) {
@@ -535,7 +570,8 @@ async function createTransactionCoordinator({
         // 只允许协调器自己会产生的条目；未知条目保持 fail-closed，不被恢复悄悄掩盖。
         for (const name of entries) {
           if (name === WRITE_COORD_STATE_FILE || name.startsWith(COORD_PROBE_PREFIX)
-            || name.startsWith(STATE_TMP_PREFIX) || RECOVERY_MARKERS.has(name)) continue;
+            || name.startsWith(STATE_TMP_PREFIX) || RECOVERY_MARKERS.has(name)
+            || TX_COORD_INTERNAL_ENTRIES.has(name)) continue;
           throw wrapFailure("state-unknown", `unexpected entry ${JSON.stringify(name)} in coordination directory ${txDir}`);
         }
         let raw;
@@ -556,24 +592,50 @@ async function createTransactionCoordinator({
         try { payload = JSON.parse(raw); } catch (error) {
           throw wrapFailure("state-invalid", `coordination state is not valid JSON: ${error?.message}`);
         }
-        if (!isPlainObject(payload) || payload.schema !== WRITE_COORD_SCHEMA
-          || payload.formatVersion !== WRITE_COORD_FORMAT_VERSION || payload.writeMode !== "transaction"
-          || !Number.isInteger(payload.generation) || payload.generation < 1) {
-          throw wrapFailure("state-invalid", "coordination state is not a known transaction state");
-        }
-        if (payload.state !== WRITE_COORD_READY) {
-          const ts = new Date(now()).toISOString();
-          const next = {
-            ...payload,
-            state: WRITE_COORD_READY,
-            generation: payload.generation + 1,
-            updatedAt: ts,
-            recoveredAt: ts,
-          };
-          try {
-            await writeStateAtomicAsync(asyncIo, txDir, stateFile, next);
-          } catch (error) {
-            throw wrapFailure("coord-not-writable", `cannot complete coordination recovery: ${error?.message}`, error);
+        if (isTxStateShape(payload)) {
+          // 共享 .shiori-tx/state.json 的 tx-coordinator schema：仅 idle 可直接视为已恢复；
+          // committing/recovering/recovery-incomplete 由本方法收敛回 idle（seq+1），保留
+          // 其余字段，绝不把 tx 状态改写成 write-coordinator 自己的 legacy schema。
+          const verdict = validateState(payload);
+          if (!verdict.ok && verdict.reason !== "state-not-ready" && verdict.reason !== "recovery-pending") {
+            throw wrapFailure(verdict.reason, verdict.message, undefined, verdict.state !== undefined ? { coordState: verdict.state } : {});
+          }
+          if (payload.status !== "idle") {
+            const ts = new Date(now()).toISOString();
+            const next = {
+              ...payload,
+              status: "idle",
+              operationId: null,
+              seq: payload.seq + 1,
+              updatedAt: ts,
+              recoveredAt: ts,
+            };
+            try {
+              await writeStateAtomicAsync(asyncIo, txDir, stateFile, next);
+            } catch (error) {
+              throw wrapFailure("coord-not-writable", `cannot complete coordination recovery: ${error?.message}`, error);
+            }
+          }
+        } else {
+          if (!isPlainObject(payload) || payload.schema !== WRITE_COORD_SCHEMA
+            || payload.formatVersion !== WRITE_COORD_FORMAT_VERSION || payload.writeMode !== "transaction"
+            || !Number.isInteger(payload.generation) || payload.generation < 1) {
+            throw wrapFailure("state-invalid", "coordination state is not a known transaction state");
+          }
+          if (payload.state !== WRITE_COORD_READY) {
+            const ts = new Date(now()).toISOString();
+            const next = {
+              ...payload,
+              state: WRITE_COORD_READY,
+              generation: payload.generation + 1,
+              updatedAt: ts,
+              recoveredAt: ts,
+            };
+            try {
+              await writeStateAtomicAsync(asyncIo, txDir, stateFile, next);
+            } catch (error) {
+              throw wrapFailure("coord-not-writable", `cannot complete coordination recovery: ${error?.message}`, error);
+            }
           }
         }
         // 清理 RECOVERY_MARKERS 全部成员（不限于 recovery-pending）。

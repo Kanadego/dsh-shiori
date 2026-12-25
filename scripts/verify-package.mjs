@@ -1,10 +1,10 @@
 // dsh-shiori 包清单静态核查（只读，不修改、不联网、不发布）。
 // 可独立运行：npm run verify:package；亦被 test/plugin/package.test.mjs 复用。
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname, resolve, relative, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -55,6 +55,12 @@ export function checkPackageJson(pkg) {
   // 必须随包发布，装包后 npm test 才有运行器可找。
   expect(pkg.files.includes("scripts"), 'files must include "scripts" (in-package test runner)');
   expect(pkg.files.includes("test"), 'files must include "test" (in-package tests)');
+  expect(pkg.files.includes("antigravity"), 'files must include "antigravity" (native Antigravity plugin package)');
+  expect(pkg.files.includes("README.md") && pkg.files.includes("CHANGELOG.md") && pkg.files.includes("LICENSE"),
+    "files must ship README.md, CHANGELOG.md and LICENSE");
+  for (const forbidden of [/^docs(?:\/|$)/i, /(^|\/)DESIGN\.md$/i, /(^|\/)AGENTS\.md$/i, /(^|\/)\.env(?:\.|$)/i, /\.token(?:\.|$)/i]) {
+    expect(!pkg.files.some((entry) => forbidden.test(entry)), "files must not include " + forbidden);
+  }
   // 仍禁止的命名残留（phase/collab/备份/结果文件）；test 已转为有意纳入，不再排除
   for (const forbidden of [/phase\d/i, /collab/i, /_backup/i, /REPORT/i, /RESULT/i]) {
     expect(!pkg.files.some((entry) => forbidden.test(entry)), `files must not include ${forbidden}`);
@@ -122,11 +128,17 @@ const BUILTIN = /^(node:|data:)/;
 
 function findImportTargets(file, source) {
   const targets = [];
-  const importPattern = /(?:import|export)\s+(?:[\s\S]*?from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
-  for (const match of source.matchAll(importPattern)) {
-    targets.push(match[1] ?? match[2]);
+  const importPatterns = [
+    /(?:import|export)\s+(?:[\s\S]*?from\s+)?["']([^"']+)["']/g,
+    /\bimport\s*["']([^"']+)["']/g,
+    /\bimport\(\s*["']([^"']+)["']\s*\)/g,
+  ];
+  for (const pattern of importPatterns) {
+    for (const match of source.matchAll(pattern)) {
+      targets.push(match[1]);
+    }
   }
-  return targets;
+  return [...new Set(targets)];
 }
 
 export function checkImports(root = ROOT, { mode = "single", pRoot = null } = {}) {
@@ -208,6 +220,8 @@ export function checkTarball(root = ROOT) {
     "scripts/run-tests.mjs", "scripts/verify-package.mjs",
     "test/fixtures/stage.mjs", "test/forgetting/store.test.mjs",
     "test/release/stage-regression.test.mjs",
+    "antigravity/plugin.json", "antigravity/hooks.json", "antigravity/mcp_config.json",
+    "antigravity/hook.mjs", "antigravity/server.mjs",
   ];
   let files = null;
   try {
@@ -225,10 +239,14 @@ export function checkTarball(root = ROOT) {
   // node_modules 混入。仓库文档（README / DESIGN / AGENTS / USAGE-GUIDE / CHANGELOG）
   // 只有 README 与 CHANGELOG 随包发；docs/ 下的其余文档一律不进 tarball。
   for (const name of names) {
-    if (/^(phase\d|collab|_backup|node_modules|docs\/(?!plugin))/i.test(name)) {
+    if (/^(phase\d|collab|_backup|node_modules|docs\/)/i.test(name)) {
       problems.push(`tarball must not include: ${name}`);
     }
+    if (/(^|\/)(DESIGN\.md|AGENTS\.md)$/i.test(name)) problems.push(`tarball must not include: ${name}`);
     if (/REPORT\.md|RESULT\.json|\.tgz$|\.log$/i.test(name)) problems.push(`tarball must not include: ${name}`);
+    if (/\.token([.]|$)|(^|\/)\.(env|npmrc)([.]|$)|(^|\/)id_rsa|\.(pem|key|p12|pfx)$|(^|\/)(invite|invitation)([._-]|$)/i.test(name)) {
+      problems.push(`tarball must not include credential-like file: ${name}`);
+    }
   }
   return { name: "tarball", ok: problems.length === 0, detail: problems, files: [...names].sort() };
 }
@@ -345,6 +363,319 @@ export function checkNoMachinePaths(root = ROOT) {
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Antigravity 原生插件包清单 / 相对路径 / import 闭包
+// ---------------------------------------------------------------------------
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function checkAntigravityPackage(root = ROOT) {
+  const problems = [];
+  const dir = join(root, "antigravity");
+  const required = ["plugin.json", "hooks.json", "mcp_config.json", "hook.mjs", "server.mjs"];
+  for (const name of required) {
+    if (!existsSync(join(dir, name))) problems.push("antigravity missing required file: antigravity/" + name);
+  }
+  const readJson = (name) => {
+    const rel = "antigravity/" + name;
+    const abs = join(root, rel);
+    if (!existsSync(abs)) return null;
+    try {
+      const value = JSON.parse(readFileSync(abs, "utf8"));
+      if (!isPlainObject(value)) {
+        problems.push(rel + ": root must be a JSON object");
+        return null;
+      }
+      return value;
+    } catch (error) {
+      problems.push(rel + ": invalid JSON (" + String(error.message).split("\n")[0] + ")");
+      return null;
+    }
+  };
+  const checkRelativeRefs = (rel, value, label) => {
+    const tokens = String(value).trim().split(/\s+/)
+      .map((token) => token.replace(/^["']|["']$/g, "")).filter(Boolean);
+    let pathCount = 0;
+    for (const token of tokens) {
+      const looksLikePath = token.startsWith("./") || token.startsWith("../")
+        || /^[A-Za-z0-9_@./\\:-]+\.(?:mjs|cjs|js|json)$/i.test(token)
+        || /^[A-Za-z]:[\\/]/.test(token);
+      if (!looksLikePath) continue;
+      pathCount += 1;
+      if (/^[A-Za-z]:[\\/]/.test(token) || token.startsWith("/") || token.startsWith("\\")) {
+        problems.push(rel + " (" + label + "): absolute path is not allowed: " + token);
+        continue;
+      }
+      const abs = resolve(dir, token);
+      const inside = relative(dir, abs);
+      if (inside === "" || inside.startsWith("..") || /^[A-Za-z]:/.test(inside)) {
+        problems.push(rel + " (" + label + "): relative path escapes antigravity plugin directory: " + token);
+      } else if (!existsSync(abs)) {
+        problems.push(rel + " (" + label + "): relative path not found: " + token);
+      }
+    }
+    return pathCount;
+  };
+
+  const plugin = readJson("plugin.json");
+  if (plugin) {
+    if (plugin.name !== "shiori") problems.push("antigravity/plugin.json: name must be shiori");
+    if (typeof plugin.version !== "string"
+      || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(plugin.version)) {
+      problems.push("antigravity/plugin.json: version must be semver, got " + plugin.version);
+    }
+    if (typeof plugin.description !== "string" || plugin.description.trim() === "") {
+      problems.push("antigravity/plugin.json: description must be a non-empty string");
+    }
+  }
+
+  const hooks = readJson("hooks.json");
+  if (hooks) {
+    const shioriHooks = hooks.shiori;
+    if (!isPlainObject(shioriHooks)) {
+      problems.push('antigravity/hooks.json: missing "shiori" hooks object');
+    } else {
+      for (const eventName of ["SessionStart", "PreInvocation"]) {
+        const steps = shioriHooks[eventName];
+        if (!Array.isArray(steps) || steps.length === 0) {
+          problems.push("antigravity/hooks.json: shiori." + eventName + " must be a non-empty array");
+          continue;
+        }
+        steps.forEach((step, index) => {
+          const label = "shiori." + eventName + "[" + index + "]";
+          if (!isPlainObject(step)) {
+            problems.push("antigravity/hooks.json: " + label + " must be an object");
+            return;
+          }
+          if (step.type !== "command") problems.push("antigravity/hooks.json: " + label + ".type must be command");
+          if (typeof step.command !== "string" || step.command.trim() === "") {
+            problems.push("antigravity/hooks.json: " + label + ".command must be a non-empty string");
+            return;
+          }
+          const count = checkRelativeRefs("antigravity/hooks.json", step.command, label + ".command");
+          if (count === 0) problems.push("antigravity/hooks.json: " + label + ".command must reference a relative script path");
+        });
+      }
+    }
+  }
+
+  const mcp = readJson("mcp_config.json");
+  if (mcp) {
+    const server = mcp.mcpServers?.shiori;
+    if (!isPlainObject(server)) {
+      problems.push("antigravity/mcp_config.json: missing mcpServers.shiori");
+    } else {
+      if (typeof server.command !== "string" || server.command.trim() === "") {
+        problems.push("antigravity/mcp_config.json: mcpServers.shiori.command must be a non-empty string");
+      } else {
+        checkRelativeRefs("antigravity/mcp_config.json", server.command, "mcpServers.shiori.command");
+      }
+      if (!Array.isArray(server.args) || server.args.some((arg) => typeof arg !== "string")) {
+        problems.push("antigravity/mcp_config.json: mcpServers.shiori.args must be an array of strings");
+      } else {
+        let argPaths = 0;
+        server.args.forEach((arg, index) => {
+          argPaths += checkRelativeRefs("antigravity/mcp_config.json", arg, "mcpServers.shiori.args[" + index + "]");
+        });
+        if (argPaths === 0) problems.push("antigravity/mcp_config.json: mcpServers.shiori.args must reference a relative script path");
+      }
+    }
+  }
+
+  return { name: "antigravity package", ok: problems.length === 0, detail: problems };
+}
+
+function stripCommentsForScan(source) {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("//")).join("\n");
+}
+
+function findRuntimePathLiterals(source) {
+  const code = stripCommentsForScan(source);
+  const out = [];
+  const literalRe = /"([^"\r\n]+)"|'([^'\r\n]+)'/g;
+  for (const match of code.matchAll(literalRe)) {
+    const value = (match[1] ?? match[2] ?? "").trim();
+    if (!value || !/\.(?:mjs|cjs|js)$/i.test(value)) continue;
+    if (value.startsWith("node:") || value.includes("://")) continue;
+    if (!/^[A-Za-z0-9_@./\\:-]+$/.test(value)) continue;
+    out.push(value);
+  }
+  return [...new Set(out)];
+}
+
+export function checkAntigravityImports(root = ROOT) {
+  const problems = [];
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const peers = new Set([...Object.keys(pkg.peerDependencies ?? {}), "zod", "react"]);
+  const seen = new Set();
+  const queue = ["antigravity/hook.mjs", "antigravity/server.mjs"];
+  const pushProblem = (message) => { if (!problems.includes(message)) problems.push(message); };
+  const toPosix = (value) => value.split("\\").join("/");
+
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const abs = join(root, file);
+    if (!existsSync(abs) || !statSync(abs).isFile()) {
+      pushProblem("antigravity imports: missing file: " + file);
+      continue;
+    }
+    const source = readFileSync(abs, "utf8");
+
+    for (const specifier of findImportTargets(file, source)) {
+      if (BUILTIN.test(specifier)) continue;
+      if (!specifier.startsWith(".")) {
+        const base = specifier.startsWith("@") ? specifier.split("/").slice(0, 2).join("/") : specifier.split("/")[0];
+        if (!peers.has(base)) {
+          pushProblem("antigravity imports: bare import \"" + specifier + "\" not declared in peerDependencies (in " + file + ")");
+        }
+        continue;
+      }
+      const normalized = posix.normalize(posix.join(posix.dirname(file), toPosix(specifier)));
+      if (normalized === ".." || normalized.startsWith("../") || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+        pushProblem("antigravity imports: import escapes the package root: " + specifier + " (in " + file + ")");
+        continue;
+      }
+      const candidates = [normalized];
+      if (!/\.[cm]?js$/i.test(normalized)) candidates.push(normalized + ".mjs", posix.join(normalized, "index.mjs"));
+      let target = null;
+      for (const candidate of candidates) {
+        const candidateAbs = join(root, candidate);
+        if (existsSync(candidateAbs) && statSync(candidateAbs).isFile()) { target = candidate; break; }
+      }
+      if (!target) {
+        pushProblem("antigravity imports: missing file " + candidates[0] + " (imported by " + file + ": " + specifier + ")");
+        continue;
+      }
+      queue.push(target);
+    }
+
+    if (file.startsWith("antigravity/")) {
+      for (const literal of findRuntimePathLiterals(source)) {
+        const norm = toPosix(literal);
+        if (/^[A-Za-z]:\//.test(norm) || norm.startsWith("/") || norm.startsWith("\\")) {
+          pushProblem("antigravity imports: absolute runtime path in " + file + ": " + literal);
+          continue;
+        }
+        let target;
+        if (norm.startsWith("./") || norm.startsWith("../")) {
+          target = posix.normalize(posix.join(posix.dirname(file), norm));
+        } else if (norm.includes("/")) {
+          target = posix.normalize(norm);
+        } else {
+          target = posix.normalize(posix.join(posix.dirname(file), norm));
+        }
+        if (target === ".." || target.startsWith("../") || target.startsWith("/") || /^[A-Za-z]:/.test(target)) {
+          pushProblem("antigravity imports: runtime path escapes the package root: " + literal + " (in " + file + ")");
+          continue;
+        }
+        const targetAbs = join(root, target);
+        if (!existsSync(targetAbs) || !statSync(targetAbs).isFile()) {
+          pushProblem("antigravity imports: runtime module not found: " + literal + " (resolved " + target + ", from " + file + ")");
+          continue;
+        }
+        queue.push(target);
+      }
+    }
+  }
+
+  return { name: "antigravity imports", ok: problems.length === 0, detail: problems, files: [...seen].sort() };
+}
+
+// ---------------------------------------------------------------------------
+// 6c. 发布包隐私 / 凭据 / 实验夹具泄漏扫描（白名单命名 + shipped 运行面内容）
+// ---------------------------------------------------------------------------
+
+function readPackedFileNames(root) {
+  try {
+    const stdout = execFileSync("npm pack --dry-run --json", {
+      cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, shell: true, windowsHide: true,
+    });
+    const parsed = JSON.parse(stdout);
+    const files = (Array.isArray(parsed) ? parsed[0]?.files : parsed.files) ?? [];
+    const names = files
+      .map((entry) => String(entry.path ?? entry.location ?? "").split("\\").join("/"))
+      .filter(Boolean);
+    return { names, error: null };
+  } catch (error) {
+    return { names: [], error: "npm pack --dry-run failed: " + String(error.message).split("\n")[0] };
+  }
+}
+
+const PRIVACY_FORBIDDEN_NAMES = [
+  { label: "token/credential file", re: /\.token(?:[.]|$)/i },
+  { label: "dotenv/npmrc file", re: /(^|\/)\.(?:env|npmrc)(?:[.]|$)/i },
+  { label: "private key/certificate", re: /\.(?:pem|key|p12|pfx)$/i },
+  { label: "ssh private key", re: /(^|\/)id_rsa/i },
+  { label: "invitation credential", re: /(^|\/)(?:invite|invitation)(?:[._-]|$)/i },
+  { label: "report/result artifact", re: /(^|\/)(?:REPORT\.md|RESULT\.json)$/i },
+  { label: "archive/log artifact", re: /\.(?:log|tgz)$/i },
+  { label: "internal workspace dir", re: /^(?:phase\d|collab|_backup|node_modules|docs\/)/i },
+  { label: "repository-only doc", re: /(^|\/)(?:DESIGN\.md|AGENTS\.md)$/i },
+];
+
+const PRIVACY_CONTENT_PATTERNS = [
+  { label: "Windows user directory", re: /[A-Za-z]:(?:\\\\|[\\/])Users(?:\\\\|[\\/])/i },
+  { label: "AIagent directory", re: /[A-Za-z]:(?:\\\\|[\\/])AIagent(?:\\\\|[\\/])/i },
+  { label: "USERPROFILE env reference", re: /%USERPROFILE%/i },
+  { label: "AppData profile directory", re: /AppData(?:\\\\|[\\/])(?:Local|Roaming)(?:\\\\|[\\/])/i },
+  { label: "PEM private key header", re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
+];
+
+export function checkReleasePrivacy(root = ROOT, { packedFiles = null } = {}) {
+  const problems = [];
+  let names;
+  if (packedFiles === null || packedFiles === undefined) {
+    const packed = readPackedFileNames(root);
+    if (packed.error) problems.push(packed.error);
+    names = packed.names;
+  } else {
+    names = [...new Set(packedFiles.map((entry) => {
+      if (typeof entry === "string") return entry.split("\\").join("/");
+      return String(entry?.path ?? entry?.location ?? "").split("\\").join("/");
+    }).filter(Boolean))].sort();
+  }
+
+  for (const name of names) {
+    for (const rule of PRIVACY_FORBIDDEN_NAMES) {
+      if (rule.re.test(name)) problems.push("packed path forbidden (" + rule.label + "): " + name);
+    }
+  }
+
+  const scannedContent = [];
+  for (const name of names) {
+    if (/^(?:test|scripts)\//.test(name)) continue;
+    if (/\.(?:png|jpe?g|gif|webp|ico|woff2?|ttf|otf|zip|gz|wasm|pdf)$/i.test(name)) continue;
+    const abs = join(root, name);
+    if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+    const text = readFileSync(abs, "utf8");
+    if (text.includes("\u0000")) continue;
+    scannedContent.push(name);
+    const lines = text.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const trimmed = lines[index].trim();
+      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*") || trimmed.startsWith("*/")) continue;
+      for (const pattern of PRIVACY_CONTENT_PATTERNS) {
+        if (pattern.re.test(lines[index])) {
+          problems.push(name + ":" + (index + 1) + ": machine path pattern (" + pattern.label + ")");
+        }
+      }
+    }
+  }
+
+  return {
+    name: "release privacy",
+    ok: problems.length === 0,
+    detail: problems,
+    scanned: names.length,
+    scannedContent: scannedContent.length,
+  };
+}
+
+// ---------------------------------------------------------------------------
 
 export function runChecks({ withTarball = true, mode = "single", pRoot = null, root = ROOT } = {}) {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -354,9 +685,13 @@ export function runChecks({ withTarball = true, mode = "single", pRoot = null, r
     checkClientBundle(readFileSync(join(root, "client/index.js"), "utf8")),
     checkImports(root, { mode, pRoot }),
     checkNoMachinePaths(root),
+    checkAntigravityPackage(root),
+    checkAntigravityImports(root),
   ];
+  const tarball = withTarball ? checkTarball(root) : null;
+  checks.push(checkReleasePrivacy(root, { packedFiles: tarball?.ok ? tarball.files : null }));
   if (withTarball) {
-    checks.push(checkTarball(root));
+    checks.push(tarball);
     checks.push(checkTarballCollect(root));
   }
   return checks;

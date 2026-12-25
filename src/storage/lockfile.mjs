@@ -204,11 +204,24 @@ async function release(root, token, timeoutMs, retryMs) {
   });
 }
 
+// 0.7-08 多锁重入：ALS 保存的是当前锁 owner，owner.parent 指向进入本层前的
+// 父 owner，形成锁栈。仅「自身仍 active 且 key 相同」的节点才授权重入：
+// - 嵌套 A -> B -> A 时，内层 A 能沿 B.parent 找到仍在活跃的外层 A；
+// - 外层完成后 owner.active=false，异步逃逸子任务沿链看到的已释放节点不再
+//   授权（不会因曾持有而误判 holdsLock，也不会绕过新锁的排队/跨进程互斥）；
+// - 外层仍活跃而内层已释放时，外层锁确实仍被本任务链持有，沿链仍可识别。
+function holdsActiveInChain(ctx, key) {
+  for (let node = ctx; node !== null && node !== undefined; node = node.parent) {
+    if (node.active && node.key === key) return true;
+  }
+  return false;
+}
+
 export async function withLock(rootReal, opts, fn) {
   const lockRoot = canonicalLockRoot(rootReal);
   const ioRoot = lockRoot.ioRoot;
   const ctx = als.getStore();
-  if (ctx?.active && ctx.key === lockRoot.key) return fn();
+  if (holdsActiveInChain(ctx, lockRoot.key)) return fn();
   const timeoutMs = opts?.timeoutMs ?? 10_000;
   const retryMs = opts?.retryMs ?? 50;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || !Number.isFinite(retryMs) || retryMs <= 0) {
@@ -222,7 +235,7 @@ export async function withLock(rootReal, opts, fn) {
   await turn;
   const token = randomBytes(16).toString('hex');
   let acquired = false, failed = false, primary, result;
-  const owner = { root: lockRoot.key, key: lockRoot.key, ioRoot, token, active: true };
+  const owner = { root: lockRoot.key, key: lockRoot.key, ioRoot, token, active: true, parent: ctx ?? null };
   // F7：payload 恒带 owner（pid + acquiredAt 由锁自身注入，不接受调用方覆盖；
   // host / app / workspace / instance 为可选展示信息，调用方 opts.owner 传入，
   // 畸形字段清洗后不出现）。旧 payload（v0.1.0 无 owner）的读取方按 top-level
@@ -252,7 +265,7 @@ export async function withLock(rootReal, opts, fn) {
 
 export function holdsLock(rootReal) {
   const ctx = als.getStore();
-  return !!(ctx?.active && ctx.key === canonicalLockRoot(rootReal).key);
+  return holdsActiveInChain(ctx, canonicalLockRoot(rootReal).key);
 }
 
 // F7 只读探针：读一次锁文件，报告当前持有者。不取 guard、不重试、不获取锁、

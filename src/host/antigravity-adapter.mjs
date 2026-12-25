@@ -75,6 +75,21 @@ const ALL_BASELINE_HOST_TOOL_NAMES = Object.freeze([
 const READ_ONLY_TOOL_SET = new Set(READ_ONLY_TOOL_NAMES);
 const AG_PERSONA_MAX_CHARS = 12000;
 
+/** 0.7-08：即使经只读工具入口也一律按 FORBIDDEN 拒绝的权限/特权键。 */
+const FORBIDDEN_PRIVILEGE_ARG_KEYS = new Set([
+  "access",
+  "admin",
+  "trustedAdmin",
+  "isAdmin",
+  "management",
+  "trustedManagement",
+  "actor",
+  "editor",
+  "authGen",
+  "editBaseline",
+  "baseRevision",
+]);
+
 /** 模型参数里禁止出现的身份/作用域/越权字段。 */
 const FORBIDDEN_IDENTITY_ARG_KEYS = new Set([
   "scope",
@@ -99,6 +114,7 @@ const FORBIDDEN_IDENTITY_ARG_KEYS = new Set([
   "expectedEpoch",
   "host",
   "turnId",
+  ...FORBIDDEN_PRIVILEGE_ARG_KEYS,
 ]);
 
 const VALID_EVENTS = new Set(["session-start", "turn", "tool", "resume", "compact"]);
@@ -289,8 +305,12 @@ export function extractMcpContext(meta, hostConfig = {}) {
   });
 }
 
-/** 校验工具参数：拒绝非对象与一切身份/作用域越权字段。 */
-export function assertCleanToolArgs(args, toolName, allowedKeys = []) {
+/** 校验工具参数：拒绝非对象、未声明参数与一切身份/作用域/特权字段。
+ * 0.7-08：特权键任何入口都按 FORBIDDEN 拒绝；旧身份键默认保持 INVALID_INPUT
+ * 以兼容只读适配器既有契约，受控双向写路径传入 forbiddenCode="FORBIDDEN" 时统一
+ * 升级为 FORBIDDEN。allowedKeys 必须来自工具实际声明的 inputSchema，绝不再从
+ * 调用方参数反推白名单。 */
+export function assertCleanToolArgs(args, toolName, allowedKeys = [], forbiddenCode = "INVALID_INPUT") {
   const a = args === undefined || args === null ? {} : args;
   if (!isPlainRecord(a)) {
     throw makeError("INVALID_INPUT", `${toolName}: arguments must be a plain object`, { tool: toolName });
@@ -298,8 +318,9 @@ export function assertCleanToolArgs(args, toolName, allowedKeys = []) {
   const allowedSet = new Set(allowedKeys);
   for (const key of Object.keys(a)) {
     if (FORBIDDEN_IDENTITY_ARG_KEYS.has(key)) {
+      const code = FORBIDDEN_PRIVILEGE_ARG_KEYS.has(key) ? "FORBIDDEN" : forbiddenCode;
       throw makeError(
-        "INVALID_INPUT",
+        code,
         `${toolName}: "${key}" cannot be passed in tool arguments; identity comes from trusted host context`,
         { tool: toolName, key },
       );
@@ -772,15 +793,13 @@ export function createAntigravityAdapter({
     };
   }
 
-  function allowedKeysFor(def, args) {
+  function allowedKeysFor(def) {
+    // 0.7-08 闭合：只接受该工具 inputSchema 实际声明的参数键（projectHostTools 的
+    // inputSchema 是 参数名 → 规格 的扁平映射）。不再无条件追加 expectedRevision /
+    // operationId，也不再把调用方实际传入的未知键加入白名单——未声明键一律
+    // INVALID_INPUT，身份/特权键由 assertCleanToolArgs 先拦截。
     const schema = isPlainRecord(def?.inputSchema) ? def.inputSchema : {};
-    const keys = new Set([...Object.keys(schema), "expectedRevision", "operationId"]);
-    if (isPlainRecord(args)) {
-      for (const key of Object.keys(args)) {
-        if (!FORBIDDEN_IDENTITY_ARG_KEYS.has(key)) keys.add(key);
-      }
-    }
-    return [...keys];
+    return Object.keys(schema);
   }
 
   async function getScopeContext(scopeId) {
@@ -904,7 +923,7 @@ export function createAntigravityAdapter({
             if (!isPlainRecord(args) && args !== undefined && args !== null) {
               throw makeError("INVALID_INPUT", name + ": arguments must be a plain object", { tool: name });
             }
-            assertCleanToolArgs(args, name, allowedKeysFor(def, args));
+            assertCleanToolArgs(args, name, allowedKeysFor(def), "FORBIDDEN");
             const editor = { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: auth.binding.scopeId };
             return await editorContext.run(editor, () => tool.execute(args ?? {}));
           }
@@ -918,7 +937,7 @@ export function createAntigravityAdapter({
       throw makeError("INVALID_INPUT", name + ": arguments must be a plain object", { tool: name });
     }
     const safeArgs = args ?? {};
-    assertCleanToolArgs(safeArgs, name, allowedKeysFor(def, safeArgs));
+    assertCleanToolArgs(safeArgs, name, allowedKeysFor(def), "FORBIDDEN");
     const resource = writeResourceFor(name, safeArgs);
     const firstAuth = await authorize(ctx, { action: "write", resource: { ...resource, visibility: "private" }, expectedEpoch });
     if (!firstAuth.allowed || !isValidPrivateBinding(firstAuth.binding)) {
@@ -943,11 +962,17 @@ export function createAntigravityAdapter({
     const editor = { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: firstAuth.binding.scopeId };
     const result = await writeCoordinator.runTransaction(async () => {
       const reauth = await authorize(ctx, { action: "write", resource: { ...resource, visibility: "private" }, expectedEpoch });
-      if (!reauth.allowed || !isValidPrivateBinding(reauth.binding)
-        || reauth.binding.scopeId !== firstAuth.binding.scopeId
+      const bindingValid = isValidPrivateBinding(reauth.binding);
+      const bindingChanged = bindingValid && (reauth.binding.scopeId !== firstAuth.binding.scopeId
         || reauth.binding.personaId !== firstAuth.binding.personaId
-        || reauth.binding.epoch !== firstAuth.binding.epoch) {
-        throw makeError("UNAUTHORIZED", name + " denied during commit re-check (" + reauth.reason + ")", { tool: name, reason: reauth.reason ?? "authorization-changed" });
+        || reauth.binding.epoch !== firstAuth.binding.epoch);
+      if (!reauth.allowed || !bindingValid || bindingChanged) {
+        // 0.7-08：二次授权被拒时保留策略给出的具体理由（persona-revoked /
+        // expected-epoch-mismatch 等）；若策略仍放行但绑定已合法地推进/漂移
+        // （epoch / personaId / scopeId 变化），不得沿用 reauth.reason === "ok"，
+        // 统一如实标注 "authorization-changed"。
+        const reason = reauth.allowed === true ? "authorization-changed" : (reauth.reason ?? "authorization-changed");
+        throw makeError("UNAUTHORIZED", name + " denied during commit re-check (" + reason + ")", { tool: name, reason });
       }
       return await editorContext.run(editor, () => tool.execute(effectiveArgs));
     }, { operationId: effectiveArgs.operationId });

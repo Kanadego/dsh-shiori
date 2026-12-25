@@ -93,8 +93,32 @@ import {
 } from '../storage/paths.mjs';
 import { withLock } from '../storage/lockfile.mjs';
 import {
-  invalidInput, invalidState, revisionConflict, notFound, unsupported, wrapIoError,
+  SparkStoreError, invalidInput, invalidState, revisionConflict, notFound, unsupported, wrapIoError,
 } from './errors.mjs';
+
+// 0.7-08：统一 .shiori-tx 协调目录的恢复未完成标记（tx-coordinator 的
+// recovery-incomplete.json + write-coordinator 的四类恢复标记）。Spark 写入口
+// 在落盘前对所属 dataRoot 做 fail-closed 检查：存在任一标记即拒绝新写，直到
+// 协调器完成恢复清除标记。
+const TX_COORD_DIR_NAME = '.shiori-tx';
+const SPARK_RECOVERY_MARKERS = new Set([
+  'recovery-incomplete.json',
+  'recovery-pending',
+  'recovery-required',
+  'recovering',
+  'migration-pending',
+]);
+
+async function pendingRecoveryMarkers(dataRootReal) {
+  let entries;
+  try {
+    entries = await fsp.readdir(path.join(dataRootReal, TX_COORD_DIR_NAME));
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw wrapIoError('检查 .shiori-tx 恢复标记', err);
+  }
+  return entries.filter((name) => SPARK_RECOVERY_MARKERS.has(name)).sort();
+}
 
 const DB_KIND = 'shiori-sparks-scope';
 const SCHEMA_VERSION = 1;
@@ -1339,6 +1363,17 @@ export async function openSparkStore({ root, scopeId, lockTimeoutMs = 10_000, re
   async function runMutation(kind, operationId, fingerprintPayload, apply) {
     ensureOpen();
     return withLock(lockRoot, lockOpts, async () => {
+      // 0.7-08 恢复门禁：写锁内、读取/应用任何变更前检查 dataRoot/.shiori-tx。
+      // 恢复未完成期间所有写方法（save/update/link/unlink/forget/feedback 等
+      // 均经 runMutation）一律 fail-closed；只读入口不走本函数，不受影响。
+      const recoveryMarkers = await pendingRecoveryMarkers(rootReal);
+      if (recoveryMarkers.length > 0) {
+        throw new SparkStoreError(
+          'RECOVERY_INCOMPLETE',
+          `spark store 拒绝写入：dataRoot/.shiori-tx 存在恢复未完成标记 [${recoveryMarkers.join(', ')}]，请先完成事务协调器恢复`,
+          { dataRoot: rootReal, txDir: path.join(rootReal, TX_COORD_DIR_NAME), markers: recoveryMarkers, kind },
+        );
+      }
       const db = (await loadDb(dbFile, scopeId)) ?? emptyDb(scopeId);
       if (operationId !== undefined) {
         // [P4-N 窄修复] own-property 查找：validateOperationId 允许
