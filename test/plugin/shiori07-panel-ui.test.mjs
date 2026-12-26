@@ -2226,29 +2226,29 @@ test("0.7 五轮复审回归（G4/G5/G6/G7/G8 + 三条全局约束）：专题�
   const sumHarness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
   const sumPanel = await sumHarness.mount({ tab: "curation", modeStatus: await api.getStatus(owner, {}), dsh: sumDsh, slotProps: { workbench: true } });
   t.after(() => { try { sumPanel.unmount(); } catch {} });
-  const waitSumIdle = async (pred = () => true) => {
-    for (let i = 0; i < 80; i++) {
+  const waitSumIdle = async (selector, ready = el => !!el) => {
+    const deadline = performance.now() + 12_000;
+    do {
       await sumPanel.flush();
       sumPanel.rerender();
-      if (sumInflight === 0 && pred()) return;
+      if (sumInflight === 0 && ready(sumPanel.find(selector))) return;
       await new Promise(r => realSetTimeout(r, 15));
-    }
-    await sumPanel.flush();
-    sumPanel.rerender();
+    } while (performance.now() < deadline);
+    assert.fail(`简介编辑等待超时：${selector}，未结束请求 ${sumInflight}，错误 ${JSON.stringify(sumErrors)}`);
   };
   sumPanel.render();
-  await waitSumIdle(() => Boolean(sumPanel.find('[data-sg-edit-summary]')));
+  await waitSumIdle('[data-sg-edit-summary]');
   // 此时尚未进入过专题页，t-priv 为未加载状态；首次点击编辑简介触发加载并模拟失败 -> 禁止保存，不清空正文
   sumPanel.click('[data-sg-edit-summary]');
-  await waitSumIdle(() => Boolean(sumPanel.find("#btnRetryEditSummaryLoad")));
+  await waitSumIdle("#btnRetryEditSummaryLoad");
   assert.equal(sumPanel.find("#dlgSaveSummary").getAttribute("disabled"), "true", "详情加载失败时必须禁用保存简介按钮");
   // 点击重试加载成功后自动启用并保存精简简介，且原正文「宝贵私密正文」完整保留
   sumPanel.click("#btnRetryEditSummaryLoad");
-  await waitSumIdle(() => sumPanel.find("#dlgSaveSummary")?.getAttribute("disabled") !== "true");
+  await waitSumIdle("#dlgSaveSummary", el => el && el.getAttribute("disabled") !== "true");
   sumPanel.change("#dlgNewSummary", "精简后的私密简介");
   await settle(sumPanel, 2);
   sumPanel.click("#dlgSaveSummary");
-  await waitSumIdle(() => !sumPanel.find("#dlgNewSummary"));
+  await waitSumIdle("#dlgNewSummary", el => !el);
   const afterSummaryTopic = (await api.getMemoryView(owner, { topicKey: "t-priv" })).topic;
   assert.equal(afterSummaryTopic.summary, "精简后的私密简介");
   assert.equal(afterSummaryTopic.content, "宝贵私密正文", "未加载专题直接改简介必须先加载正文，绝不清空原文");
@@ -3359,10 +3359,10 @@ test("Track D 回归（A-BUG-4/6/7/8/9）：跨卡 beta 冲突与裁决、Ctrl+K
           throw new Error("topic-read-failed");
         }
         if (payload.topicKey === "t1") {
-          return { topic: { key: "t1", title: "专题一", summary: "简介一", content: reviewRound === 0 ? "body-v1" : "body-v2", version: reviewRound === 0 ? "v1" : "v2", updated: "2026-12-26" } };
+          return { scope: "alpha", topic: { binding: "alpha", key: "t1", title: "专题一", summary: "简介一", content: reviewRound === 0 ? "body-v1" : "body-v2", version: reviewRound === 0 ? "v1" : "v2", updated: "2026-12-26" } };
         }
         if (payload.topicKey === "t-ext") {
-          return { topic: { key: "t-ext", title: "外部新增专题", summary: "外部简介", content: "ext-body", version: "v-ext-1", updated: "2026-12-26" } };
+          return { scope: "alpha", topic: { binding: "alpha", key: "t-ext", title: "外部新增专题", summary: "外部简介", content: "ext-body", version: "v-ext-1", updated: "2026-12-26" } };
         }
         if (payload.includeDirectory) {
           if (reviewRound === 0) {
@@ -3763,7 +3763,7 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
   assert.ok(s5?.hasSharingErr && s5.addWsDisabled, "AG-Bug-4：损坏共享配置必须显错并禁用写入");
 });
 
-test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不串写他卡，连续保存按钮在途防重", async (t) => {
+async function createTwoCardPanel(t) {
   const fsp = await import("node:fs/promises");
   const os = await import("node:os");
   const path = await import("node:path");
@@ -3848,10 +3848,7 @@ test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不�
   const bCoreRev = (await api.getMemoryView(owner, { cardRef: betaRef0 })).l1.revision;
   await api.executeTool(owner, { name: "core_write", cardRef: betaRef0, args: { content: "same-core", expectedRevision: bCoreRev } });
 
-  let holdFirstSave = false;
-  let saveStarted = null;
-  let releaseSave = null;
-  const mountPanel = async (tab) => {
+  const mountPanel = async (tab, afterRpc) => {
     const errors = [];
     let inflight = 0;
     const pending = new Set();
@@ -3866,11 +3863,7 @@ test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不�
         pending.add(tag);
         try {
           const result = await api[method](owner, payload ?? {});
-          if (holdFirstSave && method === "executeTool" && (payload?.name === "soul_update" || payload?.name === "core_write")) {
-            holdFirstSave = false;
-            saveStarted?.();
-            await releaseSave;
-          }
+          if (afterRpc) await afterRpc(method, payload, result);
           return result;
         } catch (err) {
           errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
@@ -3886,7 +3879,7 @@ test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不�
     const panel = await harness.mount({ tab, modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
     t.after(() => { try { panel.unmount(); } catch {} });
     const waitIdle = async (pred = () => true) => {
-      for (let i = 0; i < 200; i++) {
+      for (let i = 0; i < 800; i++) {
         await panel.flush();
         panel.rerender();
         if (inflight === 0 && pred()) return;
@@ -3901,6 +3894,11 @@ test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不�
     return { panel, errors, waitIdle };
   };
 
+  return { api, owner, externalSessionRef, mountPanel };
+}
+
+test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不串写他卡，连续保存按钮在途防重", async (t) => {
+  const { api, owner, externalSessionRef, mountPanel } = await createTwoCardPanel(t);
   // K1：同文双卡编辑 alpha 后外部切换会话到 beta → 必须 REVISION_CONFLICT，不覆写 beta，保留草稿
   const pK1 = await mountPanel("persona");
   assert.ok(pK1.panel.change("#txtPersonaBody", "alpha-only-draft"));
@@ -3932,21 +3930,24 @@ test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不�
   externalSessionRef.persona = null;
 
   // K3：第一次保存回执未返回时保存按钮禁用，输入框仍可继续输入 second，完成后重试直接落盘无自冲突
-  const pK3 = await mountPanel("persona");
-  const startedP = new Promise(resolve => { saveStarted = resolve; });
-  let doRelease = null;
-  releaseSave = new Promise(resolve => { doRelease = resolve; });
-  holdFirstSave = true;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const pK3 = await mountPanel("persona", (method, payload) => {
+    if (method === "executeTool" && payload.name === "soul_update" && payload.args.content === "k3-first") {
+      started.resolve();
+      return release.promise;
+    }
+  });
   pK3.panel.change("#txtPersonaBody", "k3-first");
   await settle(pK3.panel, 2);
   pK3.panel.click("#btnSavePersona");
-  await startedP;
+  await started.promise;
   await settle(pK3.panel, 2);
   const saveBtnDuring = pK3.panel.find("#btnSavePersona");
   assert.equal(Boolean(saveBtnDuring?.attributes?.disabled), true, "K3 保存进行中应禁用保存按钮防自冲突");
   assert.ok(pK3.panel.change("#txtPersonaBody", "k3-second"), "K3 保存进行中仍允许继续输入");
   await settle(pK3.panel, 2);
-  doRelease();
+  release.resolve();
   await pK3.waitIdle();
   assert.equal(pK3.errors.length, 0, "K3 连续编辑不应产生自冲突错误");
   assert.equal(pK3.panel.find("#txtPersonaBody")?.attributes?.value, "k3-second");
@@ -3972,4 +3973,123 @@ test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不�
   assert.equal((await api.getMemoryView(owner, {})).l0.text, "same-template", "K4 保存 alpha 草稿绝不能覆写 beta");
   const alphaRefAfter = (await api.getStatus(owner, {})).diagnostics.cards.find(c => c.name === "alpha").ref;
   assert.equal((await api.getMemoryView(owner, { cardRef: alphaRefAfter })).l0.text, "k4-draft-for-alpha", "K4 预览 alpha 保存应准确落盘到 alpha");
+});
+
+test("0.7 九轮复审：加载途中换卡时整页重读，连续换卡不展示混合数据", async t => {
+  const { mountPanel, externalSessionRef, api, owner } = await createTwoCardPanel(t);
+  externalSessionRef.persona = "beta";
+  await api.executeTool(owner, { name: "topic_create", args: { topic: "beta-only", title: "乙的专题", summary: "乙" } });
+  externalSessionRef.persona = "alpha";
+  let switched = false;
+  const { panel } = await mountPanel("topics", method => {
+    if (!switched && method === "getStatus") {
+      externalSessionRef.persona = "beta";
+      switched = true;
+    }
+  });
+  assert.equal(switched, true);
+  assert.match(textOf(panel), /当前人设 · beta/);
+  assert.ok(panel.find('[data-pick-topic="beta-only"]'));
+
+  // 切换发生在目录返回之后，图谱、时间线等后续请求也必须与页眉一致。
+  let lateSwitch = false;
+  const late = await mountPanel("topics", (method, payload) => {
+    if (method === "getMemoryView" && payload.includeDirectory && !lateSwitch) {
+      lateSwitch = true;
+      externalSessionRef.persona = "alpha";
+    }
+  });
+  assert.ok(lateSwitch);
+  assert.match(textOf(late.panel), /当前人设 · alpha/);
+  assert.ok(!late.panel.find('[data-pick-topic="beta-only"]'));
+
+  let reads = 0;
+  const unstable = await mountPanel("topics", (method, payload, result) => {
+    if (method === "getStatus") {
+      externalSessionRef.persona = result.scope === "alpha" ? "beta" : "alpha";
+    }
+    if (method === "getMemoryView" && payload.includeDirectory) reads++;
+  });
+  assert.equal(reads, 2);
+  assert.ok(unstable.panel.find("#v07DegradedBanner"));
+  assert.equal(unstable.panel.find("#btnNewTopic")?.getAttribute("disabled"), "true");
+});
+
+test("0.7 九轮复审：旧面板重新检查或读取同名专题，不得采纳另一张卡的目录、正文或写入目标", async t => {
+  const { mountPanel, externalSessionRef, api, owner } = await createTwoCardPanel(t);
+  for (const id of ["beta", "alpha"]) {
+    externalSessionRef.persona = id;
+    for (const key of ["shared", id]) {
+      await api.executeTool(owner, { name: "topic_create", args: { topic: key, title: key, summary: id } });
+    }
+    await api.executeTool(owner, { name: "topic_append", args: { topic: "shared", section: "习惯", content: "only-" + id } });
+  }
+  // 尚未进入专题页时不应提前读取详情。切卡后即使专题键相同也不能把乙的正文展示在甲的页面。
+  const lazy = await mountPanel("persona");
+  externalSessionRef.persona = "beta";
+  lazy.panel.click('[data-goto="topics"]');
+  await lazy.waitIdle();
+  lazy.panel.click('[data-pick-topic="shared"]');
+  await lazy.waitIdle();
+  assert.ok(lazy.panel.find("#btnRetryTopicReader"));
+  assert.doesNotMatch(textOf(lazy.panel), /only-beta/);
+  externalSessionRef.persona = "alpha";
+  lazy.panel.click("#btnRetryTopicReader");
+  await lazy.waitIdle();
+  assert.match(textOf(lazy.panel), /only-alpha/);
+
+  const { panel, errors, waitIdle } = await mountPanel("topics");
+  const click = async selector => {
+    assert.ok(panel.find(selector), selector);
+    panel.click(selector);
+    await waitIdle();
+  };
+  externalSessionRef.persona = "beta";
+  await click('[data-goto="curation"]');
+  await click("#btnRecheckSuggestions");
+  await click('[data-goto="topics"]');
+  assert.match(textOf(panel), /当前人设 · alpha/);
+  assert.ok(panel.find('[data-pick-topic="alpha"]'));
+  assert.ok(!panel.find('[data-pick-topic="beta"]'));
+  await click('[data-pick-topic="shared"]');
+  assert.doesNotMatch(textOf(panel), /only-beta/);
+  await click("#btnNewTopic");
+  panel.change("#dlgTopicTitle", "留给甲");
+  panel.change("#dlgTopicSummary", "简介");
+  panel.change("#dlgTopicBody", "甲的草稿");
+  await settle(panel, 2);
+  await click("#dlgSaveNewTopic");
+  assert.ok(errors.some(e => e.method === "previewPlan" && e.code === "REVISION_CONFLICT"));
+  assert.equal(panel.find("#dlgTopicBody")?.attributes.value, "甲的草稿");
+  const titles = async () => (await api.getMemoryView(owner, { includeDirectory: true })).directory.topics.map(x => x.title);
+  assert.ok(!(await titles()).includes("留给甲"));
+  externalSessionRef.persona = "alpha";
+  await click("#dlgSaveNewTopic");
+  assert.ok((await titles()).includes("留给甲"));
+});
+
+test("0.7 九轮复审：专题提交后切卡，回读不能替换原目录或让成功提交变成失败", async t => {
+  const { mountPanel, externalSessionRef, api, owner } = await createTwoCardPanel(t);
+  externalSessionRef.persona = "beta";
+  await api.executeTool(owner, { name: "topic_create", args: { topic: "beta-only", title: "乙的专题", summary: "乙" } });
+  externalSessionRef.persona = "alpha";
+  const { panel, waitIdle } = await mountPanel("topics", method => {
+    if (method === "executePlan") externalSessionRef.persona = "beta";
+  });
+  panel.click("#btnNewTopic");
+  await waitIdle();
+  panel.change("#dlgTopicTitle", "甲的专题");
+  panel.change("#dlgTopicSummary", "简介");
+  panel.change("#dlgTopicBody", "已提交正文");
+  await settle(panel, 2);
+  panel.click("#dlgSaveNewTopic");
+  await waitIdle();
+  assert.equal(externalSessionRef.persona, "beta");
+  assert.ok(!panel.find("#dlgTopicTitle"));
+  assert.ok(!panel.find('[data-pick-topic="beta-only"]'));
+  assert.match(textOf(panel), /甲的专题/);
+  const titles = async () => (await api.getMemoryView(owner, { includeDirectory: true })).directory.topics.map(x => x.title);
+  assert.deepEqual(await titles(), ["乙的专题"]);
+  externalSessionRef.persona = "alpha";
+  assert.deepEqual(await titles(), ["甲的专题"]);
 });

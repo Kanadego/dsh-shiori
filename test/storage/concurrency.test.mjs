@@ -142,7 +142,10 @@ describe('并发读写快照一致性', () => {
       assert.equal(snap.core.revision, sha256(Buffer.from(snap.core.text, 'utf8')));
       reads += 1;
     }
+    // 文件出现时子进程可能还没写完。等退出后再读取，并保留真正的写入错误。
+    const exit = await writer.promise;
     const w = await readJson(resultFile);
+    assert.equal(exit.code, 0, w.fatal || exit.stderr || `writer signal=${exit.signal}`);
     assert.equal(w.done, 25);
     assert.equal(w.conflicts, 0); // 单写者 + CAS 读取后提交：不应有竞争冲突
     const final = await store.snapshot();
