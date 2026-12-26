@@ -142,7 +142,9 @@ function writeReceipt(mutateResult, scopeFallback) {
   const first = changes[0] ?? {};
   const receipt = {
     operationId: mutateResult.operationId,
-    generation: mutateResult.generation,
+    // 0.7 冲突/预算等未提交的 direct 回执没有新 generation：显式落 null（与 revision
+    // 同口径），不能把 undefined 带进工具输出——宿主 output 校验要求 lossless JSON。
+    generation: mutateResult.generation ?? null,
     revision: first.afterRevision ?? null,
     scope: first.scope ?? scopeFallback ?? null,
     // 未提交的冲突/预算/无变化回执不能声称已落盘待投影。

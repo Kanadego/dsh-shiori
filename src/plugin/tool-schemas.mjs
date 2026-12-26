@@ -28,12 +28,84 @@ const changeEntry = {
   },
 };
 
+// 0.7-03 / 0.7-04：受保护事务回执随写工具透出的结构化字段（见 host/tools.mjs
+// writeReceipt）。0.7.0 发布时 writeReceiptSchema 仍是 0.6 的旧形状，宿主的真实
+// output 校验会把已经落盘的成功回执误判为 invalid output；这里按实际返回补齐，
+// 保持 additionalProperties:false，不放开未知字段。
+const serializedTxErrorSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    code: { type: "string", required: true },
+    message: { type: "string", required: true },
+    // serializeTxError 保留任意 JSON-serializable details。
+    details: { type: "json" },
+  },
+};
+
+const refreshReceiptSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    required: { type: "boolean", required: true },
+    ok: { type: "boolean", required: true },
+    attempts: { type: "integer", required: true },
+    refreshedAt: { ...hexRev, required: true },
+    lastError: serializedTxErrorSchema,
+  },
+};
+
+// 事务回执的 baseline / dependencies 条目（service publicBaseline / validateProtectedBaseline）。
+const baselineEntry = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    source: { oneOf: [{ type: "string" }, { type: "null" }] },
+    actor: { oneOf: [{ type: "string" }, { type: "null" }] },
+    sessionId: { oneOf: [{ type: "string" }, { type: "null" }] },
+    scopeId: { oneOf: [{ type: "string" }, { type: "null" }] },
+    target: { type: "string", required: true },
+    baseRevision: hexRev,
+    baseDigest: hexRev,
+    capturedAt: hexRev,
+    kind: { type: "string" },
+    key: { oneOf: [{ type: "string" }, { type: "null" }] },
+  },
+};
+
+const dependencyEntry = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    target: { type: "string", required: true },
+    kind: { type: "string", required: true },
+    key: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    baseRevision: { ...hexRev, required: true },
+    currentRevision: { ...hexRev, required: true },
+    changed: { type: "boolean", required: true },
+    baseDigest: { ...hexRev, required: true },
+  },
+};
+
+// 冲突候选里的三版差异片段（core/conflict-merge hunk）：base 仅缺失时为 null。
+const conflictHunkEntry = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    type: { type: "string", required: true },
+    base: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    current: { type: "string", required: true },
+    proposed: { type: "string", required: true },
+  },
+};
+
 const writeReceiptSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
     operationId: { type: "string", required: true },
-    generation: { type: "integer", required: true },
+    // 未提交的冲突/预算回执没有新 generation（显式 null）；已提交写回执为整数。
+    generation: { oneOf: [{ type: "integer" }, { type: "null" }], required: true },
     revision: { ...hexRev, required: true },
     scope: { ...hexRev, required: true },
     projection: { type: "string", required: true },
@@ -45,6 +117,51 @@ const writeReceiptSchema = {
     created: { type: "boolean" },
     alreadyExists: { type: "boolean" },
     topic: { type: "string" },
+    // 0.7-03：事务回执（legacy/seat 路径不出现，全部可选）。
+    status: { type: "string" },
+    committed: { type: "boolean" },
+    error: { oneOf: [serializedTxErrorSchema, { type: "null" }] },
+    refresh: refreshReceiptSchema,
+    baseline: { type: "array", items: baselineEntry },
+    dependencies: { type: "array", items: dependencyEntry },
+    // 0.7-04：冲突编排与安全合并的结构化观察字段。
+    mergeAttempts: { type: "integer" },
+    autoRetries: { type: "integer" },
+    conflictStatus: { type: "string" },
+    candidateId: { oneOf: [{ type: "string" }, { type: "null" }] },
+    kind: { type: "string" },
+    target: { type: "string" },
+    key: { oneOf: [{ type: "string" }, { type: "null" }] },
+    reason: { oneOf: [{ type: "string" }, { type: "null" }] },
+    hint: { oneOf: [{ type: "string" }, { type: "null" }] },
+    hunks: { type: "array", items: conflictHunkEntry },
+    frozen: { type: "boolean" },
+    actualChars: { oneOf: [{ type: "integer" }, { type: "null" }] },
+    maxChars: { oneOf: [{ type: "integer" }, { type: "null" }] },
+    resolved: { type: "boolean" },
+    unfreeze: { type: "boolean" },
+    merged: { oneOf: [{ type: "string" }, { type: "null" }] },
+    audited: { type: "boolean" },
+  },
+};
+
+// 0.7-04：memory_read / memory_search 在相关位置存在未决冲突候选时附加的脱敏摘要
+// （host/tools.mjs activeConflictCandidates / attachConflictCandidates）。
+const conflictCandidateEntry = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    marker: { type: "string", required: true },
+    candidateId: { type: "string", required: true },
+    kind: { type: "string", required: true },
+    target: { type: "string", required: true },
+    key: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    status: { type: "string", required: true },
+    reason: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    hint: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    createdAt: { ...hexRev, required: true },
+    updatedAt: { ...hexRev, required: true },
+    frozen: { type: "boolean", required: true },
   },
 };
 
@@ -189,6 +306,9 @@ export const TOOL_OUTPUT_SCHEMAS = Object.freeze({
       // 0.5-2B：同名组冲突提示（topic 读分支专用——key 同为 topic 与组时，
       // topic 正文优先，note 说明另有同名组）。
       note: { type: "string" },
+      // 0.7-04：相关位置存在未决冲突候选时的脱敏摘要与提示（无候选时不出现）。
+      candidates: { type: "array", items: conflictCandidateEntry },
+      conflictHint: { type: "string" },
     },
   },
   memory_search: {
@@ -196,6 +316,9 @@ export const TOOL_OUTPUT_SCHEMAS = Object.freeze({
     additionalProperties: false,
     properties: {
       matches: { type: "array", items: matchEntry, required: true },
+      // 0.7-04：命中项或 core 存在未决冲突候选时的脱敏摘要与提示。
+      candidates: { type: "array", items: conflictCandidateEntry },
+      conflictHint: { type: "string" },
     },
   },
   memory_append: writeReceiptSchema,
