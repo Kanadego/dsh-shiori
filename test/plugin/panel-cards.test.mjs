@@ -110,3 +110,32 @@ test("图谱使用原始方向，不推导邻居直连，单边新增和撤销�
   assert.deepEqual(await links(c), before);
   assert.equal((await links(a)).length, 1);
 });
+
+test("group_manage 支持同卡 cardRef 绑定校验，拒绝非当前预览卡与失效 cardRef", async t => {
+  const { owner, api, status, tool } = await panel(t);
+  await tool("soul_update", { content: "Nova", expectedRevision: null }, { createCard: "Nova" });
+  const cards = (await status()).diagnostics.cards;
+  const liveRef = cards.find(c => c.name === "amber").ref;
+  const previewRef = cards.find(c => c.name === "Nova").ref;
+  const created = await tool(
+    "group_manage",
+    { action: "create", key: "grp-bound", title: "已绑定分组", summary: "同卡创建", order: 10 },
+    { cardRef: liveRef },
+  );
+  assert.equal(created.group?.key ?? created.key, "grp-bound");
+  await assert.rejects(
+    tool(
+      "group_manage",
+      { action: "create", key: "grp-preview", title: "越卡分组", summary: "不应成功", order: 20 },
+      { cardRef: previewRef },
+    ),
+    { code: "UNAUTHORIZED" },
+  );
+  await assert.rejects(
+    api.executeTool(
+      { ...owner, session: { id: "other" } },
+      { name: "group_manage", cardRef: liveRef, args: { action: "create", key: "grp-stale", title: "陈旧会话", summary: "不应成功", order: 30 } },
+    ),
+    { code: "REVISION_CONFLICT" },
+  );
+});

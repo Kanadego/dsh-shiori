@@ -11122,6 +11122,7 @@ window.__ModuleLoader__.load({
           if (c && typeof c.name === "string" && typeof c.ref === "string" && c.ref.length > 0) cardRefMap[c.name] = c.ref;
         });
         S._cardRefMap = cardRefMap;
+        S._hasServerCardRefs = Object.keys(cardRefMap).length > 0;
         var names = Array.isArray(S.rawStatus.personas) ? S.rawStatus.personas.slice() : [];
         diagCards.forEach(function (c) { if (c && typeof c.name === "string" && names.indexOf(c.name) < 0) names.push(c.name); });
         if (names.indexOf(S.scope) < 0) names.unshift(S.scope);
@@ -11806,8 +11807,10 @@ window.__ModuleLoader__.load({
         if (p && p.v07Context) return;
         try {
           var st = await rpc("getStatus", {});
+          if (st && typeof st.scope === "string" && S.scope && st.scope !== S.scope) return;
           var cards = st && st.diagnostics && Array.isArray(st.diagnostics.cards) ? st.diagnostics.cards : [];
           if (!S._cardRefMap) S._cardRefMap = {};
+          if (cards.length > 0) S._hasServerCardRefs = true;
           cards.forEach(function (c) {
             if (c && typeof c.name === "string" && typeof c.ref === "string" && c.ref.length > 0) {
               S._cardRefMap[c.name] = c.ref;
@@ -12211,13 +12214,14 @@ window.__ModuleLoader__.load({
                       if (!ui.personaDrafts) ui.personaDrafts = {};
                       var prev = ui.personaDrafts[dk];
                       var baseRev = prev && prev.baseRevision !== undefined ? prev.baseRevision : (persona.revision !== undefined ? persona.revision : null);
+                      var baseCardRef = (prev && prev.cardRef) ? prev.cardRef : (persona.cardRef || (S._cardRefMap && S._cardRefMap[persona.id]) || null);
                       ui.draftSeq = (Number(ui.draftSeq) || 0) + 1;
-                      ui.personaDrafts[dk] = { personaId: persona.id, text: e && e.target ? e.target.value : "", baseRevision: baseRev, seq: ui.draftSeq };
+                      ui.personaDrafts[dk] = { personaId: persona.id, text: e && e.target ? e.target.value : "", baseRevision: baseRev, cardRef: baseCardRef, seq: ui.draftSeq };
                       paint();
                     } }, draftPersona),
                     h("div", { className: "si-between" },
                       h("div", { className: "si-row" },
-                        btn("保存修改", function () { savePersonaDraft(persona); }, "si-btn primary", { id: "btnSavePersona", disabled: !canEdit }),
+                        btn("保存修改", function () { savePersonaDraft(persona); }, "si-btn primary", { id: "btnSavePersona", disabled: !canEdit || Number(persona._savingPersonaCount) > 0 }),
                         btn("还原", function () {
                           if (!canEdit) return;
                           var dk = v07CardDraftKey(persona.id);
@@ -12265,6 +12269,7 @@ window.__ModuleLoader__.load({
 
       async function savePersonaDraft(persona) {
         if (!canAdmin() || hm.publicOnly || hm.revokedSession || persona.frozen) return;
+        if (Number(persona._savingPersonaCount) > 0) return;
         if (persona._loadState !== "loaded") {
           toast("人设正文尚未加载完成，无法保存", "warn");
           return;
@@ -12280,20 +12285,24 @@ window.__ModuleLoader__.load({
           : (persona.revision !== undefined ? persona.revision : null);
         var args = { content: txt, expectedRevision: expectedRev };
         var extra = {};
-        if (persona.id !== S.scope) {
-          if (!persona.cardRef && !(p && p.v07Context)) await refreshPersonaCardRefs();
-          if (!(p && p.v07Context) && !persona.cardRef) {
-            toast("未获取到人设卡标识，请刷新后重试", "err");
-            return;
-          }
-          if (persona.cardRef) extra.cardRef = persona.cardRef;
+        var targetCardRef = (curDraft && curDraft.cardRef) || persona.cardRef || (S._cardRefMap && S._cardRefMap[persona.id]) || null;
+        if (!targetCardRef && !(p && p.v07Context) && (persona.id !== S.scope || S._hasServerCardRefs)) {
+          await refreshPersonaCardRefs();
+          targetCardRef = persona.cardRef || (S._cardRefMap && S._cardRefMap[persona.id]) || null;
         }
+        if (!(p && p.v07Context) && (persona.id !== S.scope || S._hasServerCardRefs) && !targetCardRef) {
+          toast("未获取到人设卡标识，请刷新后重试", "err");
+          return;
+        }
+        if (targetCardRef) extra.cardRef = targetCardRef;
         persona._savingPersonaCount = (persona._savingPersonaCount || 0) + 1;
         persona._loadReqSeq = (Number(persona._loadReqSeq) || 0) + 1;
+        if (aliveRef.current) paint();
         var res;
         try { res = await executeTool("soul_update", args, extra); }
         catch (error) {
           persona._savingPersonaCount = Math.max(0, (persona._savingPersonaCount || 1) - 1);
+          if (aliveRef.current) paint();
           toast(v07Error(error), "err");
           return;
         }
@@ -12394,13 +12403,14 @@ window.__ModuleLoader__.load({
                   if (!ui.coreDrafts) ui.coreDrafts = {};
                   var prev = ui.coreDrafts[dk];
                   var baseRev = prev && prev.baseRevision !== undefined ? prev.baseRevision : (persona.coreRevision !== undefined ? persona.coreRevision : null);
+                  var baseCardRef = (prev && prev.cardRef) ? prev.cardRef : (persona.cardRef || (S._cardRefMap && S._cardRefMap[persona.id]) || null);
                   ui.draftSeq = (Number(ui.draftSeq) || 0) + 1;
-                  ui.coreDrafts[dk] = { personaId: persona.id, text: e && e.target ? e.target.value : "", baseRevision: baseRev, seq: ui.draftSeq };
+                  ui.coreDrafts[dk] = { personaId: persona.id, text: e && e.target ? e.target.value : "", baseRevision: baseRev, cardRef: baseCardRef, seq: ui.draftSeq };
                   paint();
                 } }, draftCore),
                 h("div", { className: "si-between" },
                   h("div", { className: "si-row" },
-                    btn("保存修改", function () { saveCoreDraft(persona); }, "si-btn primary", { id: "btnSaveCore", disabled: !canEditCore }),
+                    btn("保存修改", function () { saveCoreDraft(persona); }, "si-btn primary", { id: "btnSaveCore", disabled: !canEditCore || Number(persona._savingCoreCount) > 0 }),
                     btn("还原", function () {
                       if (!canEditCore) return;
                       var dk = v07CardDraftKey(persona.id);
@@ -12428,6 +12438,7 @@ window.__ModuleLoader__.load({
 
       async function saveCoreDraft(persona) {
         if (!canAdmin() || hm.publicOnly || hm.revokedSession) return;
+        if (Number(persona._savingCoreCount) > 0) return;
         if (persona._loadState !== "loaded") {
           toast("核心记忆尚未加载完成，无法保存", "warn");
           return;
@@ -12443,20 +12454,24 @@ window.__ModuleLoader__.load({
           : (persona.coreRevision !== undefined ? persona.coreRevision : null);
         var args = { content: txt, expectedRevision: expectedRev };
         var extra = {};
-        if (persona.id !== S.scope) {
-          if (!persona.cardRef && !(p && p.v07Context)) await refreshPersonaCardRefs();
-          if (!(p && p.v07Context) && !persona.cardRef) {
-            toast("未获取到人设卡标识，请刷新后重试", "err");
-            return;
-          }
-          if (persona.cardRef) extra.cardRef = persona.cardRef;
+        var targetCardRef = (curDraft && curDraft.cardRef) || persona.cardRef || (S._cardRefMap && S._cardRefMap[persona.id]) || null;
+        if (!targetCardRef && !(p && p.v07Context) && (persona.id !== S.scope || S._hasServerCardRefs)) {
+          await refreshPersonaCardRefs();
+          targetCardRef = persona.cardRef || (S._cardRefMap && S._cardRefMap[persona.id]) || null;
         }
+        if (!(p && p.v07Context) && (persona.id !== S.scope || S._hasServerCardRefs) && !targetCardRef) {
+          toast("未获取到人设卡标识，请刷新后重试", "err");
+          return;
+        }
+        if (targetCardRef) extra.cardRef = targetCardRef;
         persona._savingCoreCount = (persona._savingCoreCount || 0) + 1;
         persona._loadReqSeq = (Number(persona._loadReqSeq) || 0) + 1;
+        if (aliveRef.current) paint();
         var res;
         try { res = await executeTool("core_write", args, extra); }
         catch (error) {
           persona._savingCoreCount = Math.max(0, (persona._savingCoreCount || 1) - 1);
+          if (aliveRef.current) paint();
           toast(v07Error(error), "err");
           return;
         }
@@ -12581,7 +12596,13 @@ window.__ModuleLoader__.load({
           h("div", { className: "si-between" },
             h("div", { className: "si-row" }, h("h2", null, "专题记忆"), small(all.length + " 篇")),
             h("div", { className: "si-row" },
-              btn("新建分组", function () { if (!locked && canAdmin()) openDialog("newGroup", { name: "" }); }, "si-btn", { id: "btnNewGroup", disabled: locked }),
+              btn("新建分组", function () {
+                if (!locked && canAdmin()) {
+                  var curP = getPersona(S.scope);
+                  var gRef = (curP && curP.cardRef) || (S._cardRefMap && S._cardRefMap[S.scope]) || null;
+                  openDialog("newGroup", { name: "", scopeId: S.scope, cardRef: gRef });
+                }
+              }, "si-btn", { id: "btnNewGroup", disabled: locked }),
               btn("+ 新建专题", function () { if (!locked && canAdmin()) openDialog("newTopic", { title: "", summary: "", body: "", visibility: "private", group: "" }); }, "si-btn primary", { id: "btnNewTopic", disabled: locked })
             )
           ),
@@ -12700,7 +12721,7 @@ window.__ModuleLoader__.load({
         var rel = String(ui.linkRelDraft || "").trim() || "手动关联";
         var linkArgs = { id: src.id, target: tgt.id, rel: rel };
         if (src.revision !== undefined && src.revision !== null) linkArgs.expectedRevision = src.revision;
-        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
+        var extra = previewP && (previewP.cardRef || (S._cardRefMap && S._cardRefMap[previewP.id])) ? { cardRef: previewP.cardRef || S._cardRefMap[previewP.id] } : undefined;
         var linkRes;
         try {
           linkRes = await executeTool("spark_link", linkArgs, extra);
@@ -12736,7 +12757,7 @@ window.__ModuleLoader__.load({
         }
         var unlinkArgs = { id: from.id, target: to.id, rel: rel };
         if (from.revision !== undefined && from.revision !== null) unlinkArgs.expectedRevision = from.revision;
-        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
+        var extra = previewP && (previewP.cardRef || (S._cardRefMap && S._cardRefMap[previewP.id])) ? { cardRef: previewP.cardRef || S._cardRefMap[previewP.id] } : undefined;
         var unlinkRes;
         try {
           unlinkRes = await executeTool("spark_unlink", unlinkArgs, extra);
@@ -12764,7 +12785,7 @@ window.__ModuleLoader__.load({
         var rel = old.rel || "手动关联";
         var unlinkArgs = { id: fromId, target: toId, rel: rel };
         if (cur.revision !== undefined && cur.revision !== null) unlinkArgs.expectedRevision = cur.revision;
-        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
+        var extra = previewP && (previewP.cardRef || (S._cardRefMap && S._cardRefMap[previewP.id])) ? { cardRef: previewP.cardRef || S._cardRefMap[previewP.id] } : undefined;
         var unlinkRes;
         try {
           unlinkRes = await executeTool("spark_unlink", unlinkArgs, extra);
@@ -12792,7 +12813,7 @@ window.__ModuleLoader__.load({
         var src = activeSparks.find(function (x) { return x.id === u.fromId; });
         var undoArgs = { id: u.fromId, target: u.toId, rel: u.rel };
         if (src && src.revision !== undefined && src.revision !== null) undoArgs.expectedRevision = src.revision;
-        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
+        var extra = previewP && (previewP.cardRef || (S._cardRefMap && S._cardRefMap[previewP.id])) ? { cardRef: previewP.cardRef || S._cardRefMap[previewP.id] } : undefined;
         var undoRes;
         try {
           undoRes = await executeTool(op === "add" ? "spark_link" : "spark_unlink", undoArgs, extra);
@@ -13811,13 +13832,15 @@ window.__ModuleLoader__.load({
         if (!canAdmin() || hm.publicOnly || hm.revokedSession || isPreviewingOtherPersona()) return;
         var v = String(item.draft || "").trim();
         if (!v) { toast("请先输入一两个你平时会说的关键词", "warn"); return; }
+        var curScopeRef = (getPersona(S.scope) && getPersona(S.scope).cardRef) || (S._cardRefMap && S._cardRefMap[S.scope]) || null;
+        var sparkExtra = curScopeRef ? { cardRef: curScopeRef } : undefined;
         try {
-          var raw = await executeTool("spark_read", { id: item.id });
+          var raw = await executeTool("spark_read", { id: item.id }, sparkExtra);
           var unwrapped = v07Unwrap(raw) || {};
           var card = unwrapped.card || unwrapped;
           var triggers = Array.isArray(card.triggers) ? card.triggers.slice() : [];
           if (triggers.indexOf(v) < 0) triggers.push(v);
-          await executeTool("spark_update", { id: item.id, patch: { triggers: triggers }, expectedRevision: card.revision });
+          await executeTool("spark_update", { id: item.id, patch: { triggers: triggers }, expectedRevision: card.revision }, sparkExtra);
         } catch (error) { toast("补充触发词失败：" + v07Error(error), "err"); return; }
         item.draft = "";
         item.tag = "已补充";
@@ -14096,8 +14119,17 @@ window.__ModuleLoader__.load({
         if (isCurrentSess && !(p && p.v07Context)) {
           try {
             await loadReal();
-            if (savedPersonaDrafts) ui.personaDrafts = savedPersonaDrafts;
-            if (savedCoreDrafts) ui.coreDrafts = savedCoreDrafts;
+            var syncDraftRefs = function (map) {
+              if (!map) return;
+              Object.keys(map).forEach(function (k) {
+                var entry = map[k];
+                if (entry && entry.personaId && S._cardRefMap && S._cardRefMap[entry.personaId]) {
+                  entry.cardRef = S._cardRefMap[entry.personaId];
+                }
+              });
+            };
+            if (savedPersonaDrafts) { syncDraftRefs(savedPersonaDrafts); ui.personaDrafts = savedPersonaDrafts; }
+            if (savedCoreDrafts) { syncDraftRefs(savedCoreDrafts); ui.coreDrafts = savedCoreDrafts; }
             var refreshedSess = S.sessions.find(function (s) { return s.id === sess.id; });
             if (refreshedSess) refreshedSess.boundPersona = target.id;
             ui.previewPersona = target.id;
@@ -14118,6 +14150,10 @@ window.__ModuleLoader__.load({
         var choice = String(d.choice || "");
         var snap = readConfig();
         if (!snap) { toast("设置暂时不可读，请稍后再试", "err"); return; }
+        var prevScope = S.scope;
+        var prevPreview = ui.previewPersona || S.previewPersona || S.scope;
+        var savedPersonaDrafts = ui.personaDrafts;
+        var savedCoreDrafts = ui.coreDrafts;
         try {
           if (scopeTarget === "all") {
             await mutateConfig([{ op: "set", path: ["defaultPersona"], value: choice || "global" }]);
@@ -14132,7 +14168,33 @@ window.__ModuleLoader__.load({
           ? { action: "set-default", host: defaultHost, personaId: choice || "global" }
           : { action: "set-default", host: defaultHost, personaId: choice ? choice : null, workspacePath: ws.path };
         var resDef = await callV07("updateSharingAccess", defPayload);
+        if (!(p && p.v07Context)) {
+          try {
+            await loadReal();
+            var syncDraftRefsDef = function (map) {
+              if (!map) return;
+              Object.keys(map).forEach(function (k) {
+                var entry = map[k];
+                if (entry && entry.personaId && S._cardRefMap && S._cardRefMap[entry.personaId]) {
+                  entry.cardRef = S._cardRefMap[entry.personaId];
+                }
+              });
+            };
+            if (savedPersonaDrafts) { syncDraftRefsDef(savedPersonaDrafts); ui.personaDrafts = savedPersonaDrafts; }
+            if (savedCoreDrafts) { syncDraftRefsDef(savedCoreDrafts); ui.coreDrafts = savedCoreDrafts; }
+            var targetPreview = S.scope !== prevScope
+              ? S.scope
+              : (S.personas.some(function (x) { return x.id === prevPreview; }) ? prevPreview : S.scope);
+            ui.previewPersona = targetPreview;
+            S.previewPersona = targetPreview;
+            ui.previewCardSeq = (Number(ui.previewCardSeq) || 0) + 1;
+            resetTransientSparkUi();
+          } catch (reloadErr) {
+            /* 刷新失败时保留原 cardRef，后续旧卡写入由服务端按版本/绑定冲突拦截 */
+          }
+        }
         if (!resDef.ok) {
+          closeDialogIf(submittedDlg);
           toast("本机默认已保存，但跨端授权同步失败：" + (resDef.unavailable ? "面板服务暂不可用" : v07Error(resDef.error)), "warn");
           return;
         }
@@ -14141,9 +14203,10 @@ window.__ModuleLoader__.load({
           closeDialogIf(submittedDlg);
           toast("已保存所有工作区的后备默认卡：" + personaName(S.globalFallbackPersona));
         } else {
-          ws.defaultPersona = choice || "";
+          var liveWs = S.workspaces.find(function (w) { return w.path === ws.path; }) || ws;
+          liveWs.defaultPersona = choice || "";
           closeDialogIf(submittedDlg);
-          toast("已保存工作区「" + (ws.label || ws.path) + "」的默认人设");
+          toast("已保存工作区「" + (liveWs.label || liveWs.path) + "」的默认人设");
         }
       }
 
@@ -14197,8 +14260,14 @@ window.__ModuleLoader__.load({
           if (Number.isFinite(ord) && ord > maxOrder) maxOrder = ord;
         });
         var order = maxOrder > 0 ? maxOrder + 10 : (S.topicGroups.length + 1) * 10;
+        var groupCardRef = (d && d.cardRef) || (getPersona(S.scope) && getPersona(S.scope).cardRef) || (S._cardRefMap && S._cardRefMap[S.scope]) || null;
+        if (!(p && p.v07Context) && S._hasServerCardRefs && !groupCardRef) {
+          toast("未获取到当前人设卡标识，请刷新后重试", "err");
+          return;
+        }
+        var groupExtra = groupCardRef ? { cardRef: groupCardRef } : undefined;
         var res;
-        try { res = await executeTool("group_manage", { action: "create", key: key, title: name, summary: summary, order: order }); }
+        try { res = await executeTool("group_manage", { action: "create", key: key, title: name, summary: summary, order: order }, groupExtra); }
         catch (error) { toast("新建分组失败：" + v07Error(error), "err"); return; }
         var resVal = v07Unwrap(res) || {};
         var id = String((resVal.group && resVal.group.key) || resVal.key || key);

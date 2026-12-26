@@ -1812,17 +1812,22 @@ test("0.7 真实后端集成（无 v07Context 桩）：默认插件详情渲染 
 
   const errors = [];
   let inflight = 0;
+  const pendingCalls = new Set();
+  let callSeq = 0;
   const dsh = {
     listSessions: async () => null,
     listWorkspaces: () => [],
     call: async (method, _sid, payload) => {
+      const tag = `#${++callSeq}:${method}${payload?.name ? ":" + payload.name : ""}`;
       inflight += 1;
+      pendingCalls.add(tag);
       try {
         return await api[method](owner, payload ?? {});
       } catch (err) {
         errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
         throw err;
       } finally {
+        pendingCalls.delete(tag);
         inflight -= 1;
       }
     },
@@ -1834,8 +1839,8 @@ test("0.7 真实后端集成（无 v07Context 桩）：默认插件详情渲染 
   // 不传 workbench:true、不传 v07Context，验证默认 plugins.bundle.config 槽位直接渲染 V07Panel 并连真实后端
   const panel = await harness.mount({ tab: "overview", modeStatus: status, dsh, slotProps: {} });
   t.after(() => { try { panel.unmount(); } catch {} });
-  const waitIdle = async (pred = () => true) => {
-    for (let i = 0; i < 60; i++) {
+  const waitIdle = async (pred = () => true, label = "waitIdle") => {
+    for (let i = 0; i < 200; i++) {
       await panel.flush();
       panel.rerender();
       if (inflight === 0 && pred()) return;
@@ -1843,6 +1848,11 @@ test("0.7 真实后端集成（无 v07Context 桩）：默认插件详情渲染 
     }
     await panel.flush();
     panel.rerender();
+    assert.equal(
+      inflight === 0 && Boolean(pred()),
+      true,
+      `${label} 超时：inflight=${inflight}, pending=[${[...pendingCalls].join(", ")}], pred=${Boolean(pred())}`,
+    );
   };
   panel.render();
   await waitIdle(() => Boolean(panel.find(".si-v07")) && textOf(panel).includes("冲突处理"));
@@ -3751,4 +3761,215 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
   assert.ok(s5?.hasPersonaErr && s5.personaSaveDisabled && s5.personaEditorVal === "", "AG-Bug-4：损坏人设必须显错、禁写且不显示字面量 null");
   assert.ok(s5?.hasSparksErr && s5.newSparkDisabled, "AG-Bug-4：损坏闪回必须显错并禁用新建");
   assert.ok(s5?.hasSharingErr && s5.addWsDisabled, "AG-Bug-4：损坏共享配置必须显错并禁用写入");
+});
+
+test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不串写他卡，连续保存按钮在途防重", async (t) => {
+  const fsp = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { createShioriPluginController } = await import("../../src/plugin/controller.mjs");
+
+  const base = await fsp.mkdtemp(path.join(os.tmpdir(), "shiori07-r8-reg-"));
+  t.after(() => fsp.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  await fsp.mkdir(dataRoot, { recursive: true });
+  await fsp.mkdir(stateRoot, { recursive: true });
+
+  const cfg = { defaultPersona: "alpha", workspacePersonas: [], sessionPersonas: [] };
+  let cfgRev = 1;
+  const externalSessionRef = { persona: null };
+  const owner = {
+    source: "panel-rpc",
+    principal: { kind: "owner", id: "local" },
+    session: { id: "s-r8-reg", header: { origin: "main" } },
+  };
+  const cfgScope = {
+    getSnapshot: () => ({ status: "ready", value: structuredClone(cfg), revision: cfgRev }),
+    mutate: async (ops, expected) => {
+      assert.equal(expected, cfgRev);
+      for (const op of ops) {
+        if (op.path?.[0] === "defaultPersona") cfg.defaultPersona = op.value;
+        if (op.path?.[0] === "sessionPersonas") cfg.sessionPersonas = op.value;
+        if (op.path?.[0] === "workspacePersonas") cfg.workspacePersonas = op.value;
+      }
+      cfgRev += 1;
+      return true;
+    },
+  };
+
+  const ctrl = await createShioriPluginController(
+    { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} },
+    {
+      mode: "active",
+      allowActive: true,
+      toolMode: "full",
+      dataRoot,
+      stateRoot,
+      ownerId: "local",
+      defaultPersona: "alpha",
+      organize: { enabled: true },
+      forgetting: { enabled: true },
+      l2: { enabled: true },
+      semantic: { provider: "none" },
+      liveRefs: {
+        defaultPersona: { get: () => cfg.defaultPersona },
+        sessionPersonas: {
+          get: () => externalSessionRef.persona
+            ? [{ sessionId: owner.session.id, persona: externalSessionRef.persona }]
+            : cfg.sessionPersonas,
+        },
+        workspacePersonas: { get: () => cfg.workspacePersonas },
+      },
+    },
+    {
+      bindings: () => ({
+        registerSystemSection: () => true,
+        registerAssembleWaterfall: () => true,
+        registerPreStep: () => true,
+        subscribeSessionEvents: () => true,
+        registerTool: async () => true,
+        loadCreateUserMessage: async () => (x) => x,
+        disposeAll: () => ({ disposed: true, errors: [] }),
+        get diagnostics() { return { registeredSections: [], registeredTools: [], waterfall: true, preStep: true, sessionEvents: true }; },
+      }),
+    },
+  );
+  await ctrl.start();
+  t.after(() => ctrl.stop());
+  const api = ctrl.management;
+
+  // 准备同文双卡 alpha / beta
+  await api.executeTool(owner, { name: "soul_update", args: { content: "same-template", expectedRevision: null } });
+  await api.executeTool(owner, { name: "soul_update", args: { content: "same-template", expectedRevision: null }, createCard: "beta" });
+  const aCoreRev = (await api.getMemoryView(owner, {})).l1.revision;
+  await api.executeTool(owner, { name: "core_write", args: { content: "same-core", expectedRevision: aCoreRev } });
+  const betaRef0 = (await api.getStatus(owner, {})).diagnostics.cards.find(c => c.name === "beta").ref;
+  const bCoreRev = (await api.getMemoryView(owner, { cardRef: betaRef0 })).l1.revision;
+  await api.executeTool(owner, { name: "core_write", cardRef: betaRef0, args: { content: "same-core", expectedRevision: bCoreRev } });
+
+  let holdFirstSave = false;
+  let saveStarted = null;
+  let releaseSave = null;
+  const mountPanel = async (tab) => {
+    const errors = [];
+    let inflight = 0;
+    const pending = new Set();
+    let seq = 0;
+    const dsh = {
+      configScope: () => cfgScope,
+      listSessions: async () => null,
+      listWorkspaces: () => [],
+      call: async (method, _sid, payload) => {
+        const tag = `#${++seq}:${method}${payload?.name ? ":" + payload.name : ""}`;
+        inflight += 1;
+        pending.add(tag);
+        try {
+          const result = await api[method](owner, payload ?? {});
+          if (holdFirstSave && method === "executeTool" && (payload?.name === "soul_update" || payload?.name === "core_write")) {
+            holdFirstSave = false;
+            saveStarted?.();
+            await releaseSave;
+          }
+          return result;
+        } catch (err) {
+          errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
+          throw err;
+        } finally {
+          pending.delete(tag);
+          inflight -= 1;
+        }
+      },
+      sidebarEntry: { refresh: () => null, isRegistered: () => true },
+    };
+    const harness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+    const panel = await harness.mount({ tab, modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
+    t.after(() => { try { panel.unmount(); } catch {} });
+    const waitIdle = async (pred = () => true) => {
+      for (let i = 0; i < 200; i++) {
+        await panel.flush();
+        panel.rerender();
+        if (inflight === 0 && pred()) return;
+        await new Promise(r => realSetTimeout(r, 15));
+      }
+      await panel.flush();
+      panel.rerender();
+      assert.equal(inflight === 0 && Boolean(pred()), true, `waitIdle timeout: inflight=${inflight}, pending=[${[...pending].join(",")}]`);
+    };
+    panel.render();
+    await waitIdle(() => Boolean(panel.find(tab === "topics" ? "#btnNewGroup" : "#txtPersonaBody")));
+    return { panel, errors, waitIdle };
+  };
+
+  // K1：同文双卡编辑 alpha 后外部切换会话到 beta → 必须 REVISION_CONFLICT，不覆写 beta，保留草稿
+  const pK1 = await mountPanel("persona");
+  assert.ok(pK1.panel.change("#txtPersonaBody", "alpha-only-draft"));
+  await settle(pK1.panel, 2);
+  externalSessionRef.persona = "beta";
+  pK1.panel.click("#btnSavePersona");
+  await pK1.waitIdle();
+  assert.ok(pK1.errors.some(e => e.tool === "soul_update" && e.code === "REVISION_CONFLICT"), "K1 外部切卡后旧 cardRef 必须拒写");
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "same-template", "K1 beta 绝不能被 alpha 草稿覆盖");
+  assert.equal(pK1.panel.find("#txtPersonaBody")?.attributes?.value, "alpha-only-draft", "K1 拒写后必须保留 alpha 草稿");
+  externalSessionRef.persona = null;
+  pK1.panel.click("#btnSavePersona");
+  await pK1.waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "alpha-only-draft", "K1 恢复 alpha 会话后原草稿可正常写入 alpha");
+
+  // K2：打开新建分组弹窗后外部切到 beta → 必须 REVISION_CONFLICT，beta 零新增分组
+  const pK2 = await mountPanel("topics");
+  pK2.panel.click("#btnNewGroup");
+  await pK2.waitIdle(() => Boolean(pK2.panel.find("#dlgGroupName")));
+  pK2.panel.change("#dlgGroupName", "alphaOnlyGrp");
+  pK2.panel.change("#dlgGroupSummary", "for alpha only");
+  await settle(pK2.panel, 2);
+  externalSessionRef.persona = "beta";
+  pK2.panel.click("#dlgSaveNewGroup");
+  await pK2.waitIdle();
+  assert.ok(pK2.errors.some(e => e.tool === "group_manage" && e.code === "REVISION_CONFLICT"), "K2 外部切卡后建组必须拒写");
+  const betaDir = (await api.getMemoryView(owner, { includeDirectory: true })).directory;
+  assert.equal(betaDir.groups.some(g => g.title === "alphaOnlyGrp"), false, "K2 beta 绝不能混入 alpha 分组");
+  externalSessionRef.persona = null;
+
+  // K3：第一次保存回执未返回时保存按钮禁用，输入框仍可继续输入 second，完成后重试直接落盘无自冲突
+  const pK3 = await mountPanel("persona");
+  const startedP = new Promise(resolve => { saveStarted = resolve; });
+  let doRelease = null;
+  releaseSave = new Promise(resolve => { doRelease = resolve; });
+  holdFirstSave = true;
+  pK3.panel.change("#txtPersonaBody", "k3-first");
+  await settle(pK3.panel, 2);
+  pK3.panel.click("#btnSavePersona");
+  await startedP;
+  await settle(pK3.panel, 2);
+  const saveBtnDuring = pK3.panel.find("#btnSavePersona");
+  assert.equal(Boolean(saveBtnDuring?.attributes?.disabled), true, "K3 保存进行中应禁用保存按钮防自冲突");
+  assert.ok(pK3.panel.change("#txtPersonaBody", "k3-second"), "K3 保存进行中仍允许继续输入");
+  await settle(pK3.panel, 2);
+  doRelease();
+  await pK3.waitIdle();
+  assert.equal(pK3.errors.length, 0, "K3 连续编辑不应产生自冲突错误");
+  assert.equal(pK3.panel.find("#txtPersonaBody")?.attributes?.value, "k3-second");
+  pK3.panel.click("#btnSavePersona");
+  await pK3.waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "k3-second");
+
+  // K4：同一面板修改全局默认卡 alpha -> beta 后自动重载为 beta，保留 alpha 草稿，再切回预览 alpha 保存只写 alpha 不碰 beta
+  const pK4 = await mountPanel("persona");
+  pK4.panel.change("#txtPersonaBody", "k4-draft-for-alpha");
+  await settle(pK4.panel, 2);
+  pK4.panel.click("#btnOpenDefaultsDialog");
+  await pK4.waitIdle(() => Boolean(pK4.panel.find("#dlgDefChoice")));
+  pK4.panel.change("#dlgDefChoice", "beta");
+  await settle(pK4.panel, 2);
+  pK4.panel.click("#dlgSaveDef");
+  await pK4.waitIdle(() => textOf(pK4.panel).includes("当前人设 · beta"));
+  assert.equal(pK4.panel.find("#txtPersonaBody")?.attributes?.value, "same-template", "K4 改默认后应刷新展示 beta 正文");
+  pK4.panel.click("[data-pick-persona=\"alpha\"]");
+  await pK4.waitIdle(() => pK4.panel.find("#txtPersonaBody")?.attributes?.value === "k4-draft-for-alpha");
+  pK4.panel.click("#btnSavePersona");
+  await pK4.waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "same-template", "K4 保存 alpha 草稿绝不能覆写 beta");
+  const alphaRefAfter = (await api.getStatus(owner, {})).diagnostics.cards.find(c => c.name === "alpha").ref;
+  assert.equal((await api.getMemoryView(owner, { cardRef: alphaRefAfter })).l0.text, "k4-draft-for-alpha", "K4 预览 alpha 保存应准确落盘到 alpha");
 });

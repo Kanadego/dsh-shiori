@@ -1228,7 +1228,8 @@ export function createManagement(deps) {
           (payload.args?.mode !== "archive" || payload.args?.expectedRevision == null))
         fail("INVALID_INPUT","归档需提供当前卡片版本");
       const graphWrite = ["spark_link","spark_unlink","spark_update","spark_feedback","spark_forget"].includes(payload.name);
-      if (payload.cardRef !== undefined && !graphWrite && !["soul_update", "core_write", "spark_read"].includes(payload.name))
+      const liveOnlyCardRef = graphWrite || payload.name === "group_manage";
+      if (payload.cardRef !== undefined && !liveOnlyCardRef && !["soul_update", "core_write", "spark_read"].includes(payload.name))
         fail("INVALID_INPUT", "此操作不能指定预览卡");
       if (payload.cardRef && payload.name === "soul_update" && !Object.hasOwn(payload.args ?? {}, "expectedRevision"))
         fail("INVALID_INPUT", "保存人设需要原版本");
@@ -1236,6 +1237,7 @@ export function createManagement(deps) {
         action: execToolAccess.action,
       });
       if (graphWrite && scope.scopeId !== live.scopeId) fail("UNAUTHORIZED","预览人设的闪回只读");
+      if (payload.name === "group_manage" && scope.scopeId !== live.scopeId) fail("UNAUTHORIZED", "预览人设的分组只读");
       if (payload.createCard !== undefined) {
         const actorId = typeof trustedContext?.principal?.id === "string" && trustedContext.principal.id.length > 0
           ? `dsh-owner:${trustedContext.principal.id}`
