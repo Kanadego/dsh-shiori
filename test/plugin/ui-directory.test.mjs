@@ -36,7 +36,7 @@ async function mount(t, tab, handler, configScope, current = status, overrides =
     },
     ...overrides,
   };
-  const panel = await harness.mount({ tab, modeStatus: current, dsh });
+  const panel = await harness.mount({ tab, modeStatus: current, dsh, slotProps: { legacy06: true } });
   t.after(() => panel.unmount());
   const next = async () => {
     await panel.flush();

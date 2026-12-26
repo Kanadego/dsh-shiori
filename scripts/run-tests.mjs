@@ -18,6 +18,7 @@
 //   <子串>                 —— 对 test/ 下相对路径做子串过滤（如 forgetting）
 
 import { readdirSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { spawnSync } from "node:child_process";
 import { join, dirname, resolve, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +53,9 @@ const RELEASE_DIRS = ["release"];
 const SERIAL_POOL_FILES = [
   "acceptance/loopback-capture.test.mjs",
   "acceptance/matrix.test.mjs",
+  "host/shiori07-write-coordinator.test.mjs",
+  "plugin/shiori07-dual-host-e2e.test.mjs",
+  "semantic/incremental.test.mjs",
   "semantic/daemon.test.mjs",
   "semantic/shiori07-daemon-bridge.test.mjs",
   "release/stage-regression.test.mjs",
@@ -186,8 +190,9 @@ const spawnTests = (extraArgs, rels) => {
 };
 
 let exitStatus = 0;
+const restConcurrency = Math.min(6, Math.max(2, Math.floor(availableParallelism() / 2)));
 if (restFiles.length > 0) {
-  exitStatus = spawnTests(["--test"], restFiles);
+  exitStatus = spawnTests(["--test", `--test-concurrency=${restConcurrency}`], restFiles);
 }
 if (poolFiles.length > 0) {
   // 串行池无论前批结果如何都跑完（红跑也给全量诊断），退出码取首个非零。

@@ -201,6 +201,7 @@ export async function createShioriService({
         archivedAt: item.archivedAt, group: item.group ?? [], pinned: item.pinned ?? false,
         retention: item.retention, archiveOrigin: item.archiveOrigin,
         indexVisibility: item.indexVisibility, groupLocked: item.groupLocked,
+        ...(item.visibility === 'public' ? { visibility: 'public' } : {}),
       } : null });
   }
   function parseToken(value, kind, key) {
@@ -234,6 +235,9 @@ export async function createShioriService({
       if (t.meta.groupLocked !== undefined && typeof t.meta.groupLocked !== 'boolean') fail('INVALID_INPUT', 'invalid groupLocked in revision');
       if (t.meta.indexVisibility !== undefined && !['direct', 'follow'].includes(t.meta.indexVisibility)) {
         fail('INVALID_INPUT', 'invalid indexVisibility in revision');
+      }
+      if (t.meta.visibility !== undefined && !['public', 'private'].includes(t.meta.visibility)) {
+        fail('INVALID_INPUT', 'invalid visibility in revision');
       }
       if (t.meta.pinned !== undefined && typeof t.meta.pinned !== 'boolean') {
         fail('INVALID_INPUT', 'token metadata pinned must be a boolean when present');
@@ -1183,9 +1187,9 @@ export async function createShioriService({
       }
       record(c.topic, 'topic metadata'); noScope(c.topic);
       // S3：topic metadata 白名单扩 group/pinned（0.4 分组接线）；0.5 A 线再扩
-      // retention/archiveOrigin（保留策略）。
-      if (Object.keys(c.topic).some(k => !['title', 'summary', 'updated', 'archivedAt', 'group', 'pinned', 'indexVisibility', 'retention', 'archiveOrigin'].includes(k))) {
-        fail('INVALID_INPUT', 'topic metadata accepts title/summary/updated/archivedAt/group/pinned/indexVisibility/retention/archiveOrigin only');
+      // retention/archiveOrigin（保留策略）；0.7 扩 groupLocked/visibility/extra。
+      if (Object.keys(c.topic).some(k => !['title', 'summary', 'updated', 'archivedAt', 'group', 'pinned', 'indexVisibility', 'groupLocked', 'visibility', 'extra', 'retention', 'archiveOrigin'].includes(k))) {
+        fail('INVALID_INPUT', 'topic metadata accepts title/summary/updated/archivedAt/group/pinned/indexVisibility/groupLocked/visibility/extra/retention/archiveOrigin only');
       }
       // S3 形状校验：group 必须是非空字符串数组（null/undefined = 继承/清空语义
       // 见下方归一化）；pinned 必须是布尔。组 key 是否存在于 groups.json 由
@@ -1196,6 +1200,21 @@ export async function createShioriService({
       }
       if (c.topic.indexVisibility !== undefined && !['direct', 'follow'].includes(c.topic.indexVisibility)) {
         fail('INVALID_INPUT', 'invalid topic.indexVisibility');
+      }
+      if (c.topic.groupLocked !== undefined && typeof c.topic.groupLocked !== 'boolean') {
+        fail('INVALID_INPUT', 'invalid topic.groupLocked');
+      }
+      const explicitVisibility = c.topic.visibility !== undefined ? c.topic.visibility : c.visibility;
+      if (explicitVisibility !== undefined && explicitVisibility !== null && !['public', 'private'].includes(explicitVisibility)) {
+        fail('INVALID_INPUT', 'topic.visibility must be "public" or "private" when present');
+      }
+      if (c.topic.extra !== undefined) {
+        if (!c.topic.extra || typeof c.topic.extra !== 'object' || Array.isArray(c.topic.extra)) {
+          fail('INVALID_INPUT', 'topic.extra must be a plain object of strings when present');
+        }
+        for (const [k, v] of Object.entries(c.topic.extra)) {
+          if (typeof v !== 'string') fail('INVALID_INPUT', `topic.extra.${k} must be a string`);
+        }
       }
       if (c.topic.pinned !== undefined && c.topic.pinned !== null && typeof c.topic.pinned !== 'boolean') {
         fail('INVALID_INPUT', 'topic.pinned must be a boolean when present');
@@ -1235,19 +1254,33 @@ export async function createShioriService({
       if (isTopicCreate && !c.topic.summary) fail('INVALID_INPUT', 'topic creation requires explicit topic.summary');
       // 来自宿主工具上下文或已授权的面板计划。正文编辑不能重写创建来源。
       const extra = {};
+      if (c.topic.extra && typeof c.topic.extra === 'object') {
+        for (const [k, v] of Object.entries(c.topic.extra)) {
+          if (v.length > 0) extra[k] = v;
+        }
+      }
       if (isTopicCreate && c.createdIn) {
         extra.createdIn = text(c.createdIn, 'source session');
         extra.createdOn = c.topic.updated;
         extra.createdByHost = 'DSH';
       } else if (token?.meta) {
         for (const key of ['createdIn', 'createdOn', 'createdByHost']) {
-          if (token.meta[key] !== undefined) extra[key] = token.meta[key];
+          if (token.meta[key] !== undefined && extra[key] === undefined) extra[key] = token.meta[key];
         }
       }
       if (c.topic.archivedAt && c.topic.archivedAt !== token?.meta.archivedAt) {
         extra.archiveRecord = c.topic.archivedAt;
-      } else if (c.topic.archivedAt !== null && token?.meta.archiveRecord) {
+      } else if (c.topic.archivedAt !== null && token?.meta.archiveRecord && extra.archiveRecord === undefined) {
         extra.archiveRecord = token.meta.archiveRecord;
+      }
+      // 0.7 visibility 透传与继承语义：显式 'public' 写入 extra.visibility='public'；
+      // 显式 'private' 或 null 清除；未指定时保留显式 extra.visibility 或继承 token.meta.visibility。
+      if (explicitVisibility === 'public') {
+        extra.visibility = 'public';
+      } else if (explicitVisibility === 'private' || explicitVisibility === null) {
+        delete extra.visibility;
+      } else if (extra.visibility === undefined && token?.meta.visibility === 'public') {
+        extra.visibility = 'public';
       }
       return { ...base, key: c.key, topic: {
         ...(Object.keys(extra).length ? { extra } : {}),
@@ -1264,7 +1297,7 @@ export async function createShioriService({
         // 清空（group: [] / pinned: false）；数组/布尔 → 原样写入（组存在性由 store 校验）。
         group: c.topic.group === undefined ? (token?.meta.group ?? [])
           : c.topic.group === null ? [] : c.topic.group,
-        groupLocked: token?.meta.groupLocked,
+        groupLocked: c.topic.groupLocked !== undefined ? c.topic.groupLocked : token?.meta.groupLocked,
         indexVisibility: c.topic.indexVisibility ?? token?.meta.indexVisibility,
         pinned: c.topic.pinned === undefined ? (token?.meta.pinned ?? false)
           : c.topic.pinned === null ? false : c.topic.pinned,
@@ -1440,9 +1473,16 @@ export async function createShioriService({
     const r = rawTopic && typeof rawTopic === 'object' ? rawTopic : {};
     const p = pendingTopic && typeof pendingTopic === 'object' ? pendingTopic : {};
     const extra = {};
-    for (const field of ['createdIn', 'createdOn', 'createdByHost', 'archiveRecord']) {
+    for (const field of ['createdIn', 'createdOn', 'createdByHost', 'archiveRecord', 'visibility']) {
       if (typeof item?.[field] === 'string' && item[field].length) extra[field] = item[field];
     }
+    if (p.extra && typeof p.extra === 'object') {
+      for (const [k, v] of Object.entries(p.extra)) {
+        if (typeof v === 'string' && v.length && extra[k] === undefined) extra[k] = v;
+      }
+    }
+    if (r.visibility === 'public') extra.visibility = 'public';
+    else if (r.visibility === 'private' || r.visibility === null) delete extra.visibility;
     const title = r.title !== undefined ? p.title : (typeof item.title === 'string' ? item.title : (p.title ?? ''));
     const summary = r.summary !== undefined ? p.summary : (typeof item.summary === 'string' ? item.summary : (p.summary ?? ''));
     const updated = r.updated !== undefined ? p.updated : (typeof item.updated === 'string' ? item.updated : p.updated);

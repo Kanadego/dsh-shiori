@@ -133,3 +133,77 @@ test("Antigravity controlled 写模式拦截未升级 0.6 库：抛 UPGRADE_REQU
   assert.equal(await exists(path.join(dataRoot, ".shiori-tx")), false, "拒绝后不得创建 .shiori-tx");
   assert.equal(await exists(path.join(dataRoot, ".shiori-ag-tx")), false, "拒绝后不得创建 .shiori-ag-tx");
 });
+
+test("0.7 四轮复审回归（F6a/F6b）：只读 hook.mjs Compact/Resume 回填工作区 + 建议目录 0.7 库三端探测一致", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-ag-r4-f6-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  // 1) 空白 PLUGIN_DATA（建议目录不存在）时，三端均应判定未配置
+  const emptyEnv = {
+    PLUGIN_DATA: path.join(base, "empty-pd"),
+    SHIORI_AG_CONFIG: path.join(base, "empty-conf.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "empty-state"),
+  };
+  const emptyServer = await createServerAdapterFromEnv(emptyEnv);
+  assert.equal(emptyServer.diagnostics().hasReader, false);
+  assert.equal(emptyServer.diagnostics().hasPolicy, false);
+
+  // 2) 在建议目录 <PLUGIN_DATA>/shiori-data 放置合法 0.7 库与绑定授权，不写 shiori-antigravity.json
+  const pluginData = path.join(base, "pd-ready");
+  const suggestedRoot = path.join(pluginData, "shiori-data");
+  const ws = path.join(base, "ws-f6");
+  await mkdir(path.join(suggestedRoot, "persona"), { recursive: true });
+  await mkdir(path.join(suggestedRoot, "scopes", "amber", "topics"), { recursive: true });
+  await mkdir(ws, { recursive: true });
+  await writeFile(path.join(suggestedRoot, ".shiori-library.json"), `${JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-26T00:00:00.000Z", updatedAt: "2026-12-26T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
+  await writeFile(path.join(suggestedRoot, "persona", "amber.md"), "# 琥珀\n\nF6-COMPACT-OK\n", "utf8");
+  await writeFile(path.join(suggestedRoot, "scopes", "amber", "core.md"), "# Core\n- F6 核心\n", "utf8");
+
+  const libraryId = await computeLibraryId(suggestedRoot);
+  const store = createBindingStore({ libraryId, dataRoot: suggestedRoot });
+  await store.setGrant({ personaId: "amber", granted: true, hosts: ["dsh", "antigravity"], workspaces: null, actorId: "admin" });
+  await store.setWorkspaceDefault({ host: "antigravity", workspacePath: ws, personaId: "amber", actorId: "admin" });
+
+  const freshEnv = {
+    PLUGIN_DATA: pluginData,
+    SHIORI_AG_CONFIG: path.join(base, "nonexistent-conf.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "f6-state"),
+  };
+
+  // F6b：MCP server 与 Hook 均自动探测到建议目录中的合法 0.7 库
+  const serverAdapter = await createServerAdapterFromEnv(freshEnv);
+  assert.equal(serverAdapter.diagnostics().hasReader, true);
+  assert.equal(serverAdapter.diagnostics().hasPolicy, true);
+
+  // F6a：真实 hook.mjs（无 writeCoordinator）在 SessionStart 绑定后，Compact 与 Resume 不带 workspacePaths 照常回填注入
+  const hook1 = await createHookRuntimeFromEnv(freshEnv);
+  const start = await hook1.handleHook({
+    hookEventName: "SessionStart",
+    conversationId: "conv-f6-1",
+    rootConversationId: "conv-f6-1",
+    workspacePaths: [ws],
+  });
+  assert.equal(start.decision, "bound");
+
+  const hook2 = await createHookRuntimeFromEnv(freshEnv);
+  const compact = await hook2.handleHook({
+    hookEventName: "Compact",
+    conversationId: "conv-f6-1",
+    rootConversationId: "conv-f6-1",
+    turnId: "turn-compact-1",
+  });
+  assert.equal(compact.decision, "injected");
+  assert.match(compact.hookResult.injectSteps[0].systemMessage.systemMessage, /F6-COMPACT-OK/);
+
+  const hook3 = await createHookRuntimeFromEnv(freshEnv);
+  const resume = await hook3.handleHook({
+    hookEventName: "Resume",
+    conversationId: "conv-f6-1",
+    rootConversationId: "conv-f6-1",
+    turnId: "turn-resume-2",
+  });
+  assert.equal(resume.decision, "injected");
+});

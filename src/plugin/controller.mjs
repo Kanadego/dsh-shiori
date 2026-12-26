@@ -3856,6 +3856,10 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       const topicKey = typeof target === "string" && target.startsWith("topic:") ? target.slice(6) : String(target || "");
       if (!topicKey) fail("NOT_FOUND", `topic target "${String(target)}" is invalid`, { target });
       const cur = liveTarget?.topicMeta ?? await directService.readTopic(topicKey);
+      const extra = {};
+      for (const field of ["createdIn", "createdOn", "createdByHost", "archiveRecord", "visibility"]) {
+        if (typeof cur?.[field] === "string" && cur[field].length > 0) extra[field] = cur[field];
+      }
       const commit = await directService.mutate({
         operationId: applyOpId,
         changes: [{
@@ -3864,11 +3868,16 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
           text: merged,
           expectedRevision: casRevision,
           topic: {
+            ...(Object.keys(extra).length > 0 ? { extra } : {}),
             ...(cur?.title !== undefined ? { title: cur.title } : {}),
             ...(cur?.summary !== undefined ? { summary: cur.summary } : {}),
             ...(Array.isArray(cur?.group) ? { group: cur.group } : {}),
             ...(typeof cur?.pinned === "boolean" ? { pinned: cur.pinned } : {}),
+            ...(typeof cur?.groupLocked === "boolean" ? { groupLocked: cur.groupLocked } : {}),
+            ...(cur?.indexVisibility !== undefined ? { indexVisibility: cur.indexVisibility } : {}),
+            ...(cur?.visibility === "public" ? { visibility: "public" } : {}),
             ...(cur?.retention !== undefined ? { retention: cur.retention } : {}),
+            ...(cur?.archiveOrigin !== undefined ? { archiveOrigin: cur.archiveOrigin } : {}),
             ...(cur?.archivedAt !== undefined ? { archivedAt: cur.archivedAt } : {}),
           },
         }],

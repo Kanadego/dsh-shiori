@@ -91,6 +91,7 @@ const FRIENDLY_APP_ERROR_BY_CODE = Object.freeze({
   BUDGET_EXCEEDED: "内容超出容量上限，请精简后再保存。",
   LOCK_BUSY: "记忆库正在被另一端写入，请稍后重试。",
   UNAUTHORIZED: "当前操作未被授权，请刷新后重试。",
+  UNSUPPORTED: "当前操作不受支持，请改用其他方案后重试。",
   READ_ONLY: "当前处于仅只读模式，已禁止通过面板修改记忆库；如需编辑，请先在「设置」中切回受控双向写入。",
 });
 
@@ -457,6 +458,7 @@ export async function createServerAdapterFromEnv(env = process.env) {
     libraryId,
     storeId,
     stateDir,
+    personaMaxChars: settings.personaMaxChars,
     writeCoordinator,
     writeMode,
   });

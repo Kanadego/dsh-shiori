@@ -74,6 +74,7 @@ const ALL_BASELINE_HOST_TOOL_NAMES = Object.freeze([
 ]);
 const READ_ONLY_TOOL_SET = new Set(READ_ONLY_TOOL_NAMES);
 const AG_PERSONA_MAX_CHARS = 12000;
+const AG_PERSONA_HARD_LIMIT = 60000;
 
 /** 0.7-08：即使经只读工具入口也一律按 FORBIDDEN 拒绝的权限/特权键。 */
 const FORBIDDEN_PRIVILEGE_ARG_KEYS = new Set([
@@ -574,6 +575,7 @@ export function createAntigravityAdapter({
   stateDir = null,
   l2Enabled = false,
   sparkBudgets = {},
+  personaMaxChars = null,
   writeCoordinator = null,
   writeMode = undefined,
   now = () => new Date(),
@@ -594,6 +596,9 @@ export function createAntigravityAdapter({
   // 未传 writeCoordinator 或 writeMode==="read-only" 时，整套只读契约逐字节不变。
   const writeEnabled = writeCoordinator !== null && writeCoordinator !== undefined && requestedWriteMode !== "read-only";
   const effectiveWriteMode = writeEnabled ? "controlled" : "read-only";
+  const effectivePersonaMaxChars = Number.isInteger(personaMaxChars) && personaMaxChars >= 1 && personaMaxChars <= AG_PERSONA_HARD_LIMIT
+    ? personaMaxChars
+    : AG_PERSONA_MAX_CHARS;
   const sessions = createSessionStateStore({ stateDir });
   const timings = [];
   const clockIso = () => now().toISOString();
@@ -765,7 +770,7 @@ export function createAntigravityAdapter({
     if (metadataTools !== null) return metadataTools;
     const stubService = { mutate() { throw new Error("metadata-only stub"); }, txMode: false, activeScopeId: null, editBaselineTracker: null };
     const stubStore = { save() {}, read() {}, update() {}, forget() {}, feedback() {}, listActive() {}, list() {}, graph() {} };
-    const compat = createCompatTools({ service: stubService, getSessionInfo: () => ({}), config: { persona: { maxChars: AG_PERSONA_MAX_CHARS } }, now });
+    const compat = createCompatTools({ service: stubService, getSessionInfo: () => ({}), config: { persona: { maxChars: effectivePersonaMaxChars } }, now });
     const topic = createTopicCreateTool({ service: stubService, getSessionInfo: () => ({}), now });
     const sparks = createSparkTools({ scopeId: "metadata", store: stubStore }).tools;
     const group = { name: "group_manage", description: "Manage topic groups in the current scope.", inputSchema: { action: { type: "string", required: true } } };
@@ -819,10 +824,10 @@ export function createAntigravityAdapter({
       if (dataRoot === null) throw makeError("UNSUPPORTED", "Antigravity reader does not expose dataRoot for write mode", {});
       const clockNow = () => now();
       const conflictStore = createConflictStore({ dataRoot, now: () => clockNow().toISOString() });
-      const personaAdapter = createPersonaAdapter({ dir: path.join(dataRoot, "persona"), scopeId, maxChars: AG_PERSONA_MAX_CHARS }, { nowIso: () => clockNow().toISOString() });
+      const personaAdapter = createPersonaAdapter({ dir: path.join(dataRoot, "persona"), scopeId, maxChars: effectivePersonaMaxChars }, { nowIso: () => clockNow().toISOString() });
       const service = await createShioriService({ root: dataRoot, activeScopeId: scopeId, personaAdapter, now: clockNow, txMode: true, conflictMode: true, conflictStore });
       const getSessionInfo = () => editorContext.getStore() ?? { actor: null, sessionId: null, scopeId };
-      const compat = createCompatTools({ service, getSessionInfo, config: { persona: { maxChars: AG_PERSONA_MAX_CHARS } }, now: clockNow, editBaselineTracker: service.editBaselineTracker });
+      const compat = createCompatTools({ service, getSessionInfo, config: { persona: { maxChars: effectivePersonaMaxChars } }, now: clockNow, editBaselineTracker: service.editBaselineTracker });
       const topicTool = createTopicCreateTool({ service, getSessionInfo, now: clockNow });
       const sparkStore = await openSparkStore({ root: dataRoot, scopeId });
       const sparkTools = createSparkTools({ scopeId, store: sparkStore }).tools;
@@ -1482,8 +1487,8 @@ export function createAntigravityAdapter({
   async function handlePreInvocation(payload, { expectedEpoch = null } = {}) {
     const resolvedLib = await resolveLibraryId();
     let ctx = extractHookContext(payload, hostConfigWith({ libraryId: resolvedLib }));
-    // 压缩/恢复后 payload 可能不带 workspace：从已绑定会话状态回填，保留绑定。
-    if (writeEnabled && ctx.workspace.kind === "unknown" && ctx.role === "main" && ctx.sessionId !== null && ctx.rootSessionId !== null) {
+    // 压缩/恢复后 payload 可能不带 workspace：从已绑定会话状态回填，保留绑定（只读与受控模式均生效）。
+    if (ctx.workspace.kind === "unknown" && ctx.role === "main" && ctx.sessionId !== null && ctx.rootSessionId !== null) {
       const boundState = await sessions.read(ownershipOf(ctx));
       const trustedWorkspace = normalizeTrustedBoundWorkspace(boundState?.boundWorkspace);
       if (trustedWorkspace !== null) ctx = Object.freeze({ ...ctx, workspace: trustedWorkspace });

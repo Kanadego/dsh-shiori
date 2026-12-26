@@ -889,6 +889,14 @@ test("panel.html CSP 约束、脚本文法与启动回执/多分组静态断言"
   assert.match(html, /syncSettingsDependentUi/);
   assert.match(html, /切换记忆库目录后将自动读取目标库自身默认人设/);
   assert.match(html, /仅未打开文件夹的对话使用全局默认人设/);
+  assert.match(html, /canRejectBoth/);
+  assert.match(html, /populateTopicsGrid/);
+  assert.match(html, /no-recall-rounds/);
+  assert.match(html, /matched-not-delivered/);
+  assert.match(html, /below-threshold/);
+  assert.match(html, /evidence-truncated/);
+  assert.match(html, /not-scored/);
+  assert.match(html, /err\.code === "LIBRARY_CHANGED"/);
 });
 
 test("0.7 三轮复审回归（Q1/Q4）：跨面板与同后端切库拦截 LIBRARY_CHANGED、同库正常写、AG 漂移裁决重试幂等", async (t) => {
@@ -1069,4 +1077,177 @@ test("0.7 二轮复审回归（R4/R5）：切库只读与可写均保目标库�
   const audit = await csB.readCandidateDetail({ scopeId: "beta", candidateId: cand.candidateId, access: allow() });
   assert.equal(audit.current, "A");
   assert.equal(audit.currentRevision, coreA.revision);
+});
+
+test("0.7 四轮复审回归（F3a/F4b/F5/F7）：纯本地库首次共享保 DSH 基线、reject-both 语义错误、严格 CAS 与预算可配", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-round4-ag-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const { createBindingStore } = await import("../../src/storage/binding-store.mjs");
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+
+  // 1) F3a：纯本地多卡 0.7 库（无 .shiori-binding/grants.json）首次在 AG 开启单卡授权
+  const localRoot1 = path.join(base, "pure-local-1");
+  await mkdir(path.join(localRoot1, "persona"), { recursive: true });
+  await mkdir(path.join(localRoot1, "scopes", "alpha", "topics"), { recursive: true });
+  await mkdir(path.join(localRoot1, "scopes", "personal", "topics"), { recursive: true });
+  await writeFile(path.join(localRoot1, ".shiori-library.json"), JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-26T00:00:00.000Z", updatedAt: "2026-12-26T00:00:00.000Z",
+  }, null, 2), "utf8");
+  await writeFile(path.join(localRoot1, "persona", "alpha.md"), "# alpha\n", "utf8");
+  await writeFile(path.join(localRoot1, "persona", "personal.md"), "# personal\n", "utf8");
+  await writeFile(path.join(localRoot1, "scopes", "alpha", "core.md"), "# alpha core\n", "utf8");
+  await writeFile(path.join(localRoot1, "scopes", "personal", "core.md"), "# personal core\n", "utf8");
+
+  const ag1 = createAppBackend({
+    env: {
+      PLUGIN_DATA: path.join(base, "pd1"),
+      SHIORI_DATA_ROOT: localRoot1,
+      SHIORI_WRITE_MODE: "controlled",
+      SHIORI_AG_CONFIG: path.join(base, "ag1.json"),
+      SHIORI_AG_STATE_DIR: path.join(base, "st1"),
+    },
+  });
+  const snapLocal1 = await ag1.handleAction("getSnapshot", {});
+  const spAlpha0 = snapLocal1.sharing.personas.find((p) => p.personaId === "alpha");
+  const spPersonal0 = snapLocal1.sharing.personas.find((p) => p.personaId === "personal");
+  assert.equal(spAlpha0.dsh, true);
+  assert.equal(spAlpha0.antigravity, false);
+  assert.deepEqual(spAlpha0.hosts, ["dsh"]);
+  assert.equal(spPersonal0.dsh, true);
+
+  await ag1.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    granted: true,
+    hosts: ["antigravity"],
+    expectedLibraryId: snapLocal1.libraryId,
+  });
+  const libId1 = await computeLibraryId(localRoot1);
+  const store1 = createBindingStore({ dataRoot: localRoot1, libraryId: libId1 });
+  const grantAlpha1 = await store1.getGrant("alpha");
+  const grantPersonal1 = await store1.getGrant("personal");
+  assert.deepEqual([...grantAlpha1.hosts].sort(), ["antigravity", "dsh"]);
+  assert.deepEqual(grantPersonal1.hosts, ["dsh"]);
+
+  // 2) F3a 补充：纯本地多卡 0.7 库首次从 AG 新建人设卡时，既有本地卡同样保留 DSH 基线
+  const localRoot2 = path.join(base, "pure-local-2");
+  await mkdir(path.join(localRoot2, "persona"), { recursive: true });
+  await mkdir(path.join(localRoot2, "scopes", "alpha", "topics"), { recursive: true });
+  await writeFile(path.join(localRoot2, ".shiori-library.json"), JSON.stringify({
+    schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+    state: "ready", origin: "fresh", createdAt: "2026-12-26T00:00:00.000Z", updatedAt: "2026-12-26T00:00:00.000Z",
+  }, null, 2), "utf8");
+  await writeFile(path.join(localRoot2, "persona", "alpha.md"), "# alpha\n", "utf8");
+  await writeFile(path.join(localRoot2, "scopes", "alpha", "core.md"), "# alpha core\n", "utf8");
+
+  const ag2 = createAppBackend({
+    env: {
+      PLUGIN_DATA: path.join(base, "pd2"),
+      SHIORI_DATA_ROOT: localRoot2,
+      SHIORI_WRITE_MODE: "controlled",
+      SHIORI_AG_CONFIG: path.join(base, "ag2.json"),
+      SHIORI_AG_STATE_DIR: path.join(base, "st2"),
+    },
+  });
+  const snapLocal2 = await ag2.handleAction("getSnapshot", {});
+  await ag2.handleAction("createPersona", {
+    personaId: "gamma",
+    content: "# gamma\n",
+    expectedLibraryId: snapLocal2.libraryId,
+  });
+  const store2 = createBindingStore({ dataRoot: localRoot2, libraryId: await computeLibraryId(localRoot2) });
+  assert.deepEqual((await store2.getGrant("alpha")).hosts, ["dsh"]);
+  assert.deepEqual((await store2.getGrant("gamma")).hosts, ["antigravity"]);
+
+  // 3) F4b：无基准冲突投影 canRejectBoth=false，且提交 reject-both 返回 UNSUPPORTED（非 REVISION_CONFLICT）
+  const allow = () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true });
+  const cs1 = createConflictStore({ dataRoot: localRoot1, authorize: allow, verifyAdmin: allow });
+  const coreNow = (await ag1.handleAction("getSnapshot", { scopeId: "alpha" })).core;
+  const noBase = await cs1.recordCandidate({
+    scopeId: "alpha",
+    operationId: "r4-nobase",
+    actor: "dsh",
+    kind: "core",
+    target: "core",
+    base: null,
+    current: coreNow.body,
+    proposed: "并发新建核心",
+    currentRevision: coreNow.revision,
+    reason: "missing-base",
+  });
+  const snapCf = await ag1.handleAction("getSnapshot", { scopeId: "alpha" });
+  const cfItem = snapCf.conflicts.find((c) => c.id === noBase.candidateId);
+  assert.equal(cfItem.canRejectBoth, false);
+  assert.equal(cfItem.rejectBothResult, null);
+  assert.equal(cfItem.rejectBothReason, "missing-base");
+  await assert.rejects(
+    ag1.handleAction("resolveConflict", {
+      scopeId: "alpha",
+      candidateId: noBase.candidateId,
+      resolution: "reject-both",
+      expectedRev: coreNow.revision,
+      expectedLibraryId: snapCf.libraryId,
+    }),
+    { code: "UNSUPPORTED" },
+  );
+
+  // 4) F5：savePersona / saveCore / saveTopic 非法 expectedRevision 报 INVALID_INPUT，已有文件传 null 报 REVISION_CONFLICT
+  const snapBeforeCas = await ag1.handleAction("getSnapshot", { scopeId: "alpha" });
+  await assert.rejects(
+    ag1.handleAction("savePersona", { personaId: "alpha", content: "bad", expectedRevision: "not-hex", expectedLibraryId: snapBeforeCas.libraryId }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    ag1.handleAction("savePersona", { personaId: "alpha", content: "bad", expectedRevision: null, expectedLibraryId: snapBeforeCas.libraryId }),
+    { code: "REVISION_CONFLICT" },
+  );
+  await assert.rejects(
+    ag1.handleAction("saveCore", { scopeId: "alpha", content: "bad", expectedRevision: "bad-rev", expectedLibraryId: snapBeforeCas.libraryId }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    ag1.handleAction("saveCore", { scopeId: "alpha", content: "bad", expectedRevision: null, expectedLibraryId: snapBeforeCas.libraryId }),
+    { code: "REVISION_CONFLICT" },
+  );
+  await ag1.handleAction("createTopic", {
+    scopeId: "alpha", key: "cas-check", title: "CAS", summary: "s", content: "v1", expectedLibraryId: snapBeforeCas.libraryId,
+  });
+  await assert.rejects(
+    ag1.handleAction("saveTopic", { scopeId: "alpha", key: "cas-check", content: "bad", expectedRevision: "bad-rev", expectedLibraryId: snapBeforeCas.libraryId }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    ag1.handleAction("saveTopic", { scopeId: "alpha", key: "cas-check", content: "bad", expectedRevision: null, expectedLibraryId: snapBeforeCas.libraryId }),
+    { code: "REVISION_CONFLICT" },
+  );
+
+  // 5) F7 跨端人设容量：默认 12000 拒绝 13000 字，配置 personaMaxChars=20000 后放行
+  const snapCap0 = await ag1.handleAction("getSnapshot", { scopeId: "alpha" });
+  assert.equal(snapCap0.occupancy.personaCap, 12000);
+  const alphaRev0 = snapCap0.personas.find((p) => p.id === "alpha").revision;
+  await assert.rejects(
+    ag1.handleAction("savePersona", {
+      personaId: "alpha",
+      content: "长".repeat(13000),
+      expectedRevision: alphaRev0,
+      expectedLibraryId: snapCap0.libraryId,
+    }),
+    (err) => err?.code === "INVALID_INPUT" && /persona\.maxChars/.test(err.message),
+  );
+  const raised = await ag1.handleAction("saveSettings", {
+    personaMaxChars: 20000,
+    expectedLibraryId: snapCap0.libraryId,
+  });
+  assert.equal(raised.snapshot.occupancy.personaCap, 20000);
+  const savedLong = await ag1.handleAction("savePersona", {
+    personaId: "alpha",
+    content: "长".repeat(13000),
+    expectedRevision: alphaRev0,
+    expectedLibraryId: snapCap0.libraryId,
+  });
+  assert.equal(savedLong.ok, true);
+  assert.equal(savedLong.snapshot.personas.find((p) => p.id === "alpha").chars, 13000);
 });

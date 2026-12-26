@@ -223,8 +223,8 @@ async function settle(panel, { rounds = 8, advanceMs = 0 } = {}) {
   }
 }
 
-async function mountBudgets(dsh, modeStatus) {
-  const panel = await harness.mount({ tab: "budgets", dsh, modeStatus });
+async function mountBudgets(dsh, modeStatus, slotProps) {
+  const panel = await harness.mount({ tab: "budgets", dsh, modeStatus, ...(slotProps ? { slotProps } : {}) });
   await settle(panel);
   // 0.5 批次 13 · s2：温度参数移到「设置 → 温度」子页；挂载后先切子页。
   // 断言只增不减：原有用例的判据（表单/预览/审计…）逐条保留在下方。
@@ -775,7 +775,7 @@ test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审�
       await settle(ui, { rounds: 2 });
     }
   }
-  const panel = await mountBudgets(dsh, modeStatus);
+  const panel = await mountBudgets(dsh, modeStatus, { legacy06: true });
   try {
     // 表单当前值来自真实服务端 current（装配默认 = DTO 默认值）。
     assert.equal(inputValue(panel, "coolThreshold"), String(TEMPERATURE_DTO.defaults.coolThreshold),
@@ -817,7 +817,7 @@ test("债 B #c3a542①：端到端——设置页保存 → 真实 RPC → 审�
 
     // 时间线读取端：真实「最近变更」页（壳层 loadOrgStream → getTemperatureSettings
     // + getAutoStatus 两个真实 RPC）渲染出同一条审计条目。
-    const panelTl = await harness.mount({ tab: "timeline", dsh, modeStatus });
+    const panelTl = await harness.mount({ tab: "timeline", dsh, modeStatus, slotProps: { legacy06: true } });
     await settle(panelTl, { rounds: 16 });
     await waitForResult(panelTl, "timeline-org-stream");
     try {

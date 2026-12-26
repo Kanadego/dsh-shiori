@@ -25,6 +25,33 @@ const TOOL_MODES = new Set(["full", "standard", "lite"]);
 const PANEL_RESOLUTIONS = new Set(["keep-current", "accept-proposed", "reject-both", "manual-merge", "manual", "defer"]);
 const SHARING_ACTIONS = new Set(["toggle-grant", "set-workspace-default", "remove-workspace-default", "set-global-default"]);
 const HEX64 = /^[0-9a-f]{64}$/;
+const SERVICE_TOKEN_RE = /^shiori-r1\.[A-Za-z0-9_-]+\.[0-9a-f]{64}$/;
+const MAX_PERSONA_HARD_LIMIT = 60000;
+
+function resolveEffectivePersonaCap(settings, defaultMaxChars) {
+  const configured = settings?.personaMaxChars;
+  if (Number.isInteger(configured) && configured >= 1 && configured <= MAX_PERSONA_HARD_LIMIT) {
+    return configured;
+  }
+  return defaultMaxChars;
+}
+
+function resolveStrictExpectedRevision(rawExpected, fallbackCurrent, { allowServiceToken = false, extractRawHex = false } = {}) {
+  if (rawExpected === undefined) return fallbackCurrent;
+  if (rawExpected === null) return null;
+  if (typeof rawExpected !== "string") {
+    throw makeAppError("INVALID_INPUT", "expectedRevision 格式无效，请刷新页面获取最新修订号后再保存。");
+  }
+  if (HEX64.test(rawExpected)) return rawExpected;
+  if (allowServiceToken && SERVICE_TOKEN_RE.test(rawExpected)) {
+    if (!extractRawHex) return rawExpected;
+    const extracted = extractComparableRevision(rawExpected);
+    if (extracted === null || (typeof extracted === "string" && HEX64.test(extracted))) {
+      return extracted;
+    }
+  }
+  throw makeAppError("INVALID_INPUT", "expectedRevision 格式无效，请刷新页面获取最新修订号后再保存。");
+}
 
 function makeAppError(code, message, details) {
   const error = new Error(message);
@@ -173,6 +200,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     if (changedKeys.includes("toolMode")) delete runtimeEnv.SHIORI_TOOL_MODE;
     if (changedKeys.includes("l2Enabled")) delete runtimeEnv.SHIORI_L2_ENABLED;
     if (changedKeys.includes("defaultPersona")) delete runtimeEnv.SHIORI_DEFAULT_PERSONA;
+    if (changedKeys.includes("personaMaxChars")) delete runtimeEnv.SHIORI_PERSONA_MAX_CHARS;
     if (typeof onReload === "function") {
       await onReload({ ...runtimeEnv });
     }
@@ -402,7 +430,10 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       // scopes 目录尚未创建
     }
 
-    const store = await createPanelConflictStore(dataRoot);
+    const [{ resolveConflict: computeConflictResolution }, store] = await Promise.all([
+      loadMod("src/core/conflict-merge.mjs"),
+      createPanelConflictStore(dataRoot),
+    ]);
     const access = adminAccess();
     const conflicts = [];
     const frozenByPersona = new Map();
@@ -438,6 +469,27 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
               }
             }
           }
+          let canRejectBoth = true;
+          let rejectBothResult = null;
+          let rejectBothReason = null;
+          if (detail.status !== "resolved") {
+            try {
+              const probe = computeConflictResolution({
+                kind: detail.kind,
+                base: detail.base ?? null,
+                current: currentBody,
+                proposed: detail.proposed ?? "",
+                latestCurrent: currentBody,
+                resolution: "reject-both",
+              });
+              canRejectBoth = probe.status === "resolved";
+              rejectBothResult = probe.status === "resolved" ? probe.merged : null;
+              rejectBothReason = probe.status === "stale" ? (probe.reason ?? null) : null;
+            } catch {
+              canRejectBoth = false;
+              rejectBothReason = detail.base == null ? "missing-base" : "ambiguous-alignment";
+            }
+          }
           conflicts.push({
             id: detail.candidateId,
             kind: detail.kind,
@@ -452,6 +504,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
             originalCurrent: detail.current ?? "",
             originalCurrentRevision: detail.currentRevision ?? null,
             changedSinceConflict,
+            canRejectBoth,
+            rejectBothResult,
+            rejectBothReason,
             createdAt: detail.createdAt ?? null,
           });
         } catch {
@@ -464,21 +519,46 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     return { conflicts, frozenByPersona };
   }
 
+  async function seedLocalDshBaselineIfUnshared(realRoot, store, actorId, { excludePersonaId = null } = {}) {
+    const existingGrants = (await store.listGrants()) ?? {};
+    if (Object.keys(existingGrants).length > 0) {
+      return { wasUnshared: false, seeded: [] };
+    }
+    const localIds = (await listPersonaIdsReadOnly(realRoot))
+      .filter((pid) => pid.toLowerCase() !== "global" && pid !== excludePersonaId);
+    for (const pid of localIds) {
+      await store.setGrant({
+        personaId: pid,
+        granted: true,
+        hosts: ["dsh"],
+        workspaces: null,
+        actorId,
+      });
+    }
+    return { wasUnshared: true, seeded: localIds };
+  }
+
   async function readSharingReadOnly(dataRoot, libraryId, personaIds) {
     const bindingDir = path.join(dataRoot, ".shiori-binding");
+    const projectUnsharedPersona = (personaId) => {
+      const isLocalCard = personaId.toLowerCase() !== "global";
+      return {
+        personaId,
+        granted: isLocalCard,
+        hosts: isLocalCard ? ["dsh"] : [],
+        dsh: isLocalCard,
+        antigravity: false,
+        workspaces: null,
+        revokedWorkspaces: [],
+        epoch: 0,
+      };
+    };
     if (!libraryId || !existsSync(bindingDir)) {
       return {
         authGen: 0,
         globalDefault: null,
         workspaceDefaults: [],
-        personas: personaIds.map((personaId) => ({
-          personaId,
-          granted: false,
-          hosts: [],
-          workspaces: null,
-          revokedWorkspaces: [],
-          epoch: 0,
-        })),
+        personas: personaIds.map(projectUnsharedPersona),
       };
     }
     const { createBindingStore } = await loadMod("src/storage/binding-store.mjs");
@@ -494,6 +574,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       // 损坏或空目录时回退安全空态
     }
 
+    const unsharedLocal = Object.keys(grants).length === 0;
     let authGen = 0;
     for (const g of Object.values(grants)) {
       if (g && Number.isSafeInteger(g.epoch)) authGen += g.epoch;
@@ -521,11 +602,18 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     ];
 
     const personas = [...allPersonaIds].sort().map((personaId) => {
+      if (unsharedLocal) {
+        return projectUnsharedPersona(personaId);
+      }
       const g = Object.hasOwn(grants, personaId) ? grants[personaId] : null;
+      const granted = g?.granted === true;
+      const hosts = Array.isArray(g?.hosts) ? [...g.hosts] : [];
       return {
         personaId,
-        granted: g?.granted === true,
-        hosts: Array.isArray(g?.hosts) ? [...g.hosts] : [],
+        granted,
+        hosts,
+        dsh: granted && hosts.includes("dsh"),
+        antigravity: granted && hosts.includes("antigravity"),
         workspaces: Array.isArray(g?.workspaces) ? [...g.workspaces] : null,
         revokedWorkspaces: Array.isArray(g?.revokedWorkspaces) ? [...g.revokedWorkspaces] : [],
         epoch: Number.isSafeInteger(g?.epoch) ? g.epoch : 0,
@@ -729,11 +817,11 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   async function getSnapshot(payload = {}) {
     const { DEFAULT_CONFIG } = await loadMod("src/core/config.mjs");
     const { inspectLibrary } = await loadMod("src/storage/version-guard.mjs");
-    const personaCap = DEFAULT_CONFIG.persona.maxChars;
     const coreHardCap = DEFAULT_CONFIG.core.hardCapChars;
     const coreSoftAt = Math.floor(coreHardCap * DEFAULT_CONFIG.core.softRatio);
 
     const { dataRoot, suggestedDataRoot, settings } = await resolveActiveDataRoot();
+    const personaCap = resolveEffectivePersonaCap(settings, DEFAULT_CONFIG.persona.maxChars);
     const configPath = currentConfigPath();
     const cfg = settings.cfg ?? {};
     const requestedScope = nonEmptyString(payload?.scopeId);
@@ -1011,7 +1099,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const personaAdapter = createPersonaAdapter({
       dir: path.join(targetRoot, "persona"),
       scopeId: defaultPersona,
-      maxChars: DEFAULT_CONFIG.persona.maxChars,
+      maxChars: resolveEffectivePersonaCap(settings, DEFAULT_CONFIG.persona.maxChars),
     }, { nowIso: () => now().toISOString() });
     const existingPersona = await personaAdapter.read();
     if (existingPersona.revision === null) {
@@ -1229,10 +1317,11 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         );
       }
 
+      const personaMaxChars = resolveEffectivePersonaCap(currentRuntimeSettings(), DEFAULT_CONFIG.persona.maxChars);
       const personaAdapter = createPersonaAdapter({
         dir: path.join(realRoot, "persona"),
         scopeId: personaId,
-        maxChars: DEFAULT_CONFIG.persona.maxChars,
+        maxChars: personaMaxChars,
       }, { nowIso: () => now().toISOString() });
 
       const current = await personaAdapter.read();
@@ -1242,7 +1331,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
       const expectedRevision = createOnly
         ? null
-        : (payload.expectedRevision !== undefined ? payload.expectedRevision : current.revision);
+        : resolveStrictExpectedRevision(payload.expectedRevision, current.revision, { allowServiceToken: false });
 
       const committed = await personaAdapter.commit({
         operationId: nextOpId(createOnly ? "ag-persona-create" : "ag-persona-save"),
@@ -1262,6 +1351,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           dataRoot: realRoot,
           nowIso: () => now().toISOString(),
         });
+        await seedLocalDshBaselineIfUnshared(realRoot, bindingStore, "antigravity-panel", { excludePersonaId: personaId });
         const requestedHosts = Array.isArray(payload.hosts)
           ? payload.hosts.filter((h) => VALID_HOSTS.includes(h))
           : [];
@@ -1302,17 +1392,10 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const revision = await runShortTx(dataRoot, async (realRoot) => {
       const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, now });
       const cur = await service.readCore();
-      let expectedRevision = cur.revision;
-      if (payload.expectedRevision !== undefined && payload.expectedRevision !== null) {
-        const exp = payload.expectedRevision;
-        if (typeof exp !== "string") {
-          throw makeAppError("INVALID_INPUT", "expectedRevision 必须是字符串。");
-        }
-        // 允许传 raw sha256 或 service revision token（含 readCoreView 签发的 token）。
-        if (HEX64.test(exp) || exp.startsWith("shiori-r1.")) {
-          expectedRevision = exp;
-        }
-      }
+      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, cur.revision, {
+        allowServiceToken: true,
+        extractRawHex: false,
+      });
       const res = await service.mutate({
         operationId: nextOpId("ag-core"),
         changes: [{ kind: "core", text: payload.content, expectedRevision }],
@@ -1465,9 +1548,10 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         throw makeAppError("NOT_FOUND", `专题「${key}」不存在。`);
       }
       const { ownerScope, revision: currentRevision, parsed } = existing;
-      const expectedRevision = payload.expectedRevision !== undefined && payload.expectedRevision !== null && HEX64.test(payload.expectedRevision)
-        ? payload.expectedRevision
-        : currentRevision;
+      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, currentRevision, {
+        allowServiceToken: true,
+        extractRawHex: true,
+      });
 
       const title = payload.title !== undefined ? String(payload.title).trim() : parsed.meta.title;
       if (!title) throw makeAppError("INVALID_INPUT", "专题标题不能为空。");
@@ -1781,6 +1865,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       const access = adminAccess();
       const detail = await conflictStore.readCandidateDetail({ scopeId, candidateId, access });
 
+      const personaMaxChars = resolveEffectivePersonaCap(currentRuntimeSettings(), DEFAULT_CONFIG.persona.maxChars);
+
       // 已裁决候选：同 operationId 幂等重放（含漂移复核场景），异 payload 仍由冲突库拒为 OPERATION_CONFLICT
       if (detail.status === "resolved" && nonEmptyString(payload.operationId) && detail.resolutionOperationId === payload.operationId) {
         const expectedComp = payload.expectedRev !== undefined ? extractComparableRevision(payload.expectedRev) : null;
@@ -1789,7 +1875,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           && typeof detail.reviewedCurrent === "string"
           && (expectedComp === null || expectedComp === reviewedComp);
         const replayMaxChars = detail.kind === "persona"
-          ? DEFAULT_CONFIG.persona.maxChars
+          ? personaMaxChars
           : (detail.kind === "core" ? DEFAULT_CONFIG.core.hardCapChars : null);
         return conflictStore.resolveCandidate({
           scopeId,
@@ -1815,7 +1901,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const personaAdapter = createPersonaAdapter({
           dir: path.join(realRoot, "persona"),
           scopeId,
-          maxChars: DEFAULT_CONFIG.persona.maxChars,
+          maxChars: personaMaxChars,
         }, { nowIso: () => now().toISOString() });
         const cur = await personaAdapter.read();
         if (detail.currentRevision !== null && detail.currentRevision !== undefined && cur.revision === null) {
@@ -1826,7 +1912,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           body: cur.text ?? "",
           revision: cur.revision ?? null,
           comparableRevision: cur.revision ?? null,
-          maxChars: DEFAULT_CONFIG.persona.maxChars,
+          maxChars: personaMaxChars,
           personaAdapter,
         };
       } else if (detail.kind === "core") {
@@ -1978,6 +2064,13 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       });
 
       if (resolved?.status === "stale") {
+        if (resolved.reason === "missing-base" || resolved.reason === "ambiguous-alignment") {
+          throw makeAppError(
+            "UNSUPPORTED",
+            "该冲突缺少共同基准或段落结构已重排，无法自动执行「两边都不用」，请改用「保留当前」或「自己合并修改」。",
+            { reason: resolved.reason },
+          );
+        }
         throw makeAppError(
           "REVISION_CONFLICT",
           "内容在冲突记录之后已有新写入，请刷新后重新核对差异再裁决。",
@@ -2029,12 +2122,17 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const personaId = nonEmptyString(payload.personaId);
         if (!personaId) throw makeAppError("INVALID_INPUT", "缺少 personaId。");
         if (typeof payload.granted !== "boolean") throw makeAppError("INVALID_INPUT", "granted 必须是布尔值。");
+        const { wasUnshared, seeded } = await seedLocalDshBaselineIfUnshared(realRoot, store, actorId);
         if (payload.granted) {
           const prev = await store.getGrant(personaId);
           const hosts = Array.isArray(payload.hosts) && payload.hosts.length > 0
             ? [...new Set(payload.hosts.filter((h) => VALID_HOSTS.includes(h)))]
             : [...VALID_HOSTS];
           const resolvedHosts = hosts.length > 0 ? hosts : [...VALID_HOSTS];
+          // 纯本地 0.7 库首次通过 Antigravity 授权单卡时，保留该本地卡原有的 DSH 访问权
+          if (wasUnshared && seeded.includes(personaId) && !resolvedHosts.includes("dsh")) {
+            resolvedHosts.unshift("dsh");
+          }
           const prevHosts = Array.isArray(prev?.hosts) ? prev.hosts : [];
           const removedHosts = prevHosts.filter((h) => !resolvedHosts.includes(h));
           const addedHosts = resolvedHosts.filter((h) => !prevHosts.includes(h));
@@ -2156,6 +2254,18 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         throw makeAppError("INVALID_INPUT", "minSimilarity 必须是 0 到 1 之间的数值。");
       }
       patch.minSimilarity = payload.minSimilarity;
+    }
+
+    if (payload.personaMaxChars !== undefined) {
+      if (payload.personaMaxChars === null) {
+        patch.personaMaxChars = null;
+      } else if (!Number.isInteger(payload.personaMaxChars)
+        || payload.personaMaxChars < 1 || payload.personaMaxChars > MAX_PERSONA_HARD_LIMIT) {
+        throw makeAppError("INVALID_INPUT", `personaMaxChars 必须是 1 到 ${MAX_PERSONA_HARD_LIMIT} 之间的整数或 null。`);
+      } else {
+        patch.personaMaxChars = payload.personaMaxChars;
+      }
+      changedKeys.push("personaMaxChars");
     }
 
     const effectiveSettings = currentRuntimeSettings();

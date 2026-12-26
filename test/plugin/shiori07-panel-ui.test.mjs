@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createUiHarness } from "./ui-harness.mjs";
+import { createUiHarness, realSetTimeout } from "./ui-harness.mjs";
 import { DEFAULT_TEMPERATURE_PARAMS, PARAM_SPECS } from "../../src/forgetting/params.mjs";
 import { validatePanelV07Payload } from "../../src/plugin/panel-v07.mjs";
 
@@ -1759,6 +1759,186 @@ test("V07 写接口返回 UNAVAILABLE 时严格 fail-closed：不报成功、保
   assert.match(textOf(shMount.panel), /保存共享选择失败/);
   assert.ok(!textOf(shMount.panel).includes("已保存共享选择"), "UNAVAILABLE 时不得提示已保存共享选择");
   assert.ok(shMount.panel.find(".si-dialog"), "UNAVAILABLE 时不得关闭共享向导弹窗");
+});
+
+test("0.7 真实后端集成（无 v07Context 桩）：默认插件详情渲染 V07Panel，完成人设/核心连续保存、跨卡预览、建组挂组、诊断四分类与闪回详情按需补齐", async t => {
+  const { mkdtemp, rm, mkdir, writeFile } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { createShioriPluginController } = await import("../../src/plugin/controller.mjs");
+
+  const base = await mkdtemp(path.join(os.tmpdir(), "shiori07-real-ui-"));
+  t.after(async () => rm(base, { recursive: true, force: true }));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const entries = [];
+  const bindings = () => ({
+    registerSystemSection() { return true; },
+    registerAssembleWaterfall() { return true; },
+    registerPreStep() { return true; },
+    subscribeSessionEvents() { return true; },
+    async registerTool(tDef) { entries.push(tDef); return true; },
+    async loadCreateUserMessage() { return (x) => x; },
+    disposeAll() { return { disposed: true, errors: [] }; },
+    get diagnostics() { return { registeredSections: [], registeredTools: entries, waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+  const ctx = { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} };
+  const ctrl = await createShioriPluginController(ctx, {
+    mode: "active", allowActive: true, toolMode: "full",
+    dataRoot, stateRoot, ownerId: "local", defaultPersona: "alpha",
+    organize: { enabled: true }, forgetting: { enabled: true }, l2: { enabled: true },
+    semantic: { provider: "none" },
+  }, { bindings });
+  await ctrl.start();
+  t.after(async () => ctrl.stop());
+
+  const owner = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "real-ui-s1", header: { origin: "main" } } };
+  const api = ctrl.management;
+
+  await api.executeTool(owner, { name: "soul_update", args: { content: "# alpha\n初始人设", expectedRevision: null } });
+  await api.executeTool(owner, { name: "soul_update", args: { content: "# beta\n另一张卡初始正文", expectedRevision: null }, createCard: "beta" });
+
+  // 预置 1 篇专题（生成派生目录）与 2 张闪回（1 活跃 + 1 已归档）
+  await api.executeTool(owner, { name: "core_write", args: { content: "# 核心\n初始核心事实", expectedRevision: null } });
+  const prePlan = await api.previewPlan(owner, { kind: "group-adjustment", action: "edit-topic", topicKey: "seed-topic", expectedVersion: null, title: "种子专题", summary: "用于生成目录", content: "专题初始正文" });
+  await api.executePlan(owner, { operationId: "seed-t1", planId: prePlan.planId, planDigest: prePlan.planDigest, confirmed: true, content: "专题初始正文" });
+  const spActive = await api.executeTool(owner, { name: "spark_save", args: { title: "活跃闪回", content: "活跃闪回完整正文", triggers: ["咖啡", "手冲"], vitality: "evergreen" } });
+  const spArch = await api.executeTool(owner, { name: "spark_save", args: { title: "归档闪回", content: "归档闪回完整正文", triggers: ["旧项目"], vitality: "ephemeral" } });
+  await api.executeTool(owner, { name: "spark_forget", args: { id: spArch.id, mode: "archive" } });
+
+  const errors = [];
+  let inflight = 0;
+  const dsh = {
+    listSessions: async () => null,
+    listWorkspaces: () => [],
+    call: async (method, _sid, payload) => {
+      inflight += 1;
+      try {
+        return await api[method](owner, payload ?? {});
+      } catch (err) {
+        errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
+        throw err;
+      } finally {
+        inflight -= 1;
+      }
+    },
+    sidebarEntry: { refresh: () => null, isRegistered: () => false },
+  };
+
+  const harness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+  const status = await api.getStatus(owner, {});
+  // 不传 workbench:true、不传 v07Context，验证默认 plugins.bundle.config 槽位直接渲染 V07Panel 并连真实后端
+  const panel = await harness.mount({ tab: "overview", modeStatus: status, dsh, slotProps: {} });
+  t.after(() => { try { panel.unmount(); } catch {} });
+  const waitIdle = async (pred = () => true) => {
+    for (let i = 0; i < 60; i++) {
+      await panel.flush();
+      panel.rerender();
+      if (inflight === 0 && pred()) return;
+      await new Promise(r => realSetTimeout(r, 15));
+    }
+    await panel.flush();
+    panel.rerender();
+  };
+  panel.render();
+  await waitIdle(() => Boolean(panel.find(".si-v07")) && textOf(panel).includes("冲突处理"));
+
+  assert.ok(panel.find(".si-v07"), "默认插件详情槽位必须直接渲染 V07Panel");
+  assert.ok(textOf(panel).includes("冲突处理") && textOf(panel).includes("共享与授权"));
+
+  // 1) 人设页：连续两次保存已有卡 + 切换预览非当前卡 beta 并保存
+  panel.click("[data-goto=\"persona\"]");
+  await waitIdle(() => Boolean(panel.find("#txtPersonaBody")));
+  panel.change("#txtPersonaBody", "# alpha\n第一次保存");
+  await settle(panel, 2);
+  panel.click("#btnSavePersona");
+  await waitIdle(() => textOf(panel).includes("已保存"));
+  panel.change("#txtPersonaBody", "# alpha\n第二次连续保存");
+  await settle(panel, 2);
+  panel.click("#btnSavePersona");
+  await waitIdle();
+  assert.match((await api.getMemoryView(owner, {})).l0.text, /第二次连续保存/);
+
+  panel.click("[data-pick-persona=\"beta\"]");
+  await waitIdle(() => String(panel.find("#txtPersonaBody")?.attributes?.value || "").includes("另一张卡初始正文"));
+  panel.change("#txtPersonaBody", "# beta\n通过 cardRef 更新的另一张卡");
+  await settle(panel, 2);
+  panel.click("#btnSavePersona");
+  await waitIdle();
+  const betaRef = (await api.getStatus(owner, {})).diagnostics.cards.find(c => c.name === "beta").ref;
+  assert.match((await api.getMemoryView(owner, { cardRef: betaRef })).l0.text, /通过 cardRef 更新的另一张卡/);
+
+  // 切回 alpha 再测核心页
+  panel.click("[data-pick-persona=\"alpha\"]");
+  await waitIdle();
+  panel.click("[data-goto=\"core\"]");
+  await waitIdle(() => Boolean(panel.find("#txtCoreBody")));
+  const coreVal = String(panel.find("#txtCoreBody")?.attributes?.value || "");
+  assert.ok(!coreVal.includes("## 主题记忆索引"), "核心编辑框绝不能混入派生专题目录");
+  panel.change("#txtCoreBody", "# 核心\n第一次核心保存");
+  await settle(panel, 2);
+  panel.click("#btnSaveCore");
+  await waitIdle();
+  panel.change("#txtCoreBody", "# 核心\n第二次核心连续保存");
+  await settle(panel, 2);
+  panel.click("#btnSaveCore");
+  await waitIdle();
+  assert.match((await api.getMemoryView(owner, {})).l1.body, /第二次核心连续保存/);
+
+  // 2) 专题页：新建中文分组 + 带分组新建专题并落盘
+  panel.click("[data-goto=\"topics\"]");
+  await waitIdle(() => Boolean(panel.find("#btnNewGroup")));
+  panel.click("#btnNewGroup");
+  await waitIdle(() => Boolean(panel.find("#dlgGroupName")));
+  panel.change("#dlgGroupName", "研发资料");
+  panel.change("#dlgGroupSummary", "研发相关资料");
+  await settle(panel, 2);
+  panel.click("#dlgSaveNewGroup");
+  await waitIdle(() => !panel.find("#dlgGroupName"));
+
+  const viewAfterGrp = await api.getMemoryView(owner, { includeDirectory: true });
+  const newGrp = viewAfterGrp.directory.groups.find(g => g.title === "研发资料");
+  assert.ok(newGrp, "新建分组应真实落盘");
+
+  panel.click("#btnNewTopic");
+  await waitIdle(() => Boolean(panel.find("#dlgTopicTitle")));
+  panel.change("#dlgTopicTitle", "归组测试专题");
+  panel.change("#dlgTopicSummary", "验证创建时保留分组");
+  panel.change("#dlgTopicGroupParent", newGrp.key);
+  panel.change("#dlgTopicBody", "这是带分组的新专题正文。");
+  await settle(panel, 2);
+  panel.click("#dlgSaveNewTopic");
+  await waitIdle(() => !panel.find("#dlgTopicTitle"));
+
+  const viewAfterTopic = await api.getMemoryView(owner, { includeDirectory: true });
+  const createdTopic = viewAfterTopic.directory.topics.find(x => x.title === "归组测试专题");
+  assert.ok(createdTopic, "新建专题应真实落盘");
+  assert.deepEqual(createdTopic.group, [newGrp.key], "新建专题应保留所选分组");
+
+  // 3) 闪回图谱与已归档：按需调用 spark_read 补齐 triggers 与归档完整正文
+  panel.click("[data-goto=\"sparks\"]");
+  await waitIdle(() => Boolean(panel.find("[data-enter-cluster]")));
+  const clusterBtn = panel.find("[data-enter-cluster]");
+  clusterBtn.onclick();
+  await waitIdle(() => textOf(panel).includes("咖啡"));
+  assert.ok(textOf(panel).includes("咖啡") && textOf(panel).includes("活跃闪回完整正文"), "图谱右侧应通过 spark_read 补齐触发词与正文");
+
+  panel.click("[data-goto=\"archived\"]");
+  await waitIdle(() => Boolean(panel.find("[data-archived-tab=\"sparks\"]")));
+  panel.click("[data-archived-tab=\"sparks\"]");
+  await waitIdle(() => Boolean(panel.find(`[data-acc-spark="${spArch.id}"]`)));
+  panel.click(`[data-acc-spark="${spArch.id}"]`);
+  await waitIdle(() => textOf(panel).includes("归档闪回完整正文"));
+  assert.ok(textOf(panel).includes("归档闪回完整正文"), "展开已归档闪回应通过 spark_read 补齐完整正文");
+
+  // 4) 召回诊断：真实四分类归因映射为中文标签与说明（不再退化为默认「尚未被对话触发过」）
+  panel.click("[data-goto=\"diag\"]");
+  await waitIdle(() => textOf(panel).includes("活跃闪回"));
+  assert.ok(textOf(panel).includes("暂未聊到"), "召回诊断应映射真实 attribution.kind 为中文归因标签");
+  assert.deepEqual(errors, [], "全流程直连真实后端不应产生任何协议错误");
 });
 function harnessChange(el, value) {
   if (el && typeof el.onchange === "function") el.onchange({ target: { value } });

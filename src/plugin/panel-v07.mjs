@@ -324,13 +324,21 @@ function computeRejectBoth(detail) {
       proposed: detail.proposed,
       resolution: "reject-both",
     });
-    return typeof out?.merged === "string" ? out.merged : null;
+    if (out?.status === "resolved" && typeof out?.merged === "string") {
+      return { canRejectBoth: true, rejectBothResult: out.merged, rejectBothReason: null };
+    }
+    return {
+      canRejectBoth: false,
+      rejectBothResult: null,
+      rejectBothReason: typeof out?.reason === "string" ? out.reason : null,
+    };
   } catch {
-    return null;
+    return { canRejectBoth: false, rejectBothResult: null, rejectBothReason: "unsupported" };
   }
 }
 
 function conflictView(detail) {
+  const rb = computeRejectBoth(detail);
   return {
     id: detail.candidateId,
     candidateId: detail.candidateId,
@@ -348,7 +356,9 @@ function conflictView(detail) {
     base: detail.base,
     current: detail.current,
     proposed: detail.proposed,
-    rejectBothResult: computeRejectBoth(detail),
+    rejectBothResult: rb.rejectBothResult,
+    canRejectBoth: rb.canRejectBoth,
+    rejectBothReason: rb.rejectBothReason,
     highlightCurrent: highlightProposed(detail.current, detail.base),
     highlightProposed: highlightProposed(detail.proposed, detail.base),
     highlightUnrelated: unchangedLines(detail.base, detail.current, detail.proposed),
@@ -1080,6 +1090,13 @@ export function createPanelV07Service(options = {}) {
       };
     }
     if (result && result.status === "stale") {
+      if (storeResolution === "reject-both" && (result.reason === "missing-base" || result.reason === "ambiguous-alignment")) {
+        throw panelError(
+          "UNSUPPORTED",
+          "这条冲突缺少共同基准或段落结构已重排，无法自动选择「两边都不用」，请改用「保留当前」或「自己合并修改」。",
+          { reason: result.reason },
+        );
+      }
       const latest = await refreshConflictView(store, scopeId, payload.candidateId, access);
       return {
         ok: false,
@@ -1222,15 +1239,42 @@ export function createPanelV07Service(options = {}) {
     const actorId = ctx.actor;
     try {
       if (payload.action === "onboarding-share") {
-        const hosts = Array.isArray(payload.hosts) && payload.hosts.length > 0 ? [...new Set(payload.hosts)] : [...HOSTS];
+        const existingGrants = await store.listGrants();
+        const wasEmpty = !existingGrants || Object.keys(existingGrants).length === 0;
+        const requestedHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0 ? [...new Set(payload.hosts)] : [...HOSTS];
+        const targetSet = new Set(payload.personaIds);
+        if (wasEmpty) {
+          const localIds = await listKnownPersonaIds([]);
+          for (const localId of localIds) {
+            if (targetSet.has(localId)) continue;
+            await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
+          }
+        }
         for (const personaId of payload.personaIds) {
+          const prev = typeof store.getGrant === "function"
+            ? await store.getGrant(personaId)
+            : (existingGrants && Object.prototype.hasOwnProperty.call(existingGrants, personaId) ? existingGrants[personaId] : null);
+          let addHosts = requestedHosts;
+          if (prev !== null && Array.isArray(prev.hosts) && !prev.hosts.includes("dsh") && requestedHosts.includes("antigravity")) {
+            addHosts = requestedHosts.filter((h) => h !== "dsh");
+          }
+          if (addHosts.length === 0) addHosts = requestedHosts;
           if (typeof store.patchGrant === "function") {
-            await store.patchGrant({ personaId, addHosts: hosts, actorId });
+            await store.patchGrant({ personaId, addHosts, actorId });
           } else {
-            await store.setGrant({ personaId, granted: true, hosts, preserveWorkspaces: true, actorId });
+            await store.setGrant({ personaId, granted: true, hosts: addHosts, preserveWorkspaces: true, actorId });
           }
         }
       } else if (payload.action === "toggle-grant") {
+        const existingGrants = await store.listGrants();
+        const wasEmpty = !existingGrants || Object.keys(existingGrants).length === 0;
+        if (wasEmpty) {
+          const localIds = await listKnownPersonaIds([]);
+          for (const localId of localIds) {
+            if (localId === payload.personaId) continue;
+            await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
+          }
+        }
         if (payload.granted === true) {
           const hasHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0;
           const hasWorkspaces = Array.isArray(payload.workspaces) && payload.workspaces.length > 0;

@@ -1857,3 +1857,128 @@ test("0.7 三轮复审回归（Q2/Q3/Q4）：首次共享三态保留本地卡�
     await ctrlRetry.stop();
   }
 });
+
+test("0.7 四轮复审回归（F1/F3b/F4b）：公开专题属性保真、向导不复活已禁宿主、无基准 reject-both 语义拒写", async (t) => {
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-r4-dsh-"));
+  t.after(async () => rm(roots, { recursive: true, force: true }));
+  const dataRoot = path.join(roots, "data");
+  const stateRoot = path.join(roots, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const ownerCtx = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r4", header: { origin: "main" } } };
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const { createShioriService } = await import("../../src/service/index.mjs");
+
+  const ctrl = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: true },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await ctrl.start();
+  await mkdir(path.join(dataRoot, "persona"), { recursive: true });
+  await writeFile(path.join(dataRoot, "persona", "alpha.md"), "alpha-persona", "utf8");
+  await writeFile(path.join(dataRoot, "persona", "personal.md"), "personal-persona", "utf8");
+  const libId = await computeLibraryId(dataRoot);
+  const bStore = createBindingStore({ libraryId: libId, dataRoot });
+  const cStore = createConflictStore({
+    dataRoot,
+    authorize: () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true }),
+    verifyAdmin: () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true }),
+  });
+
+  try {
+    // 1) F3b + 首次建账补齐本地兄弟卡：grants.json 为空时首次仅共享 alpha，未提及的 personal 自动补齐仅 DSH 授权
+    await ctrl.management.updateSharingAccess(ownerCtx, {
+      action: "onboarding-share",
+      personaIds: ["alpha"],
+      hosts: ["dsh", "antigravity"],
+    });
+    assert.deepEqual((await bStore.getGrant("alpha")).hosts, ["antigravity", "dsh"]);
+    assert.deepEqual((await bStore.getGrant("personal")).hosts, ["dsh"]);
+
+    // 明确禁用 alpha 的 DSH 仅留 Antigravity 后，再跑共享向导不得静默恢复 DSH
+    await bStore.setGrant({ personaId: "alpha", granted: true, hosts: ["antigravity"], workspaces: null });
+    await ctrl.management.updateSharingAccess(ownerCtx, {
+      action: "onboarding-share",
+      personaIds: ["alpha"],
+      hosts: ["dsh", "antigravity"],
+    });
+    assert.deepEqual((await bStore.getGrant("alpha")).hosts, ["antigravity"]);
+
+    // 2) F1：公开专题经 service.mutate 写入与 DSH resolveConflict 写回后仍保留 visibility="public" 与 groupLocked
+    const svc = await createShioriService({ root: dataRoot, activeScopeId: "alpha" });
+    await svc.mutate({
+      operationId: "r4-create-pub",
+      changes: [{
+        kind: "topic",
+        key: "pub-doc",
+        expectedRevision: null,
+        text: "初始公开正文",
+        topic: { title: "公开规范", summary: "公开说明", updated: "2026-12-26T00:00:00.000Z", visibility: "public", groupLocked: true },
+      }],
+    });
+    const read1 = await svc.readTopic("pub-doc");
+    assert.equal(read1.visibility, "public");
+    assert.equal(read1.groupLocked, true);
+
+    await svc.mutate({
+      operationId: "r4-update-pub",
+      changes: [{
+        kind: "topic",
+        key: "pub-doc",
+        expectedRevision: read1.revision,
+        text: "更新后的公开正文",
+        topic: {},
+      }],
+    });
+    const read2 = await svc.readTopic("pub-doc");
+    assert.equal(read2.visibility, "public", "常规 mutate 不得丢失 visibility: public");
+    assert.equal(read2.groupLocked, true, "常规 mutate 不得丢失 groupLocked");
+
+    // DSH 冲突裁决回写也必须保留 visibility 与 groupLocked
+    const rawTopic = await readFile(path.join(dataRoot, "scopes", "alpha", "topics", "pub-doc.md"));
+    const rawRev = createHash("sha256").update(rawTopic).digest("hex");
+    const pubCf = await cStore.recordCandidate({
+      scopeId: "alpha", operationId: "r4-pub-cf", actor: "antigravity",
+      kind: "topic", target: "topic:pub-doc",
+      base: "初始公开正文", current: "更新后的公开正文", proposed: "裁决后的公开正文",
+      currentRevision: rawRev, reason: "overlap",
+    });
+    const listedPub = await ctrl.management.listConflicts(ownerCtx, { scopeId: "alpha" });
+    const cfItem = listedPub.conflicts.find((x) => x.candidateId === pubCf.candidateId);
+    assert.equal(cfItem.canRejectBoth, true);
+    const resolvedPub = await ctrl.management.resolveConflict(ownerCtx, {
+      scopeId: "alpha", candidateId: pubCf.candidateId, resolution: "accept-proposed",
+      expectedRev: cfItem.currentRev, operationId: "r4-resolve-pub",
+    });
+    assert.equal(resolvedPub.status, "resolved");
+    const read3 = await svc.readTopic("pub-doc");
+    assert.equal(read3.visibility, "public", "DSH 冲突裁决写回不得丢失 visibility: public");
+    assert.equal(read3.groupLocked, true, "DSH 冲突裁决写回不得丢失 groupLocked");
+
+    // 3) F4b：无基准（base: null）冲突在最新版本上投影 canRejectBoth=false，且 reject-both 抛 UNSUPPORTED 而非假报 stale
+    await writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "当前核心", "utf8");
+    const coreRev = createHash("sha256").update("当前核心", "utf8").digest("hex");
+    const noBaseCf = await cStore.recordCandidate({
+      scopeId: "alpha", operationId: "r4-nobase-cf", actor: "antigravity",
+      kind: "core", target: "core", base: null,
+      current: "当前核心", proposed: "另一端新建核心",
+      currentRevision: coreRev, reason: "missing-base",
+    });
+    const listedNoBase = await ctrl.management.listConflicts(ownerCtx, { scopeId: "alpha" });
+    const nbItem = listedNoBase.conflicts.find((x) => x.candidateId === noBaseCf.candidateId);
+    assert.equal(nbItem.canRejectBoth, false, "无基准冲突必须投影 canRejectBoth=false");
+    assert.equal(nbItem.rejectBothResult, null);
+    const err = await ctrl.management.resolveConflict(ownerCtx, {
+      scopeId: "alpha", candidateId: noBaseCf.candidateId, resolution: "reject-both",
+      expectedRev: nbItem.currentRev, operationId: "r4-reject-nobase",
+    }).then(() => null, (e) => e);
+    assert.ok(err, "无基准冲突选 reject-both 必须拒绝");
+    assert.equal(err.code, "UNSUPPORTED", "必须返回语义错误 UNSUPPORTED 而非误导并发刷新");
+    assert.match(err.message, /缺少共同基准|改用/);
+  } finally {
+    await ctrl.stop();
+  }
+});

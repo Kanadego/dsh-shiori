@@ -583,14 +583,19 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         }
         var errMsg = (data && ((data.error && data.error.message) || data.message)) ||
           (res.content && res.content[0] && res.content[0].text) || "服务返回错误";
-        throw new Error(humanizeError(errMsg));
+        var errObj = new Error(humanizeError(errMsg));
+        if (errCode) errObj.code = errCode;
+        throw errObj;
       }
       if (data && data.ok === false) {
-        if (data.error && data.error.code === "LIBRARY_CHANGED") {
+        var failCode = data.error && data.error.code;
+        if (failCode === "LIBRARY_CHANGED") {
           state.libraryChangedWarning = "当前连接的记忆库已切换，您未保存的草稿已保留；请刷新面板确认目标库后再操作。";
         }
         var msg = (data.error && data.error.message) || data.message || "操作失败";
-        throw new Error(humanizeError(msg));
+        var failObj = new Error(humanizeError(msg));
+        if (failCode) failObj.code = failCode;
+        throw failObj;
       }
       if (action === "getSnapshot" || action === "saveSettings" || action === "initLibrary" || action === "upgradeCopy") {
         state.libraryChangedWarning = "";
@@ -953,7 +958,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         sourceB: String(c.sourceB || "另一端写入"),
         current: curText,
         proposed: propText,
-        rejectBothResult: String(c.rejectBothResult !== undefined ? c.rejectBothResult : (c.base !== undefined ? c.base : curText)),
+        canRejectBoth: c.canRejectBoth !== false,
+        rejectBothReason: c.rejectBothReason ? String(c.rejectBothReason) : "",
+        rejectBothResult: c.rejectBothResult !== undefined && c.rejectBothResult !== null
+          ? String(c.rejectBothResult)
+          : (c.base !== undefined && c.base !== null ? String(c.base) : curText),
         currentRev: c.currentRevision !== undefined ? c.currentRevision : (c.currentRev !== undefined ? c.currentRev : (c.expectedRev !== undefined ? c.expectedRev : null)),
         changedSinceConflict: Boolean(c.changedSinceConflict),
         highlightCurrent: String(c.highlightCurrent || ""),
@@ -1066,13 +1075,53 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       neverDelivered: neverRaw.map(function (x, i) {
         if (typeof x === "string") {
           var matched = sparkById[x];
-          return { id: x, title: matched ? matched.title : x, tag: "尚未触发", reason: "尚未在对话中被触发过" };
+          return { id: x, title: matched ? matched.title : x, tag: "尚未触发", reason: "尚未在对话中被触发过", attribution: null };
+        }
+        var attr = x.attribution && typeof x.attribution === "object" ? x.attribution : null;
+        var kind = attr && typeof attr.kind === "string" ? attr.kind : "";
+        var mappedTag = x.tag ? String(x.tag) : "";
+        var mappedReason = x.reason ? String(x.reason) : "";
+        if (!mappedTag || !mappedReason) {
+          if (kind === "no-recall-rounds") {
+            mappedTag = mappedTag || "暂无召回轮次";
+            mappedReason = mappedReason || "卡片创建以来窗口内尚无召回轮次，聊到相关话题后会自动触发";
+          } else if (kind === "matched-not-delivered" || kind === "budget_clipped") {
+            var clipParts = [];
+            if (attr && Number(attr.slotFullRounds) > 0) clipParts.push("槽位/预算已满 " + attr.slotFullRounds + " 次");
+            if (attr && Number(attr.seenCooldownRounds) > 0) clipParts.push("冷却跳过 " + attr.seenCooldownRounds + " 次");
+            mappedTag = mappedTag || "命中但未送出";
+            mappedReason = mappedReason || ("已命中相关对话但未送出" + (clipParts.length ? "（" + clipParts.join("，") + "）" : "（受槽位或冷却限制）") + "，可精简正文或调整触发词");
+          } else if (kind === "below-threshold" || kind === "below_threshold") {
+            var scoreNote = attr && typeof attr.topScore === "number" && isFinite(attr.topScore)
+              ? "（最高相似度 " + attr.topScore.toFixed(2) + "）"
+              : "";
+            mappedTag = mappedTag || "低于语义阈值";
+            mappedReason = mappedReason || ("已参与语义评分但均低于相似度阈值" + scoreNote + "，建议补充更贴近日常措辞的触发词");
+          } else if (kind === "evidence-truncated") {
+            mappedTag = mappedTag || "诊断证据截断";
+            mappedReason = mappedReason || "部分轮次明细因体积截断未保留逐卡证据，暂无法确认未命中的具体原因";
+          } else if (kind === "not-scored") {
+            if (attr && attr.semanticEnabled === true) {
+              mappedTag = mappedTag || "尚未语义评分";
+              mappedReason = mappedReason || "窗口内有召回轮次但该卡尚未被语义评分，可检查触发词或向量索引状态";
+            } else {
+              mappedTag = mappedTag || "未命中关键词";
+              mappedReason = mappedReason || "当前未开启本地语义召回，近 7 天对话未命中该卡触发词，建议补充常用触发词";
+            }
+          } else if (kind === "no_triggers" || kind === "no-triggers") {
+            mappedTag = mappedTag || "缺少触发词";
+            mappedReason = mappedReason || "该卡片未配置触发词，建议补充平时会提到的关键词";
+          } else if (kind === "never_matched" || kind === "never-matched") {
+            mappedTag = mappedTag || "从未命中";
+            mappedReason = mappedReason || "窗口内对话均未命中该卡片，建议补充更贴近日常表达的触发词";
+          }
         }
         return {
           id: String(x.id || x.sparkId || ("nv-" + i)),
           title: String(x.title || x.id || "闪回卡片"),
-          tag: String(x.tag || "尚未触发"),
-          reason: String(x.reason || "尚未在对话中被触发过")
+          tag: mappedTag || "尚未触发",
+          reason: mappedReason || "尚未在对话中被触发过",
+          attribution: attr
         };
       }),
       lowUse: lowRaw.map(function (x, i) {
@@ -1119,13 +1168,13 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var pChars = typeof rawOcc.personaChars === "number"
       ? rawOcc.personaChars
       : (rawOcc.persona && typeof rawOcc.persona.chars === "number" ? rawOcc.persona.chars : activePersonaObj.content.length);
-    var pCap = Number(rawOcc.personaCap || (rawOcc.persona && rawOcc.persona.cap) || settings.personaCap || 4000);
+    var pCap = Number(rawOcc.personaCap || (rawOcc.persona && rawOcc.persona.cap) || settings.personaCap || 12000);
     var indexText = core.indexPreview || buildIndexPreview(topics, groups);
     var cChars = typeof rawOcc.coreChars === "number"
       ? rawOcc.coreChars
       : (rawOcc.core && typeof rawOcc.core.chars === "number" ? rawOcc.core.chars : (core.content.length + indexText.length));
-    var cTarget = Number(rawOcc.coreSoftAt || rawOcc.coreTarget || (rawOcc.core && rawOcc.core.target) || settings.coreTarget || 12000);
-    var cHard = Number(rawOcc.coreHardCap || (rawOcc.core && rawOcc.core.hardCap) || settings.coreHardCap || 16000);
+    var cTarget = Number(rawOcc.coreSoftAt || rawOcc.coreTarget || (rawOcc.core && rawOcc.core.target) || settings.coreTarget || 7500);
+    var cHard = Number(rawOcc.coreHardCap || (rawOcc.core && rawOcc.core.hardCap) || settings.coreHardCap || 10000);
 
     // Features
     var rawFeat = s.features && typeof s.features === "object" ? s.features : {};
@@ -1865,8 +1914,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             el("div", { className: "si-row" },
               btn("保存修改", function () {
                 runAction("正在保存人设卡…", async function () {
-                  var payload = { personaId: selected.id, content: state.personaDraft };
-                  if (selected.revision !== null && selected.revision !== undefined) payload.expectedRevision = selected.revision;
+                  var payload = {
+                    personaId: selected.id,
+                    content: state.personaDraft,
+                    expectedRevision: selected.revision !== undefined ? selected.revision : null
+                  };
                   var res = await rpc("savePersona", payload);
                   await applyMutateResult(res, "人设卡「" + selected.name + "」已保存");
                 });
@@ -1920,8 +1972,11 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
               el("div", { className: "si-row" },
                 btn("保存修改", function () {
                   runAction("正在保存核心记忆…", async function () {
-                    var payload = { scopeId: snap.scopeId, content: state.coreDraft };
-                    if (snap.core.revision !== null && snap.core.revision !== undefined) payload.expectedRevision = snap.core.revision;
+                    var payload = {
+                      scopeId: snap.scopeId,
+                      content: state.coreDraft,
+                      expectedRevision: snap.core.revision !== undefined ? snap.core.revision : null
+                    };
                     var res = await rpc("saveCore", payload);
                     await applyMutateResult(res, "核心记忆已保存");
                   });
@@ -1948,30 +2003,196 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   /* ==================== View 4: 专题记忆 ==================== */
   function renderTopicsView(snap) {
     var activeTopics = snap.topics.filter(function (t) { return !t.archived; });
-    var q = String(state.topicSearch || "").trim().toLowerCase();
-    var filtered = activeTopics.filter(function (t) {
-      var tGroups = Array.isArray(t.groups) ? t.groups : (t.group ? [t.group] : []);
-      var gOk = state.topicGroupFilter === "all"
-        ? true
-        : (state.topicGroupFilter === "ungrouped" ? tGroups.length === 0 : tGroups.indexOf(state.topicGroupFilter) >= 0);
-      if (!gOk) return false;
-      if (!q) return true;
-      return (t.title + " " + t.summary + " " + t.content).toLowerCase().indexOf(q) >= 0;
-    });
-    var selected = filtered.find(function (t) { return t.key === state.selectedTopicKey; }) || filtered[0] || null;
-    if (selected && state.selectedTopicKey !== selected.key) state.selectedTopicKey = selected.key;
-    if (selected && state.topicEditKey !== selected.key) {
-      state.topicEditKey = selected.key;
-      state.topicEditDraft = {
-        title: selected.title,
-        summary: selected.summary,
-        group: selected.group || "",
-        extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
-        visibility: selected.visibility || "private",
-        content: selected.content
-      };
-    }
     var canWrite = canEditLibrary() && !state.busy;
+    var topicsGrid = el("div", { className: "si-topics-grid" });
+
+    function populateTopicsGrid() {
+      while (topicsGrid.firstChild) topicsGrid.removeChild(topicsGrid.firstChild);
+      var q = String(state.topicSearch || "").trim().toLowerCase();
+      var filtered = activeTopics.filter(function (t) {
+        var tGroups = Array.isArray(t.groups) ? t.groups : (t.group ? [t.group] : []);
+        var gOk = state.topicGroupFilter === "all"
+          ? true
+          : (state.topicGroupFilter === "ungrouped" ? tGroups.length === 0 : tGroups.indexOf(state.topicGroupFilter) >= 0);
+        if (!gOk) return false;
+        if (!q) return true;
+        return (t.title + " " + t.summary + " " + t.content).toLowerCase().indexOf(q) >= 0;
+      });
+      var selected = filtered.find(function (t) { return t.key === state.selectedTopicKey; }) || filtered[0] || null;
+      if (selected && state.selectedTopicKey !== selected.key) state.selectedTopicKey = selected.key;
+      if (selected && state.topicEditKey !== selected.key) {
+        state.topicEditKey = selected.key;
+        state.topicEditDraft = {
+          title: selected.title,
+          summary: selected.summary,
+          group: selected.group || "",
+          extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
+          visibility: selected.visibility || "private",
+          content: selected.content
+        };
+      }
+
+      var listPaper = el("div", { className: "si-paper", style: { padding: "10px" } },
+        filtered.length === 0
+          ? el("small", { style: { padding: "10px" } }, "该筛选条件下暂无专题")
+          : el("div", { className: "si-topic-list" }, filtered.map(function (t) {
+              return el("button", {
+                type: "button",
+                className: "si-topic-item" + (selected && selected.key === t.key ? " chosen" : ""),
+                onClick: function () {
+                  state.selectedTopicKey = t.key;
+                  state.topicEditKey = t.key;
+                  state.topicEditDraft = {
+                    title: t.title,
+                    summary: t.summary,
+                    group: t.group || "",
+                    extraGroups: Array.isArray(t.groups) ? t.groups.slice(1) : [],
+                    visibility: t.visibility || "private",
+                    content: t.content
+                  };
+                  populateTopicsGrid();
+                }
+              },
+                el("div", { className: "si-between" },
+                  el("strong", {}, t.title),
+                  pill(t.visibility === "public" ? "公开" : "私人", t.visibility === "public" ? "good" : "gold")
+                ),
+                el("small", {}, t.summary || "暂无简介"),
+                el("small", { style: { color: "var(--accent)" } },
+                  (Array.isArray(t.groups) && t.groups.length > 0)
+                    ? t.groups.map(groupTitleOf).join(" / ")
+                    : groupTitleOf(t.group)
+                )
+              );
+            }))
+      );
+
+      var editorPaper = selected && state.topicEditDraft
+        ? el("div", { className: "si-paper" },
+            el("div", { className: "si-between" },
+              el("h3", {}, "编辑专题 · " + selected.key),
+              el("small", {}, selected.updated ? "更新于 " + selected.updated : "")
+            ),
+            el("div", { className: "si-row" },
+              el("div", { className: "si-field", style: { flex: "2 1 180px" } },
+                el("label", {}, "标题"),
+                el("input", { type: "text", value: state.topicEditDraft.title, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.title = e.target.value; } })
+              ),
+              el("div", { className: "si-field", style: { flex: "1 1 130px" } },
+                el("label", {}, "分组"),
+                el("select", {
+                  value: state.topicEditDraft.group,
+                  disabled: !canWrite,
+                  onChange: function (e) { state.topicEditDraft.group = e.target.value; }
+                },
+                  el("option", { value: "", selected: !state.topicEditDraft.group }, "独立专题"),
+                  snap.groups.map(function (g) {
+                    return el("option", { value: g.key, selected: state.topicEditDraft.group === g.key }, g.title);
+                  })
+                )
+              ),
+              el("div", { className: "si-field", style: { flex: "1 1 110px" } },
+                el("label", {}, "可见性"),
+                el("select", {
+                  value: state.topicEditDraft.visibility,
+                  disabled: !canWrite,
+                  onChange: function (e) { state.topicEditDraft.visibility = e.target.value; }
+                },
+                  el("option", { value: "private", selected: state.topicEditDraft.visibility === "private" }, "私人"),
+                  el("option", { value: "public", selected: state.topicEditDraft.visibility === "public" }, "公开")
+                )
+              )
+            ),
+            Array.isArray(state.topicEditDraft.extraGroups) && state.topicEditDraft.extraGroups.length > 0
+              ? el("div", { className: "si-field" },
+                  el("label", {}, "附加分组（保存时自动保留）"),
+                  el("div", { className: "si-row" }, state.topicEditDraft.extraGroups.map(function (eg) {
+                    return el("span", { className: "si-pill dim", style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
+                      groupTitleOf(eg),
+                      canWrite ? btn("×", function () {
+                        state.topicEditDraft.extraGroups = state.topicEditDraft.extraGroups.filter(function (x) { return x !== eg; });
+                        populateTopicsGrid();
+                      }, "si-btn link", { title: "移除此附加分组", style: { padding: "0 2px" } }) : null
+                    );
+                  }))
+                )
+              : null,
+            el("div", { className: "si-field" },
+              el("label", {}, "简介"),
+              el("input", { type: "text", value: state.topicEditDraft.summary, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.summary = e.target.value; } })
+            ),
+            el("div", { className: "si-field" },
+              el("label", {}, "正文"),
+              el("textarea", {
+                className: "si-editor",
+                value: state.topicEditDraft.content,
+                readOnly: !canWrite,
+                onInput: function (e) { state.topicEditDraft.content = e.target.value; }
+              })
+            ),
+            el("div", { className: "si-between" },
+              el("div", { className: "si-row" },
+                btn("保存专题", function () {
+                  var d = state.topicEditDraft;
+                  runAction("正在保存专题…", async function () {
+                    var finalGroups = [];
+                    if (d.group) finalGroups.push(d.group);
+                    var extras = Array.isArray(d.extraGroups) ? d.extraGroups : [];
+                    for (var ei = 0; ei < extras.length; ei++) {
+                      var eg = String(extras[ei] || "").trim();
+                      if (eg && finalGroups.indexOf(eg) < 0) finalGroups.push(eg);
+                    }
+                    var payload = {
+                      scopeId: snap.scopeId,
+                      key: selected.key,
+                      title: d.title,
+                      summary: d.summary,
+                      group: finalGroups,
+                      visibility: d.visibility,
+                      content: d.content,
+                      expectedRevision: selected.revision !== undefined ? selected.revision : null
+                    };
+                    var res = await rpc("saveTopic", payload);
+                    await applyMutateResult(res, "专题「" + d.title + "」已保存");
+                  });
+                }, "si-btn primary", { disabled: !canWrite }),
+                btn("还原", function () {
+                  state.topicEditDraft = {
+                    title: selected.title,
+                    summary: selected.summary,
+                    group: selected.group || "",
+                    extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
+                    visibility: selected.visibility || "private",
+                    content: selected.content
+                  };
+                  populateTopicsGrid();
+                }, "si-btn", { disabled: !canWrite })
+              ),
+              btn("归档此专题", function () {
+                state.modal = {
+                  title: "确认归档专题",
+                  body: "确定将「" + selected.title + "」移入已归档吗？归档后不再占用常驻目录空间，随时可在「已归档」中恢复。",
+                  confirmLabel: "确认归档",
+                  danger: true,
+                  onConfirm: function () {
+                    state.modal = null;
+                    runAction("正在归档专题…", async function () {
+                      var res = await rpc("archiveTopic", { scopeId: snap.scopeId, key: selected.key, archive: true });
+                      await applyMutateResult(res, "已归档专题「" + selected.title + "」");
+                    });
+                  }
+                };
+                render();
+              }, "si-btn danger", { disabled: !canWrite })
+            )
+          )
+        : el("div", { className: "si-paper" }, el("small", {}, "在左侧选择一篇专题查看或编辑"));
+
+      topicsGrid.appendChild(listPaper);
+      topicsGrid.appendChild(editorPaper);
+    }
+
+    populateTopicsGrid();
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
@@ -2085,164 +2306,9 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         type: "search",
         value: state.topicSearch,
         placeholder: "搜索专题标题、简介或正文…",
-        onInput: function (e) { state.topicSearch = e.target.value; render(); }
+        onInput: function (e) { state.topicSearch = e.target.value; populateTopicsGrid(); }
       }),
-      el("div", { className: "si-topics-grid" },
-        el("div", { className: "si-paper", style: { padding: "10px" } },
-          filtered.length === 0
-            ? el("small", { style: { padding: "10px" } }, "该筛选条件下暂无专题")
-            : el("div", { className: "si-topic-list" }, filtered.map(function (t) {
-                return el("button", {
-                  type: "button",
-                  className: "si-topic-item" + (selected && selected.key === t.key ? " chosen" : ""),
-                  onClick: function () {
-                    state.selectedTopicKey = t.key;
-                    state.topicEditKey = t.key;
-                    state.topicEditDraft = {
-                      title: t.title,
-                      summary: t.summary,
-                      group: t.group || "",
-                      extraGroups: Array.isArray(t.groups) ? t.groups.slice(1) : [],
-                      visibility: t.visibility || "private",
-                      content: t.content
-                    };
-                    render();
-                  }
-                },
-                  el("div", { className: "si-between" },
-                    el("strong", {}, t.title),
-                    pill(t.visibility === "public" ? "公开" : "私人", t.visibility === "public" ? "good" : "gold")
-                  ),
-                  el("small", {}, t.summary || "暂无简介"),
-                  el("small", { style: { color: "var(--accent)" } },
-                    (Array.isArray(t.groups) && t.groups.length > 0)
-                      ? t.groups.map(groupTitleOf).join(" / ")
-                      : groupTitleOf(t.group)
-                  )
-                );
-              }))
-        ),
-        selected && state.topicEditDraft
-          ? el("div", { className: "si-paper" },
-              el("div", { className: "si-between" },
-                el("h3", {}, "编辑专题 · " + selected.key),
-                el("small", {}, selected.updated ? "更新于 " + selected.updated : "")
-              ),
-              el("div", { className: "si-row" },
-                el("div", { className: "si-field", style: { flex: "2 1 180px" } },
-                  el("label", {}, "标题"),
-                  el("input", { type: "text", value: state.topicEditDraft.title, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.title = e.target.value; } })
-                ),
-                el("div", { className: "si-field", style: { flex: "1 1 130px" } },
-                  el("label", {}, "分组"),
-                  el("select", {
-                    value: state.topicEditDraft.group,
-                    disabled: !canWrite,
-                    onChange: function (e) { state.topicEditDraft.group = e.target.value; }
-                  },
-                    el("option", { value: "", selected: !state.topicEditDraft.group }, "独立专题"),
-                    snap.groups.map(function (g) {
-                      return el("option", { value: g.key, selected: state.topicEditDraft.group === g.key }, g.title);
-                    })
-                  )
-                ),
-                el("div", { className: "si-field", style: { flex: "1 1 110px" } },
-                  el("label", {}, "可见性"),
-                  el("select", {
-                    value: state.topicEditDraft.visibility,
-                    disabled: !canWrite,
-                    onChange: function (e) { state.topicEditDraft.visibility = e.target.value; }
-                  },
-                    el("option", { value: "private", selected: state.topicEditDraft.visibility === "private" }, "私人"),
-                    el("option", { value: "public", selected: state.topicEditDraft.visibility === "public" }, "公开")
-                  )
-                )
-              ),
-              Array.isArray(state.topicEditDraft.extraGroups) && state.topicEditDraft.extraGroups.length > 0
-                ? el("div", { className: "si-field" },
-                    el("label", {}, "附加分组（保存时自动保留）"),
-                    el("div", { className: "si-row" }, state.topicEditDraft.extraGroups.map(function (eg) {
-                      return el("span", { className: "si-pill dim", style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
-                        groupTitleOf(eg),
-                        canWrite ? btn("×", function () {
-                          state.topicEditDraft.extraGroups = state.topicEditDraft.extraGroups.filter(function (x) { return x !== eg; });
-                          render();
-                        }, "si-btn link", { title: "移除此附加分组", style: { padding: "0 2px" } }) : null
-                      );
-                    }))
-                  )
-                : null,
-              el("div", { className: "si-field" },
-                el("label", {}, "简介"),
-                el("input", { type: "text", value: state.topicEditDraft.summary, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.summary = e.target.value; } })
-              ),
-              el("div", { className: "si-field" },
-                el("label", {}, "正文"),
-                el("textarea", {
-                  className: "si-editor",
-                  value: state.topicEditDraft.content,
-                  readOnly: !canWrite,
-                  onInput: function (e) { state.topicEditDraft.content = e.target.value; }
-                })
-              ),
-              el("div", { className: "si-between" },
-                el("div", { className: "si-row" },
-                  btn("保存专题", function () {
-                    var d = state.topicEditDraft;
-                    runAction("正在保存专题…", async function () {
-                      var finalGroups = [];
-                      if (d.group) finalGroups.push(d.group);
-                      var extras = Array.isArray(d.extraGroups) ? d.extraGroups : [];
-                      for (var ei = 0; ei < extras.length; ei++) {
-                        var eg = String(extras[ei] || "").trim();
-                        if (eg && finalGroups.indexOf(eg) < 0) finalGroups.push(eg);
-                      }
-                      var payload = {
-                        scopeId: snap.scopeId,
-                        key: selected.key,
-                        title: d.title,
-                        summary: d.summary,
-                        group: finalGroups,
-                        visibility: d.visibility,
-                        content: d.content
-                      };
-                      if (selected.revision !== null && selected.revision !== undefined) payload.expectedRevision = selected.revision;
-                      var res = await rpc("saveTopic", payload);
-                      await applyMutateResult(res, "专题「" + d.title + "」已保存");
-                    });
-                  }, "si-btn primary", { disabled: !canWrite }),
-                  btn("还原", function () {
-                    state.topicEditDraft = {
-                      title: selected.title,
-                      summary: selected.summary,
-                      group: selected.group || "",
-                      extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
-                      visibility: selected.visibility || "private",
-                      content: selected.content
-                    };
-                    render();
-                  }, "si-btn", { disabled: !canWrite })
-                ),
-                btn("归档此专题", function () {
-                  state.modal = {
-                    title: "确认归档专题",
-                    body: "确定将「" + selected.title + "」移入已归档吗？归档后不再占用常驻目录空间，随时可在「已归档」中恢复。",
-                    confirmLabel: "确认归档",
-                    danger: true,
-                    onConfirm: function () {
-                      state.modal = null;
-                      runAction("正在归档专题…", async function () {
-                        var res = await rpc("archiveTopic", { scopeId: snap.scopeId, key: selected.key, archive: true });
-                        await applyMutateResult(res, "已归档专题「" + selected.title + "」");
-                      });
-                    }
-                  };
-                  render();
-                }, "si-btn danger", { disabled: !canWrite })
-              )
-            )
-          : el("div", { className: "si-paper" }, el("small", {}, "在左侧选择一篇专题查看或编辑"))
-      )
+      topicsGrid
     );
   }
 
@@ -2659,6 +2725,10 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var cur = pending.find(function (c) { return c.candidateId === state.selectedConflictId; }) || pending[0];
     state.selectedConflictId = cur.candidateId;
     var choice = state.conflictChoice || "keep-current";
+    if (choice === "reject-both" && cur.canRejectBoth === false) {
+      choice = "keep-current";
+      state.conflictChoice = "keep-current";
+    }
     var canWrite = canEditLibrary() && !state.busy;
 
     if (typeof state.conflictManualDrafts[cur.candidateId] !== "string") {
@@ -2736,7 +2806,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         ),
         el("div", { className: "si-row", style: { paddingTop: "10px", borderTop: "1px solid var(--line)" } },
           planButtons.map(function (pb) {
-            return btn(pb[1], function () { state.conflictChoice = pb[0]; render(); }, "si-btn sm" + (choice === pb[0] ? " primary" : ""), { disabled: !canWrite });
+            var disabledBtn = !canWrite || (pb[0] === "reject-both" && cur.canRejectBoth === false);
+            var btnOpts = { disabled: disabledBtn };
+            if (pb[0] === "reject-both" && cur.canRejectBoth === false) {
+              btnOpts.title = "该冲突缺少共同基准或段落结构已重排，无法自动执行「两边都不用」";
+            }
+            return btn(pb[1], function () { state.conflictChoice = pb[0]; render(); }, "si-btn sm" + (choice === pb[0] ? " primary" : ""), btnOpts);
           }),
           el("span", { className: "si-space" }),
           btn("确认裁决", function () {
@@ -2753,12 +2828,17 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                 state.conflictChoice = "keep-current";
                 await applyMutateResult(res, choice === "defer" ? "已暂时搁置该冲突" : "冲突处理结果已保存");
               } catch (err) {
-                try { await refreshSnapshot(); } catch (_e) {}
+                if (!(err && err.code === "LIBRARY_CHANGED") && !state.libraryChangedWarning) {
+                  try { await refreshSnapshot(); } catch (_e) {}
+                }
                 throw err;
               }
             });
           }, "si-btn primary", { disabled: !canWrite })
-        )
+        ),
+        cur.canRejectBoth === false
+          ? el("small", { style: { color: "var(--muted)" } }, "该冲突缺少共同基准或段落结构已重排，无法自动执行「两边都不用」，请改用「保留当前」或「自己合并修改」。")
+          : null
       )
     );
   }

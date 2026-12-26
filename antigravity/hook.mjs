@@ -6,7 +6,7 @@
 // - 缺策略（SHIORI_POLICY_MODULE 未配置）或缺宿主凭据时默认拒绝私有注入（输出 {}）；
 // - 绝不创建写席位、绝不写 Shiori 业务库、同轮不重复注入。
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -55,9 +55,42 @@ export function readAntigravityConfig(env = process.env) {
   return {};
 }
 
+function parsePersonaMaxChars(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(num) || num < 1 || num > 60000) return null;
+  return num;
+}
+
+/**
+ * 同步只读探测给定目录是否为已就绪的 Shiori 0.7 记忆库（不写盘、不跟随符号链接）。
+ */
+function hasValidV07LibrarySync(dirPath) {
+  if (typeof dirPath !== "string" || dirPath.length === 0 || !path.isAbsolute(dirPath)) return false;
+  try {
+    const rootStat = lstatSync(dirPath);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+    const manifestPath = path.join(dirPath, ".shiori-library.json");
+    const manifestStat = lstatSync(manifestPath);
+    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) return false;
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    return parsed.schema === "shiori-library"
+      && parsed.formatVersion === 2
+      && parsed.productVersion === "0.7"
+      && parsed.state === "ready"
+      && typeof parsed.updatedAt === "string"
+      && parsed.updatedAt.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveRuntimeSettings(env = process.env) {
   const cfg = readAntigravityConfig(env);
-  const dataRoot = nonEmptyString(env.SHIORI_DATA_ROOT) ?? nonEmptyString(cfg.dataRoot);
+  const suggestedDataRoot = resolveSuggestedDataRoot(env);
+  const explicitDataRoot = nonEmptyString(env.SHIORI_DATA_ROOT) ?? nonEmptyString(cfg.dataRoot);
+  const dataRoot = explicitDataRoot ?? (hasValidV07LibrarySync(suggestedDataRoot) ? suggestedDataRoot : null);
   const libraryId = nonEmptyString(env.SHIORI_LIBRARY_ID) ?? nonEmptyString(cfg.libraryId);
   const storeId = nonEmptyString(env.SHIORI_STORE_ID) ?? nonEmptyString(cfg.storeId);
   const stateDir = nonEmptyString(env.SHIORI_AG_STATE_DIR)
@@ -76,9 +109,13 @@ export function resolveRuntimeSettings(env = process.env) {
   const writeEnabled = nonEmptyString(env.SHIORI_WRITE_ENABLED)
     ?? (cfg.writeEnabled === true ? "true" : "");
   const defaultPersona = nonEmptyString(env.SHIORI_DEFAULT_PERSONA) ?? nonEmptyString(cfg.defaultPersona);
+  const personaMaxChars = parsePersonaMaxChars(env.SHIORI_PERSONA_MAX_CHARS)
+    ?? parsePersonaMaxChars(cfg.personaMaxChars)
+    ?? parsePersonaMaxChars(cfg.persona?.maxChars);
   return {
     cfg,
     dataRoot,
+    dataRootConfigured: explicitDataRoot !== null,
     libraryId,
     storeId,
     stateDir,
@@ -89,8 +126,9 @@ export function resolveRuntimeSettings(env = process.env) {
     writeMode,
     writeEnabled,
     defaultPersona,
+    personaMaxChars,
     configPath: resolveConfigPath(env),
-    suggestedDataRoot: resolveSuggestedDataRoot(env),
+    suggestedDataRoot,
   };
 }
 

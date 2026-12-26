@@ -722,8 +722,16 @@ test("T07 真实 0.6 控制器单写 + Antigravity 只读侧同库读取（无�
       );
     }
 
-    // 再次确认磁盘未受任何只读/拒绝尝试影响
-    assert.deepEqual(await listTree(dataRoot), treeBeforeRead);
+    // 再次确认磁盘未受任何只读/拒绝尝试影响（允许原活着的 DSH 席位心跳续期）
+    const seatsFinal = await fsp.readdir(path.join(dataRoot, ".shiori-seats"));
+    assert.deepEqual(seatsFinal, seatsBefore, "Antigravity 拒绝路径不得开第二写席位");
+    const seatIdentityFinal = JSON.parse(
+      await fsp.readFile(path.join(dataRoot, ".shiori-seats", seatsFinal[0]), "utf8"),
+    );
+    assert.equal(seatIdentityFinal.pid, seatIdentityBefore.pid);
+    assert.equal(seatIdentityFinal.token, seatIdentityBefore.token);
+    const businessTreeFinal = (await listTree(dataRoot)).filter((entry) => !entry.startsWith(".shiori-seats/"));
+    assert.deepEqual(businessTreeFinal, businessTreeBefore);
   } finally {
     if (dshController) await dshController.stop();
     await fsp.rm(base, RM_OPTS);
