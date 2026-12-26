@@ -36,6 +36,9 @@ import {
 import { createSeatGuard } from "../../src/host/seat.mjs";
 import { createReadonlyGuard, createReadonlyStateMachine } from "../../src/host/readonly-guard.mjs";
 import { createCompatTools } from "../../src/host/tools.mjs";
+import { withLock } from "../../src/storage/lockfile.mjs";
+import { openTxCoordinator } from "../../src/storage/tx-coordinator.mjs";
+import { createVersionGuard } from "../../src/storage/version-guard.mjs";
 import { createFakeService } from "./helpers.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -86,7 +89,7 @@ test("默认 transaction：不占长期座位、不残留锁、短事务写入�
   assert.equal(status.coordDir, path.join(await fsp.realpath(root), WRITE_COORD_DIR_NAME));
   assert.equal(await exists(path.join(root, ".shiori-seats")), false, "transaction 模式不创建长期座位目录");
   assert.equal(await exists(path.join(root, ".shiori-lock")), false, "初始化后不持锁");
-  assert.equal((await fsp.readdir(coord.coordDir)).sort().join(","), "state.json");
+  assert.equal((await fsp.readdir(coord.coordDir)).sort().join(","), "receipts,state.json");
 
   let inTx = false;
   const result = await coord.runTransaction(async (tx) => {
@@ -580,7 +583,8 @@ const RUNNER_SOURCE = [
   "const coord = await createWriteCoordinator({ dataRoot: root, writeMode: mode });",
   "const reply = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
   "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
-  "reply({ tag: 'ready', name: tag, mode: coord.mode, writable: coord.status().writable });",
+  "const st = coord.status();",
+  "reply({ tag: 'ready', name: tag, mode: coord.mode, writable: st.writable, reason: st.reason, error: st.error });",
   "const rl = readline.createInterface({ input: process.stdin });",
   "let queue = Promise.resolve();",
   "rl.on('line', (line) => {",
@@ -693,9 +697,9 @@ test("真子进程：多健康进程并发写不同目标，且一端长时间�
   const readyA = await a.next();
   const readyB = await b.next();
   assert.equal(readyA.tag, "ready");
-  assert.equal(readyA.writable, true);
+  assert.equal(readyA.writable, true, `A ready failed: reason=${readyA.reason} error=${JSON.stringify(readyA.error)}`);
   assert.equal(readyB.tag, "ready");
-  assert.equal(readyB.writable, true);
+  assert.equal(readyB.writable, true, `B ready failed: reason=${readyB.reason} error=${JSON.stringify(readyB.error)}`);
   assert.equal(readyA.mode, "transaction");
   assert.equal(await exists(path.join(root, ".shiori-seats")), false, "两个 transaction 进程都不占长期座位");
 
@@ -791,8 +795,9 @@ test("R4 createSeatGuard(transaction) 兼容入口透传 io/syncIo/lockTimeoutMs
   });
   t.after(() => compat.stop());
   assert.equal(compat.status().writable, true);
-  assert.equal(asyncLog.some((entry) => entry.prop === "rename" && entry.paths.includes(compat.coordinator.stateFile)), true, "事务初始化应经透传的注入 async io 原子写 state.json");
-  assert.equal(asyncLog.some((entry) => entry.prop === "mkdir" && entry.path === compat.coordinator.coordDir), true, "事务初始化应经透传的注入 async io 建协调目录");
+  assert.equal(asyncLog.some((entry) => entry.prop === "rename" && entry.paths.some((p) => path.basename(p) === "state.json")), true, "事务初始化应经透传的注入 async io 原子落成 state.json");
+  assert.equal(asyncLog.some((entry) => entry.prop === "rename" && entry.paths.includes(compat.coordinator.coordDir)), true, "事务初始化应经透传的注入 async io 整目录原子发布协调目录");
+  assert.equal(asyncLog.some((entry) => entry.prop === "mkdir" && path.dirname(entry.path) === path.dirname(compat.coordinator.coordDir)), true, "事务初始化应经透传的注入 async io 建协调临时目录");
   asyncLog.length = 0;
   syncLog.length = 0;
   compat.guard.assertWritable();
@@ -882,4 +887,171 @@ test("createReadonlyGuard failureMode:\"closed\"：不可用/抛错立刻只读�
   assert.equal(err.code, WRITE_COORD_UNAVAILABLE_CODE);
   assert.equal(err.details.reason, "probe");
   assert.equal(err.details.extra, 1);
+});
+
+// ── H5 回归：并发首次初始化绝不覆盖已有状态，且双进程冷启动 0 失败 ──────────
+
+test("H5 回归：异步首次初始化 rename 暂停后放行，不覆盖另一端已开始的 committing 状态（含无 rm mock io）", async (t) => {
+  const root = await tempRoot(t, "h5-async-race");
+  const gate = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  // 故意不提供 io.rm，覆盖落败方无 rm 时的逐项 unlink + rmdir 清理回退。
+  const io = {
+    realpath: (...a) => fsp.realpath(...a),
+    lstat: (...a) => fsp.lstat(...a),
+    mkdir: (...a) => fsp.mkdir(...a),
+    readdir: (...a) => fsp.readdir(...a),
+    readFile: (...a) => fsp.readFile(...a),
+    writeFile: (...a) => fsp.writeFile(...a),
+    unlink: (...a) => fsp.unlink(...a),
+    rmdir: (...a) => fsp.rmdir(...a),
+    link: (...a) => fsp.link(...a),
+    async rename(from, to) {
+      if (path.basename(to) === "state.json") {
+        waiting.resolve();
+        await gate.promise;
+      }
+      return fsp.rename(from, to);
+    },
+  };
+  const slow = createWriteCoordinator({ dataRoot: root, io });
+  let timer;
+  try {
+    await Promise.race([
+      waiting.promise,
+      slow.then(() => { throw new Error("slow initializer resolved before rename hook"); }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout waiting for rename hook")), 8000); }),
+    ]);
+    const fast = await createWriteCoordinator({ dataRoot: root });
+    t.after(() => fast.stop());
+    assert.equal(fast.status().writable, true);
+
+    const tx = await openTxCoordinator({ root });
+    await withLock(root, { timeoutMs: 2000 }, async () => {
+      await tx.beginCommit({ operationId: "h5-in-progress", scopeId: "alpha" });
+      const before = await tx.readState();
+      assert.equal(before.status, "committing");
+      gate.resolve();
+      const first = await slow;
+      t.after(() => first.stop());
+      assert.equal(first.status().writable, false);
+      assert.equal(first.status().reason, "state-not-ready");
+      const after = await tx.readState();
+      assert.equal(after.status, "committing");
+      assert.equal(after.operationId, "h5-in-progress");
+    });
+    const rootEntries = await fsp.readdir(root);
+    assert.equal(rootEntries.some((name) => name.startsWith(".shiori-tx.init-")), false, "落败方必须清理临时初始化目录");
+  } finally {
+    clearTimeout(timer);
+    gate.resolve();
+    await slow.catch(() => {});
+  }
+});
+
+test("H5 回归：同步首次初始化（assertWritable）在已有空 .shiori-tx 目录时排他发布，绝不覆盖并发写入的 state.json", async (t) => {
+  for (const disableLink of [false, true]) {
+    const root = await tempRoot(t, `h5-sync-excl-${disableLink ? "wx" : "link"}`);
+    const txDir = path.join(root, WRITE_COORD_DIR_NAME);
+    // 先放占位文件让构造期 fail-closed（runtime.initialized 保持 false），随后换成空目录触发同步首次初始化。
+    await fsp.writeFile(txDir, "placeholder", "utf8");
+    let injected = false;
+    const syncIo = new Proxy(fsSync, {
+      get(target, prop) {
+        if (disableLink && prop === "linkSync") return undefined;
+        if (prop === "linkSync") {
+          return (src, dst) => {
+            if (!injected && path.basename(dst) === "state.json") {
+              injected = true;
+              fsSync.writeFileSync(dst, JSON.stringify({
+                version: 1, seq: 3, status: "committing", operationId: "sync-winner", updatedAt: new Date().toISOString(),
+              }, null, 2) + "\n", "utf8");
+            }
+            return target.linkSync(src, dst);
+          };
+        }
+        if (disableLink && prop === "openSync") {
+          return (file, flags, mode) => {
+            if (!injected && path.basename(String(file)) === "state.json" && flags === "wx") {
+              injected = true;
+              fsSync.writeFileSync(file, JSON.stringify({
+                version: 1, seq: 3, status: "committing", operationId: "sync-winner", updatedAt: new Date().toISOString(),
+              }, null, 2) + "\n", "utf8");
+            }
+            return target.openSync(file, flags, mode);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const coord = await createWriteCoordinator({ dataRoot: root, syncIo });
+    t.after(() => coord.stop());
+    assert.equal(coord.status().writable, false);
+    await fsp.unlink(txDir);
+    await fsp.mkdir(txDir);
+
+    assert.throws(() => coord.assertWritable(), expectedUnavailable("state-not-ready"));
+    assert.equal(injected, true);
+    const onDisk = JSON.parse(await fsp.readFile(path.join(txDir, "state.json"), "utf8"));
+    assert.equal(onDisk.status, "committing");
+    assert.equal(onDisk.operationId, "sync-winner");
+    assert.equal(onDisk.seq, 3);
+  }
+});
+
+test("H5 回归：双进程同时冷启动 16 轮全部 writable:true（0 失败）", async (t) => {
+  const dir = await tempRoot(t, "h5-dual-cold");
+  const childScript = path.join(dir, "cold-child.mjs");
+  await fsp.writeFile(
+    childScript,
+    `import { createWriteCoordinator } from ${JSON.stringify(COORD_URL)};\n`
+    + `const c = await createWriteCoordinator({ dataRoot: process.argv[2] });\n`
+    + `console.log(JSON.stringify(c.status()));\n`
+    + `await c.stop();\n`,
+    "utf8",
+  );
+  const runChild = (root) => new Promise((resolve, reject) => {
+    const p = spawn(process.execPath, [childScript, root], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { err += d; });
+    p.on("error", reject);
+    p.on("close", (code) => {
+      if (code !== 0) reject(new Error(`child exit ${code}: ${err}`));
+      else resolve(JSON.parse(out));
+    });
+  });
+  const failures = [];
+  for (let i = 0; i < 16; i += 1) {
+    const root = path.join(dir, `pair-${i}`);
+    await fsp.mkdir(root);
+    const pair = await Promise.all([runChild(root), runChild(root)]);
+    for (const status of pair) {
+      if (!status.writable) failures.push({ round: i, reason: status.reason, error: status.error });
+    }
+    const entries = await fsp.readdir(root);
+    assert.equal(entries.some((name) => name.startsWith(".shiori-tx.init-")), false, `round ${i} left init temp dir`);
+  }
+  assert.deepEqual(failures, []);
+});
+
+test("约束五回归：并发 createVersionGuard 首次初始化空库不争用且不覆盖清单", async (t) => {
+  for (let i = 0; i < 6; i += 1) {
+    const root = await tempRoot(t, `vg-concurrent-${i}`);
+    const [g1, g2] = await Promise.all([
+      createVersionGuard({ dataRoot: root, heartbeatMs: 1000, staleMs: 3000, takeoverMs: 10000 }),
+      createVersionGuard({ dataRoot: root, heartbeatMs: 1000, staleMs: 3000, takeoverMs: 10000 }),
+    ]);
+    t.after(async () => {
+      await g1.stop().catch(() => {});
+      await g2.stop().catch(() => {});
+    });
+    assert.equal(g1.status().writable, true);
+    assert.equal(g2.status().writable, true);
+    assert.equal(g1.status().manifest.createdAt, g2.status().manifest.createdAt);
+    await g1.stop();
+    await g2.stop();
+  }
 });

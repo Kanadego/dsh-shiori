@@ -25,6 +25,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { invalidInput } from "../storage/errors.mjs";
 import { atomicReplace } from "../storage/fsutil.mjs";
+import { withLock } from "../storage/lockfile.mjs";
 
 export const LIBRARY_MANIFEST_FILE = ".shiori-library.json";
 export const LIBRARY_MANIFEST_SCHEMA = "shiori-library";
@@ -57,9 +58,10 @@ const COPY_SKIP_NAMES = new Set([
   ".shiori-seats", ".shiori-lock", ".shiori-lock.guard",
   LIBRARY_MANIFEST_FILE, ".shiori-tx", ".shiori-undo",
 ]);
+const MANIFEST_TMP_PREFIX = `.${LIBRARY_MANIFEST_FILE}.tmp-`;
 
 function isRuntimeOnlyName(name) {
-  return RUNTIME_ONLY_NAMES.has(name) || name.startsWith(".shiori-lock.");
+  return RUNTIME_ONLY_NAMES.has(name) || name.startsWith(".shiori-lock.") || name.startsWith(MANIFEST_TMP_PREFIX);
 }
 
 function isPlainObject(value) {
@@ -169,7 +171,52 @@ function relativeInside(parent, child) {
 }
 
 function shouldSkipCopy(name) {
-  return COPY_SKIP_NAMES.has(name) || name.startsWith(".shiori-lock.");
+  return COPY_SKIP_NAMES.has(name) || name.startsWith(".shiori-lock.") || name.startsWith(MANIFEST_TMP_PREFIX);
+}
+
+async function writeExclusiveSynced(filePath, data) {
+  let handle;
+  let created = false;
+  try {
+    handle = await fsp.open(filePath, "wx", 0o600);
+    created = true;
+    await handle.writeFile(data);
+    await handle.sync();
+  } catch (error) {
+    if (handle !== undefined) { try { await handle.close(); } catch { /* ignore */ } handle = undefined; }
+    if (created) { try { await fsp.unlink(filePath); } catch { /* best effort */ } }
+    throw error;
+  } finally {
+    if (handle !== undefined) { try { await handle.close(); } catch { /* ignore */ } }
+  }
+}
+
+async function publishManifestExclusive(manifestPath, data) {
+  // 首次初始化写 .shiori-library.json 严禁 rename 覆盖已有清单：
+  // 先写 fsync 过的临时文件再 link(tmp, manifestPath) 排他发布（遇已存在必报 EEXIST）；
+  // 跨设备/不支持 hard link 时退回 open("wx") 排他创建。
+  const tmp = path.join(path.dirname(manifestPath), `${MANIFEST_TMP_PREFIX}${process.pid}-${randomUUID()}`);
+  try {
+    await writeExclusiveSynced(tmp, data);
+    try {
+      await fsp.link(tmp, manifestPath);
+      return { created: true };
+    } catch (error) {
+      if (error?.code === "EEXIST") return { created: false };
+      if (error?.code !== "EXDEV" && error?.code !== "ENOSYS" && error?.code !== "EOPNOTSUPP" && error?.code !== "ENOTSUP") {
+        throw error;
+      }
+    }
+  } finally {
+    await fsp.unlink(tmp).catch(() => {});
+  }
+  try {
+    await writeExclusiveSynced(manifestPath, data);
+    return { created: true };
+  } catch (error) {
+    if (error?.code === "EEXIST") return { created: false };
+    throw error;
+  }
 }
 
 async function copyTree(srcDir, dstDir, relBase, stats) {
@@ -309,24 +356,34 @@ export async function createVersionGuard({
   let createdSeatsDir = false;
   let inspection = await inspectLibrary(dataRoot);
   if (inspection.kind === "empty") {
+    const emptyRoot = inspection.root;
     const manifestPath = inspection.manifestPath;
-    const manifest = freshManifest(now(), "fresh");
     try {
-      await atomicReplace(manifestPath, serialize(manifest));
-      createdManifest = true;
+      await withLock(emptyRoot, {
+        timeoutMs: 10_000,
+        retryMs: 50,
+        owner: { app: "shiori", workspace: "version-guard", instance: instanceId },
+      }, async () => {
+        inspection = await inspectLibrary(dataRoot);
+        if (inspection.kind !== "empty") return;
+        const manifest = freshManifest(now(), "fresh");
+        const published = await publishManifestExclusive(manifestPath, serialize(manifest));
+        createdManifest = published.created;
+        try {
+          inspection = await inspectLibrary(dataRoot);
+        } catch (error) {
+          if (createdManifest) { try { await fsp.unlink(manifestPath); } catch { /* best-effort rollback */ } createdManifest = false; }
+          throw error;
+        }
+        if (createdManifest && inspection.kind !== "v07") {
+          // 刚写出的清单未能通过完整复核：立即回滚，再由下面的分支抛明确错误。
+          try { await fsp.unlink(manifestPath); } catch { /* best-effort rollback */ }
+          createdManifest = false;
+        }
+      });
     } catch (error) {
+      if (error?.code === LIBRARY_STATE_UNKNOWN_CODE || error?.code === UPGRADE_REQUIRED_CODE) throw error;
       throw libraryStateError(LIBRARY_STATE_UNKNOWN_CODE, "manifest-write-failed", `cannot initialize 0.7 library manifest: ${error?.message}`, { ioCode: error?.code ?? null });
-    }
-    try {
-      inspection = await inspectLibrary(dataRoot);
-    } catch (error) {
-      if (createdManifest) { try { await fsp.unlink(manifestPath); } catch { /* best-effort rollback */ } createdManifest = false; }
-      throw error;
-    }
-    if (createdManifest && inspection.kind !== "v07") {
-      // 刚写出的清单未能通过完整复核：立即回滚，再由下面的分支抛明确错误。
-      try { await fsp.unlink(manifestPath); } catch { /* best-effort rollback */ }
-      createdManifest = false;
     }
   }
   if (inspection.kind === "legacy-0.6" || inspection.kind === "upgrade-incomplete") {
@@ -388,8 +445,12 @@ export async function createVersionGuard({
     try { stat = await asyncIo.lstat(seatsDir); }
     catch (error) { if (error?.code !== "ENOENT") throw error; }
     if (stat === null) {
-      await asyncIo.mkdir(seatsDir, { recursive: true });
-      createdSeatsDir = true;
+      try {
+        await asyncIo.mkdir(seatsDir);
+        createdSeatsDir = true;
+      } catch (error) {
+        if (error?.code !== "EEXIST") throw error;
+      }
       stat = await asyncIo.lstat(seatsDir);
     }
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -455,7 +516,25 @@ export async function createVersionGuard({
       try { await asyncIo.rmdir(seatsDir); } catch { /* not empty / already gone */ }
     }
     if (createdManifest) {
-      try { await fsp.unlink(path.join(realRoot, LIBRARY_MANIFEST_FILE)); } catch { /* best-effort rollback */ }
+      try {
+        await withLock(realRoot, {
+          timeoutMs: 2000,
+          retryMs: 20,
+          owner: { app: "shiori", workspace: "version-guard-rollback", instance: instanceId },
+        }, async () => {
+          // 仅当没有其他同行哨兵或业务文件落盘时才回滚本实例刚创建的清单，避免误删已启用的新库清单。
+          const rootEntries = await fsp.readdir(realRoot);
+          const others = rootEntries.filter((name) => name !== LIBRARY_MANIFEST_FILE && !isRuntimeOnlyName(name));
+          if (others.length > 0) return;
+          try {
+            const seatEntries = await fsp.readdir(seatsDir);
+            if (seatEntries.length > 0) return;
+          } catch (error) {
+            if (error?.code !== "ENOENT") return;
+          }
+          await fsp.unlink(path.join(realRoot, LIBRARY_MANIFEST_FILE));
+        });
+      } catch { /* best-effort rollback */ }
     }
     installed = false;
     healthy = false;

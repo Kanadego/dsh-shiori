@@ -624,11 +624,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     upgradeSharedPersonas: {},
     upgradeDefaultPersona: "",
 
+    // Scoped drafts indexed by libraryId::scopeId and persona drafts indexed by libraryId::personaId
+    scopedDrafts: {},
+    personaDrafts: {},
+
     // Persona view
     selectedPersonaId: "",
-    personaDraftId: "",
-    personaDraft: "",
-    personaDraftOriginLib: "",
     showNewPersona: false,
     newPersonaId: "",
     newPersonaBody: "",
@@ -636,39 +637,19 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
 
     // Core view
     coreTab: "edit",
-    coreDraftScope: "",
-    coreDraft: "",
-    coreDraftOriginLib: "",
 
     // Topics view
     topicGroupFilter: "all",
     topicSearch: "",
     selectedTopicKey: "",
-    topicEditKey: "",
-    topicEditDraft: null,
-    topicEditOriginLib: "",
-    topicEditOriginScope: "",
     showNewGroup: false,
-    newGroupForm: { key: "", title: "", summary: "" },
-    newGroupOriginLib: "",
-    newGroupOriginScope: "",
     showNewTopic: false,
-    newTopicForm: { key: "", title: "", summary: "", group: "", content: "" },
-    newTopicOriginLib: "",
-    newTopicOriginScope: "",
 
     // Sparks view
     sparkClusterId: "",
     selectedSparkId: "",
     sparkZoom: 1,
-    sparkEditId: "",
-    sparkEditDraft: null,
-    sparkEditOriginLib: "",
-    sparkEditOriginScope: "",
     showNewSpark: false,
-    newSparkForm: { title: "", triggers: "", entities: "", vitality: "ephemeral", content: "" },
-    newSparkOriginLib: "",
-    newSparkOriginScope: "",
     linkPickMode: false,
     linkSourceId: "",
     linkTargetId: "",
@@ -703,8 +684,6 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     diagNeverPage: 1,
     diagLowPage: 1,
     diagRoundsPage: 1,
-    diagTrigDrafts: {},
-    diagTrigOriginLib: "",
 
     // Settings form
     settingsForm: null,
@@ -1265,43 +1244,337 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     return lines.length > 0 ? lines.join("\n") : "当前还没有已启用的专题记忆。";
   }
 
+  /* ==================== Scoped Draft Registry (libraryId, scopeId, target, revision) ==================== */
+  function scopeBucketKey(libId, scopeId) {
+    return String(libId || "") + "::" + String(scopeId || "");
+  }
+
+  function personaDraftKey(libId, personaId) {
+    return String(libId || "") + "::" + String(personaId || "");
+  }
+
+  function createEmptyNewTopic(libId, scopeId) {
+    return {
+      key: "",
+      title: "",
+      summary: "",
+      group: "",
+      content: "",
+      originLibraryId: String(libId || ""),
+      originScopeId: String(scopeId || "")
+    };
+  }
+
+  function createEmptyNewGroup(libId, scopeId) {
+    return {
+      key: "",
+      title: "",
+      summary: "",
+      originLibraryId: String(libId || ""),
+      originScopeId: String(scopeId || "")
+    };
+  }
+
+  function createEmptyNewSpark(libId, scopeId) {
+    return {
+      title: "",
+      triggers: "",
+      entities: "",
+      vitality: "ephemeral",
+      content: "",
+      originLibraryId: String(libId || ""),
+      originScopeId: String(scopeId || "")
+    };
+  }
+
+  function ensureScopeDrafts(libId, scopeId) {
+    var lId = String(libId || "");
+    var sId = String(scopeId || "");
+    var key = scopeBucketKey(lId, sId);
+    var bucket = state.scopedDrafts[key];
+    if (!bucket) {
+      bucket = {
+        newTopic: createEmptyNewTopic(lId, sId),
+        newGroup: createEmptyNewGroup(lId, sId),
+        newSpark: createEmptyNewSpark(lId, sId),
+        topicEdits: {},
+        sparkEdits: {},
+        coreDraft: null,
+        diagTrigDrafts: {}
+      };
+      state.scopedDrafts[key] = bucket;
+    }
+    return bucket;
+  }
+
+  function resetScopeNewTopic(libId, scopeId) {
+    var bucket = ensureScopeDrafts(libId, scopeId);
+    bucket.newTopic = createEmptyNewTopic(libId, scopeId);
+  }
+
+  function resetScopeNewGroup(libId, scopeId) {
+    var bucket = ensureScopeDrafts(libId, scopeId);
+    bucket.newGroup = createEmptyNewGroup(libId, scopeId);
+  }
+
+  function resetScopeNewSpark(libId, scopeId) {
+    var bucket = ensureScopeDrafts(libId, scopeId);
+    bucket.newSpark = createEmptyNewSpark(libId, scopeId);
+  }
+
+  function ensurePersonaDraft(snap, persona) {
+    var lId = String((snap && snap.libraryId) || "");
+    var key = personaDraftKey(lId, persona.id);
+    var d = state.personaDrafts[key];
+    if (!d || d.originLibraryId !== lId || d.personaId !== persona.id) {
+      d = {
+        content: persona.content,
+        baseRevision: persona.revision,
+        originLibraryId: lId,
+        personaId: persona.id,
+        dirty: false,
+        editSeq: 0
+      };
+      state.personaDrafts[key] = d;
+      return d;
+    }
+    if (!d.dirty) {
+      d.content = persona.content;
+      d.baseRevision = persona.revision;
+    }
+    return d;
+  }
+
+  function ensureCoreDraft(snap) {
+    var lId = String((snap && snap.libraryId) || "");
+    var sId = String((snap && snap.scopeId) || "");
+    var bucket = ensureScopeDrafts(lId, sId);
+    var d = bucket.coreDraft;
+    if (!d || d.originLibraryId !== lId || d.originScopeId !== sId) {
+      d = {
+        content: snap.core.content,
+        baseRevision: snap.core.revision,
+        originLibraryId: lId,
+        originScopeId: sId,
+        dirty: false,
+        editSeq: 0
+      };
+      bucket.coreDraft = d;
+      return d;
+    }
+    if (!d.dirty) {
+      d.content = snap.core.content;
+      d.baseRevision = snap.core.revision;
+    }
+    return d;
+  }
+
+  function ensureTopicEditDraft(snap, topic) {
+    var lId = String((snap && snap.libraryId) || "");
+    var sId = String((snap && snap.scopeId) || "");
+    var bucket = ensureScopeDrafts(lId, sId);
+    var d = bucket.topicEdits[topic.key];
+    if (!d || d.originLibraryId !== lId || d.originScopeId !== sId) {
+      d = {
+        title: topic.title,
+        summary: topic.summary,
+        group: topic.group || "",
+        extraGroups: Array.isArray(topic.groups) ? topic.groups.slice(1) : [],
+        visibility: topic.visibility || "private",
+        content: topic.content,
+        baseRevision: topic.revision,
+        originLibraryId: lId,
+        originScopeId: sId,
+        dirty: false,
+        editSeq: 0
+      };
+      bucket.topicEdits[topic.key] = d;
+      return d;
+    }
+    if (!d.dirty) {
+      d.title = topic.title;
+      d.summary = topic.summary;
+      d.group = topic.group || "";
+      d.extraGroups = Array.isArray(topic.groups) ? topic.groups.slice(1) : [];
+      d.visibility = topic.visibility || "private";
+      d.content = topic.content;
+      d.baseRevision = topic.revision;
+    }
+    return d;
+  }
+
+  function ensureSparkEditDraft(snap, spark) {
+    var lId = String((snap && snap.libraryId) || "");
+    var sId = String((snap && snap.scopeId) || "");
+    var bucket = ensureScopeDrafts(lId, sId);
+    var d = bucket.sparkEdits[spark.id];
+    if (!d || d.originLibraryId !== lId || d.originScopeId !== sId) {
+      d = {
+        title: spark.title,
+        triggers: spark.triggers.join("、"),
+        entities: spark.entities.join("、"),
+        vitality: spark.vitality || "ephemeral",
+        content: spark.content,
+        baseRevision: spark.revision,
+        originLibraryId: lId,
+        originScopeId: sId,
+        dirty: false,
+        editSeq: 0
+      };
+      bucket.sparkEdits[spark.id] = d;
+      return d;
+    }
+    if (!d.dirty) {
+      d.title = spark.title;
+      d.triggers = spark.triggers.join("、");
+      d.entities = spark.entities.join("、");
+      d.vitality = spark.vitality || "ephemeral";
+      d.content = spark.content;
+      d.baseRevision = spark.revision;
+    }
+    return d;
+  }
+
+  function ensureDiagTrigDraft(snap, sparkId) {
+    var lId = String((snap && snap.libraryId) || "");
+    var sId = String((snap && snap.scopeId) || "");
+    var bucket = ensureScopeDrafts(lId, sId);
+    var d = bucket.diagTrigDrafts[sparkId];
+    if (!d || d.originLibraryId !== lId || d.originScopeId !== sId) {
+      d = {
+        value: "",
+        originLibraryId: lId,
+        originScopeId: sId
+      };
+      bucket.diagTrigDrafts[sparkId] = d;
+    }
+    return d;
+  }
+
+  function hasPendingNewDraftInBucket(bucket) {
+    if (!bucket) return false;
+    var nt = bucket.newTopic;
+    if (nt && (nt.key || nt.title || nt.summary || nt.group || nt.content)) return true;
+    var ng = bucket.newGroup;
+    if (ng && (ng.key || ng.title || ng.summary)) return true;
+    var ns = bucket.newSpark;
+    if (ns && (ns.title || ns.triggers || ns.entities || ns.content)) return true;
+    return false;
+  }
+
+  function hasAnyPendingDraftInBucket(bucket) {
+    if (!bucket) return false;
+    if (hasPendingNewDraftInBucket(bucket)) return true;
+    if (bucket.coreDraft && bucket.coreDraft.dirty) return true;
+    var tKeys = Object.keys(bucket.topicEdits || {});
+    for (var i = 0; i < tKeys.length; i++) {
+      if (bucket.topicEdits[tKeys[i]] && bucket.topicEdits[tKeys[i]].dirty) return true;
+    }
+    var sKeys = Object.keys(bucket.sparkEdits || {});
+    for (var j = 0; j < sKeys.length; j++) {
+      if (bucket.sparkEdits[sKeys[j]] && bucket.sparkEdits[sKeys[j]].dirty) return true;
+    }
+    var dKeys = Object.keys(bucket.diagTrigDrafts || {});
+    for (var k = 0; k < dKeys.length; k++) {
+      var dv = bucket.diagTrigDrafts[dKeys[k]];
+      if (dv && dv.value) return true;
+    }
+    return false;
+  }
+
+  function hasAnyPendingDraftAcrossAll() {
+    if (state.showNewTopic || state.showNewGroup || state.showNewPersona || state.showNewSpark) return true;
+    if (state.newPersonaId || state.newPersonaBody || state.linkPickMode || state.newWsPath || state.modal) return true;
+    if (Object.keys(state.conflictManualDrafts || {}).length > 0) return true;
+    var bKeys = Object.keys(state.scopedDrafts || {});
+    for (var i = 0; i < bKeys.length; i++) {
+      if (hasAnyPendingDraftInBucket(state.scopedDrafts[bKeys[i]])) return true;
+    }
+    var pKeys = Object.keys(state.personaDrafts || {});
+    for (var j = 0; j < pKeys.length; j++) {
+      if (state.personaDrafts[pKeys[j]] && state.personaDrafts[pKeys[j]].dirty) return true;
+    }
+    return false;
+  }
+
+  function syncDraftsWithSnapshot(snap) {
+    if (!snap || snap.needsInit || snap.upgradeRequired) return;
+    var lId = String(snap.libraryId || "");
+    var sId = String(snap.scopeId || "");
+    var bucket = state.scopedDrafts[scopeBucketKey(lId, sId)];
+    if (bucket) {
+      if (bucket.coreDraft && !bucket.coreDraft.dirty && bucket.coreDraft.originLibraryId === lId && bucket.coreDraft.originScopeId === sId) {
+        bucket.coreDraft.content = snap.core.content;
+        bucket.coreDraft.baseRevision = snap.core.revision;
+      }
+      var topicMap = {};
+      for (var ti = 0; ti < snap.topics.length; ti++) topicMap[snap.topics[ti].key] = snap.topics[ti];
+      var tEditKeys = Object.keys(bucket.topicEdits || {});
+      for (var tj = 0; tj < tEditKeys.length; tj++) {
+        var tk = tEditKeys[tj];
+        var td = bucket.topicEdits[tk];
+        var liveTopic = topicMap[tk];
+        if (!liveTopic) {
+          if (!td || !td.dirty) delete bucket.topicEdits[tk];
+        } else if (td && !td.dirty && td.originLibraryId === lId && td.originScopeId === sId) {
+          td.title = liveTopic.title;
+          td.summary = liveTopic.summary;
+          td.group = liveTopic.group || "";
+          td.extraGroups = Array.isArray(liveTopic.groups) ? liveTopic.groups.slice(1) : [];
+          td.visibility = liveTopic.visibility || "private";
+          td.content = liveTopic.content;
+          td.baseRevision = liveTopic.revision;
+        }
+      }
+      var sparkMap = {};
+      for (var si = 0; si < snap.sparks.length; si++) sparkMap[snap.sparks[si].id] = snap.sparks[si];
+      var sEditKeys = Object.keys(bucket.sparkEdits || {});
+      for (var sj = 0; sj < sEditKeys.length; sj++) {
+        var sk = sEditKeys[sj];
+        var sd = bucket.sparkEdits[sk];
+        var liveSpark = sparkMap[sk];
+        if (!liveSpark) {
+          if (!sd || !sd.dirty) delete bucket.sparkEdits[sk];
+        } else if (sd && !sd.dirty && sd.originLibraryId === lId && sd.originScopeId === sId) {
+          sd.title = liveSpark.title;
+          sd.triggers = liveSpark.triggers.join("、");
+          sd.entities = liveSpark.entities.join("、");
+          sd.vitality = liveSpark.vitality || "ephemeral";
+          sd.content = liveSpark.content;
+          sd.baseRevision = liveSpark.revision;
+        }
+      }
+    }
+    for (var pi = 0; pi < snap.personas.length; pi++) {
+      var p = snap.personas[pi];
+      var pd = state.personaDrafts[personaDraftKey(lId, p.id)];
+      if (pd && !pd.dirty && pd.originLibraryId === lId && pd.personaId === p.id) {
+        pd.content = p.content;
+        pd.baseRevision = p.revision;
+      }
+    }
+  }
+
   function adoptSnapshot(raw) {
     var prevLibId = state.snapshot ? state.snapshot.libraryId : "";
+    var prevScopeId = state.snapshot ? state.snapshot.scopeId : "";
     var snap = normalizeSnapshot(raw);
     var switchedLibrary = Boolean(prevLibId && snap.libraryId && prevLibId !== snap.libraryId);
+    var switchedScope = Boolean(!switchedLibrary && prevScopeId && snap.scopeId && prevScopeId !== snap.scopeId);
     var hadPendingOldDraft = false;
+    var hadPrevScopeDraft = false;
+
     if (switchedLibrary) {
-      hadPendingOldDraft = Boolean(
-        state.showNewTopic
-        || state.newTopicForm.key || state.newTopicForm.title || state.newTopicForm.summary || state.newTopicForm.content
-        || state.showNewGroup
-        || state.newGroupForm.key || state.newGroupForm.title || state.newGroupForm.summary
-        || state.showNewPersona
-        || state.newPersonaId || state.newPersonaBody
-        || state.showNewSpark
-        || state.newSparkForm.title || state.newSparkForm.triggers || state.newSparkForm.entities || state.newSparkForm.content
-        || state.linkPickMode
-        || state.newWsPath
-        || state.modal
-        || Object.keys(state.conflictManualDrafts || {}).length > 0
-        || Object.keys(state.diagTrigDrafts || {}).length > 0
-      );
+      hadPendingOldDraft = hasAnyPendingDraftAcrossAll();
+      state.scopedDrafts = {};
+      state.personaDrafts = {};
       state.showNewTopic = false;
-      state.newTopicForm = { key: "", title: "", summary: "", group: "", content: "" };
-      state.newTopicOriginLib = "";
-      state.newTopicOriginScope = "";
       state.showNewGroup = false;
-      state.newGroupForm = { key: "", title: "", summary: "" };
-      state.newGroupOriginLib = "";
-      state.newGroupOriginScope = "";
       state.showNewPersona = false;
       state.newPersonaId = "";
       state.newPersonaBody = "";
       state.newPersonaOriginLib = "";
       state.showNewSpark = false;
-      state.newSparkForm = { title: "", triggers: "", entities: "", vitality: "ephemeral", content: "" };
-      state.newSparkOriginLib = "";
-      state.newSparkOriginScope = "";
       state.linkPickMode = false;
       state.linkSourceId = "";
       state.linkTargetId = "";
@@ -1311,8 +1584,6 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       state.conflictManualDrafts = {};
       state.selectedConflictId = "";
       state.conflictChoice = "keep-current";
-      state.diagTrigDrafts = {};
-      state.diagTrigOriginLib = "";
       state.newWsPath = "";
       state.newWsPersona = "";
       state.newWsOriginLib = "";
@@ -1331,7 +1602,31 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       state.diagNeverPage = 1;
       state.diagLowPage = 1;
       state.diagRoundsPage = 1;
+    } else if (switchedScope) {
+      var prevBucket = state.scopedDrafts[scopeBucketKey(prevLibId, prevScopeId)];
+      hadPrevScopeDraft = hasAnyPendingDraftInBucket(prevBucket);
+      state.showNewTopic = false;
+      state.showNewGroup = false;
+      state.showNewSpark = false;
+      state.linkPickMode = false;
+      state.linkSourceId = "";
+      state.linkTargetId = "";
+      state.linkRelDraft = "";
+      state.linkOriginLib = "";
+      state.linkOriginScope = "";
+      state.selectedTopicKey = "";
+      state.selectedSparkId = "";
+      state.sparkClusterId = "";
+      state.topicGroupFilter = "all";
+      state.topicSearch = "";
+      state.expandedArchTopic = "";
+      state.expandedArchSpark = "";
+      state.archivedTopicPage = 1;
+      state.archivedSparkPage = 1;
+      state.modal = null;
+      state.selectedPersonaId = snap.scopeId || "";
     }
+
     state.snapshot = snap;
     state.loading = false;
     state.bootError = "";
@@ -1350,18 +1645,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     if (!state.selectedPersonaId || !snap.personas.some(function (p) { return p.id === state.selectedPersonaId; })) {
       state.selectedPersonaId = snap.scopeId || (snap.personas[0] && snap.personas[0].id) || "";
     }
-    state.personaDraftId = "";
-    state.personaDraftOriginLib = "";
-    state.coreDraftScope = "";
-    state.coreDraftOriginLib = "";
-    state.topicEditKey = "";
-    state.topicEditDraft = null;
-    state.topicEditOriginLib = "";
-    state.topicEditOriginScope = "";
-    state.sparkEditId = "";
-    state.sparkEditDraft = null;
-    state.sparkEditOriginLib = "";
-    state.sparkEditOriginScope = "";
+
+    syncDraftsWithSnapshot(snap);
 
     state.settingsForm = {
       dataRoot: snap.settings.dataRoot,
@@ -1378,6 +1663,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     render();
     if (switchedLibrary && hadPendingOldDraft) {
       addToast("已切换到另一个记忆库，原记忆库未提交的草稿已隔离，不会写入新库", "warn");
+    } else if (switchedScope && hadPrevScopeDraft) {
+      addToast("原人设的未提交草稿已暂存，切回后可继续编辑", "warn");
     }
   }
 
@@ -1451,6 +1738,68 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       return null;
     }
     return originLibId || currentLibId || "";
+  }
+
+  function guardScopedDraft(draft, snap, opts) {
+    var o = opts || {};
+    var label = o.label || "当前表单";
+    if (!draft || !snap) {
+      addToast(label + "状态未就绪，请刷新后重试。", "warn");
+      return null;
+    }
+    var currentLibId = snap.libraryId ? String(snap.libraryId) : "";
+    var draftLibId = draft.originLibraryId ? String(draft.originLibraryId) : "";
+    if (draftLibId !== currentLibId) {
+      addToast(label + "属于之前的记忆库，已拒绝提交到当前记忆库；请刷新后重新核对。", "warn");
+      return null;
+    }
+    if (o.requireScope !== false) {
+      var currentScopeId = snap.scopeId ? String(snap.scopeId) : "";
+      var draftScopeId = draft.originScopeId ? String(draft.originScopeId) : "";
+      if (!draftScopeId || draftScopeId !== currentScopeId) {
+        addToast(label + "属于人设「" + (draftScopeId || "未知") + "」，与当前视图「" + (currentScopeId || "未知") + "」不一致，已拒绝提交。", "warn");
+        return null;
+      }
+    }
+    if (o.targetPersonaId !== undefined) {
+      if (String(draft.personaId || "") !== String(o.targetPersonaId || "")) {
+        addToast(label + "与当前选中的人设卡不一致，已拒绝提交。", "warn");
+        return null;
+      }
+    }
+    if (o.checkRevision) {
+      var targetRev = o.targetRevision;
+      var baseRev = draft.baseRevision;
+      if (o.revKind === "spark") {
+        if (!hasValidSparkRev(targetRev) || !hasValidSparkRev(baseRev)) {
+          addToast(label + "修订号未就绪，请先刷新数据后再保存。", "warn");
+          return null;
+        }
+      } else if (o.revKind === "core") {
+        if (targetRev === undefined || baseRev === undefined) {
+          addToast(label + "修订号尚未加载，请先刷新后再保存。", "warn");
+          return null;
+        }
+        if (targetRev !== null && !hasValidStringRev(targetRev)) {
+          addToast(label + "修订号格式无效，请先刷新后再保存。", "warn");
+          return null;
+        }
+      } else {
+        if (!hasValidStringRev(targetRev) || !hasValidStringRev(baseRev)) {
+          addToast(label + "修订号未就绪，请先刷新数据后再保存。", "warn");
+          return null;
+        }
+      }
+      if (baseRev !== targetRev) {
+        addToast(label + "的基础版本已落后于最新快照，已拒绝提交；请先核对差异或还原后再保存。", "warn");
+        return null;
+      }
+    }
+    return {
+      libraryId: currentLibId,
+      scopeId: o.requireScope !== false ? String(snap.scopeId || "") : "",
+      baseRevision: o.checkRevision ? draft.baseRevision : undefined
+    };
   }
 
   function renderReadOnlyBanner() {
@@ -1908,15 +2257,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     var list = snap.personas;
     var selected = list.find(function (p) { return p.id === state.selectedPersonaId; }) || list[0] || null;
     if (selected && state.selectedPersonaId !== selected.id) state.selectedPersonaId = selected.id;
-    if (selected && state.personaDraftId !== selected.id) {
-      state.personaDraftId = selected.id;
-      state.personaDraft = selected.content;
-      state.personaDraftOriginLib = snap.libraryId || "";
-    }
+    var personaDraft = selected ? ensurePersonaDraft(snap, selected) : null;
     var canWrite = canEditLibrary();
     var hasPersonaRev = Boolean(selected && hasValidStringRev(selected.revision));
     var canEdit = selected && canWrite && !selected.frozen && !state.busy;
     var canSavePersona = canEdit && hasPersonaRev;
+    var personaStale = Boolean(personaDraft && selected && personaDraft.dirty && personaDraft.baseRevision !== selected.revision);
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
@@ -1976,7 +2322,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
               await applyMutateResult(res, "已创建人设卡「" + pid + "」");
             });
           }, "si-btn primary", { disabled: state.busy }),
-          btn("取消", function () { state.showNewPersona = false; state.newPersonaOriginLib = ""; render(); }, "si-btn")
+          btn("取消", function () { state.showNewPersona = false; render(); }, "si-btn")
         )
       ) : null,
       el("div", { className: "si-decks" },
@@ -1993,9 +2339,6 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
               className: "si-deck-btn" + (selected && selected.id === item.id ? " selected" : ""),
               onClick: function () {
                 state.selectedPersonaId = item.id;
-                state.personaDraftId = item.id;
-                state.personaDraft = item.content;
-                state.personaDraftOriginLib = snap.libraryId || "";
                 render();
               }
             },
@@ -2007,7 +2350,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             );
           }))
         ),
-        selected ? el("div", { className: "si-paper" },
+        selected && personaDraft ? el("div", { className: "si-paper" },
           el("div", { className: "si-between" },
             el("h3", {}, "人设正文 · " + selected.name),
             el("div", { className: "si-row" },
@@ -2017,42 +2360,65 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   addToast("已切换到「" + selected.name + "」", "ok");
                 });
               }, "si-btn sm", { disabled: state.busy }) : pill("当前视图", "good"),
-              el("small", {}, String(state.personaDraft.length) + " / " + snap.occupancy.personaCap.toLocaleString() + " 字")
+              el("small", {}, String(personaDraft.content.length) + " / " + snap.occupancy.personaCap.toLocaleString() + " 字")
             )
           ),
           selected.frozen ? el("div", { className: "si-banner danger" },
             el("span", {}, "这张人设卡存在未处理的双端修改冲突，当前已临时锁定，避免互相覆盖。"),
             btn("去处理冲突", function () { state.page = "conflicts"; render(); }, "si-btn primary sm")
           ) : null,
+          personaStale ? el("div", { className: "si-banner warn" },
+            el("span", {}, "该人设卡已有更新版本，您当前的本地草稿基于旧版本；请先核对差异或点击「还原」载入最新正文后再保存。")
+          ) : null,
           el("textarea", {
             className: "si-editor si-editor-tall",
-            value: state.personaDraft,
+            value: personaDraft.content,
             readOnly: !canEdit,
-            onInput: function (e) { state.personaDraft = e.target.value; }
+            onInput: function (e) {
+              personaDraft.content = e.target.value;
+              personaDraft.dirty = true;
+              personaDraft.editSeq = (personaDraft.editSeq || 0) + 1;
+            }
           }),
           el("div", { className: "si-between" },
             el("div", { className: "si-row" },
               btn("保存修改", function () {
-                var targetLibId = guardOriginLibrary(state.personaDraftOriginLib, snap, "人设编辑草稿");
-                if (targetLibId === null) return;
-                if (!hasValidStringRev(selected.revision)) {
-                  addToast("当前人设卡修订号未就绪，请先刷新数据后再保存。", "warn");
-                  return;
-                }
+                var checked = guardScopedDraft(personaDraft, snap, {
+                  label: "人设编辑草稿",
+                  requireScope: false,
+                  targetPersonaId: selected.id,
+                  checkRevision: true,
+                  targetRevision: selected.revision,
+                  revKind: "string"
+                });
+                if (!checked) return;
+                var savedEditSeq = personaDraft.editSeq || 0;
+                var savedContent = personaDraft.content;
                 runAction("正在保存人设卡…", async function () {
                   var payload = {
                     personaId: selected.id,
-                    content: state.personaDraft,
-                    expectedRevision: selected.revision
+                    content: savedContent,
+                    expectedRevision: checked.baseRevision
                   };
-                  if (targetLibId) payload.expectedLibraryId = targetLibId;
+                  if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
                   var res = await rpc("savePersona", payload);
+                  if (personaDraft.editSeq === savedEditSeq) {
+                    personaDraft.dirty = false;
+                  } else if (res && res.snapshot && Array.isArray(res.snapshot.personas) && (!res.snapshot.libraryId || res.snapshot.libraryId === checked.libraryId)) {
+                    var updatedP = res.snapshot.personas.find(function (x) { return String(x.id || x.personaId || "") === selected.id; });
+                    if (updatedP && hasValidStringRev(updatedP.revision)) {
+                      personaDraft.baseRevision = updatedP.revision;
+                    }
+                  }
                   await applyMutateResult(res, "人设卡「" + selected.name + "」已保存");
                 });
               }, "si-btn primary", { disabled: !canSavePersona }),
               btn("还原", function () {
-                state.personaDraft = selected.content;
-                state.personaDraftOriginLib = snap.libraryId || "";
+                personaDraft.content = selected.content;
+                personaDraft.baseRevision = selected.revision;
+                personaDraft.originLibraryId = snap.libraryId || "";
+                personaDraft.dirty = false;
+                personaDraft.editSeq = (personaDraft.editSeq || 0) + 1;
                 render();
                 addToast("已还原为上次保存的内容", "ok");
               }, "si-btn", { disabled: !canEdit })
@@ -2066,15 +2432,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
 
   /* ==================== View 3: 核心记忆 ==================== */
   function renderCoreView(snap) {
-    if (state.coreDraftScope !== snap.scopeId) {
-      state.coreDraftScope = snap.scopeId;
-      state.coreDraft = snap.core.content;
-      state.coreDraftOriginLib = snap.libraryId || "";
-    }
+    var coreDraft = ensureCoreDraft(snap);
     var indexText = snap.core.indexPreview || buildIndexPreview(snap.topics, snap.groups);
-    var totalChars = state.coreDraft.length + indexText.length;
+    var totalChars = coreDraft.content.length + indexText.length;
     var canWrite = canEditLibrary() && !state.busy;
     var canSaveCore = canWrite && snap.core.revision !== undefined;
+    var coreStale = Boolean(coreDraft.dirty && coreDraft.baseRevision !== snap.core.revision);
 
     return el("div", { className: "si-stack" },
       el("div", { className: "si-between" },
@@ -2090,37 +2453,58 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         ? el("div", { className: "si-paper" },
             el("div", { className: "si-between" },
               el("h3", {}, "核心正文"),
-              el("small", {}, "正文 " + state.coreDraft.length.toLocaleString() + " 字")
+              el("small", {}, "正文 " + coreDraft.content.length.toLocaleString() + " 字")
             ),
+            coreStale ? el("div", { className: "si-banner warn" },
+              el("span", {}, "核心记忆已有更新版本，您当前的本地草稿基于旧版本；请先核对差异或点击「还原」载入最新正文后再保存。")
+            ) : null,
             el("textarea", {
               className: "si-editor si-editor-tall",
-              value: state.coreDraft,
+              value: coreDraft.content,
               readOnly: !canWrite,
-              onInput: function (e) { state.coreDraft = e.target.value; }
+              onInput: function (e) {
+                coreDraft.content = e.target.value;
+                coreDraft.dirty = true;
+                coreDraft.editSeq = (coreDraft.editSeq || 0) + 1;
+              }
             }),
             el("div", { className: "si-between" },
               el("div", { className: "si-row" },
                 btn("保存修改", function () {
-                  var targetLibId = guardOriginLibrary(state.coreDraftOriginLib, snap, "核心记忆草稿");
-                  if (targetLibId === null) return;
-                  if (snap.core.revision === undefined) {
-                    addToast("核心记忆修订号尚未加载，请刷新后再保存。", "warn");
-                    return;
-                  }
+                  var checked = guardScopedDraft(coreDraft, snap, {
+                    label: "核心记忆草稿",
+                    checkRevision: true,
+                    targetRevision: snap.core.revision,
+                    revKind: "core"
+                  });
+                  if (!checked) return;
+                  var savedEditSeq = coreDraft.editSeq || 0;
+                  var savedContent = coreDraft.content;
                   runAction("正在保存核心记忆…", async function () {
                     var payload = {
-                      scopeId: snap.scopeId,
-                      content: state.coreDraft,
-                      expectedRevision: snap.core.revision
+                      scopeId: checked.scopeId,
+                      content: savedContent,
+                      expectedRevision: checked.baseRevision
                     };
-                    if (targetLibId) payload.expectedLibraryId = targetLibId;
+                    if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
                     var res = await rpc("saveCore", payload);
+                    if (coreDraft.editSeq === savedEditSeq) {
+                      coreDraft.dirty = false;
+                    } else if (res && res.snapshot && res.snapshot.core && (!res.snapshot.libraryId || res.snapshot.libraryId === checked.libraryId) && (!res.snapshot.scopeId || res.snapshot.scopeId === checked.scopeId)) {
+                      if (res.snapshot.core.revision !== undefined) {
+                        coreDraft.baseRevision = res.snapshot.core.revision;
+                      }
+                    }
                     await applyMutateResult(res, "核心记忆已保存");
                   });
                 }, "si-btn primary", { disabled: !canSaveCore }),
                 btn("还原", function () {
-                  state.coreDraft = snap.core.content;
-                  state.coreDraftOriginLib = snap.libraryId || "";
+                  coreDraft.content = snap.core.content;
+                  coreDraft.baseRevision = snap.core.revision;
+                  coreDraft.originLibraryId = snap.libraryId || "";
+                  coreDraft.originScopeId = snap.scopeId || "";
+                  coreDraft.dirty = false;
+                  coreDraft.editSeq = (coreDraft.editSeq || 0) + 1;
                   render();
                   addToast("已还原核心记忆内容", "ok");
                 }, "si-btn", { disabled: !canWrite })
@@ -2142,6 +2526,9 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
   function renderTopicsView(snap) {
     var activeTopics = snap.topics.filter(function (t) { return !t.archived; });
     var canWrite = canEditLibrary() && !state.busy;
+    var bucket = ensureScopeDrafts(snap.libraryId, snap.scopeId);
+    var newGroupDraft = bucket.newGroup;
+    var newTopicDraft = bucket.newTopic;
     var topicsGrid = el("div", { className: "si-topics-grid" });
 
     function populateTopicsGrid() {
@@ -2158,20 +2545,9 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
       });
       var selected = filtered.find(function (t) { return t.key === state.selectedTopicKey; }) || filtered[0] || null;
       if (selected && state.selectedTopicKey !== selected.key) state.selectedTopicKey = selected.key;
-      if (selected && state.topicEditKey !== selected.key) {
-        state.topicEditKey = selected.key;
-        state.topicEditOriginLib = snap.libraryId || "";
-        state.topicEditOriginScope = snap.scopeId || "";
-        state.topicEditDraft = {
-          title: selected.title,
-          summary: selected.summary,
-          group: selected.group || "",
-          extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
-          visibility: selected.visibility || "private",
-          content: selected.content
-        };
-      }
+      var editDraft = selected ? ensureTopicEditDraft(snap, selected) : null;
       var hasTopicRev = Boolean(selected && hasValidStringRev(selected.revision));
+      var topicStale = Boolean(editDraft && selected && editDraft.dirty && editDraft.baseRevision !== selected.revision);
 
       var listPaper = el("div", { className: "si-paper", style: { padding: "10px" } },
         filtered.length === 0
@@ -2182,17 +2558,6 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                 className: "si-topic-item" + (selected && selected.key === t.key ? " chosen" : ""),
                 onClick: function () {
                   state.selectedTopicKey = t.key;
-                  state.topicEditKey = t.key;
-                  state.topicEditOriginLib = snap.libraryId || "";
-                  state.topicEditOriginScope = snap.scopeId || "";
-                  state.topicEditDraft = {
-                    title: t.title,
-                    summary: t.summary,
-                    group: t.group || "",
-                    extraGroups: Array.isArray(t.groups) ? t.groups.slice(1) : [],
-                    visibility: t.visibility || "private",
-                    content: t.content
-                  };
                   populateTopicsGrid();
                 }
               },
@@ -2210,50 +2575,55 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             }))
       );
 
-      var editorPaper = selected && state.topicEditDraft
+      var editorPaper = selected && editDraft
         ? el("div", { className: "si-paper" },
             el("div", { className: "si-between" },
               el("h3", {}, "编辑专题 · " + selected.key),
               el("small", {}, selected.updated ? "更新于 " + selected.updated : "")
             ),
+            topicStale ? el("div", { className: "si-banner warn" },
+              el("span", {}, "该专题已有更新版本，您当前的本地草稿基于旧版本；请先核对差异或点击「还原」载入最新内容后再保存。")
+            ) : null,
             el("div", { className: "si-row" },
               el("div", { className: "si-field", style: { flex: "2 1 180px" } },
                 el("label", {}, "标题"),
-                el("input", { type: "text", value: state.topicEditDraft.title, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.title = e.target.value; } })
+                el("input", { type: "text", value: editDraft.title, readOnly: !canWrite, onInput: function (e) { editDraft.title = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; } })
               ),
               el("div", { className: "si-field", style: { flex: "1 1 130px" } },
                 el("label", {}, "分组"),
                 el("select", {
-                  value: state.topicEditDraft.group,
+                  value: editDraft.group,
                   disabled: !canWrite,
-                  onChange: function (e) { state.topicEditDraft.group = e.target.value; }
+                  onChange: function (e) { editDraft.group = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; }
                 },
-                  el("option", { value: "", selected: !state.topicEditDraft.group }, "独立专题"),
+                  el("option", { value: "", selected: !editDraft.group }, "独立专题"),
                   snap.groups.map(function (g) {
-                    return el("option", { value: g.key, selected: state.topicEditDraft.group === g.key }, g.title);
+                    return el("option", { value: g.key, selected: editDraft.group === g.key }, g.title);
                   })
                 )
               ),
               el("div", { className: "si-field", style: { flex: "1 1 110px" } },
                 el("label", {}, "可见性"),
                 el("select", {
-                  value: state.topicEditDraft.visibility,
+                  value: editDraft.visibility,
                   disabled: !canWrite,
-                  onChange: function (e) { state.topicEditDraft.visibility = e.target.value; }
+                  onChange: function (e) { editDraft.visibility = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; }
                 },
-                  el("option", { value: "private", selected: state.topicEditDraft.visibility === "private" }, "私人"),
-                  el("option", { value: "public", selected: state.topicEditDraft.visibility === "public" }, "公开")
+                  el("option", { value: "private", selected: editDraft.visibility === "private" }, "私人"),
+                  el("option", { value: "public", selected: editDraft.visibility === "public" }, "公开")
                 )
               )
             ),
-            Array.isArray(state.topicEditDraft.extraGroups) && state.topicEditDraft.extraGroups.length > 0
+            Array.isArray(editDraft.extraGroups) && editDraft.extraGroups.length > 0
               ? el("div", { className: "si-field" },
                   el("label", {}, "附加分组（保存时自动保留）"),
-                  el("div", { className: "si-row" }, state.topicEditDraft.extraGroups.map(function (eg) {
+                  el("div", { className: "si-row" }, editDraft.extraGroups.map(function (eg) {
                     return el("span", { className: "si-pill dim", style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
                       groupTitleOf(eg),
                       canWrite ? btn("×", function () {
-                        state.topicEditDraft.extraGroups = state.topicEditDraft.extraGroups.filter(function (x) { return x !== eg; });
+                        editDraft.extraGroups = editDraft.extraGroups.filter(function (x) { return x !== eg; });
+                        editDraft.dirty = true;
+                        editDraft.editSeq = (editDraft.editSeq || 0) + 1;
                         populateTopicsGrid();
                       }, "si-btn link", { title: "移除此附加分组", style: { padding: "0 2px" } }) : null
                     );
@@ -2262,87 +2632,120 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
               : null,
             el("div", { className: "si-field" },
               el("label", {}, "简介"),
-              el("input", { type: "text", value: state.topicEditDraft.summary, readOnly: !canWrite, onInput: function (e) { state.topicEditDraft.summary = e.target.value; } })
+              el("input", { type: "text", value: editDraft.summary, readOnly: !canWrite, onInput: function (e) { editDraft.summary = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; } })
             ),
             el("div", { className: "si-field" },
               el("label", {}, "正文"),
               el("textarea", {
                 className: "si-editor",
-                value: state.topicEditDraft.content,
+                value: editDraft.content,
                 readOnly: !canWrite,
-                onInput: function (e) { state.topicEditDraft.content = e.target.value; }
+                onInput: function (e) { editDraft.content = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; }
               })
             ),
             el("div", { className: "si-between" },
               el("div", { className: "si-row" },
                 btn("保存专题", function () {
-                  var targetLibId = guardOriginLibrary(state.topicEditOriginLib, snap, "专题编辑草稿");
-                  if (targetLibId === null) return;
-                  if (!hasValidStringRev(selected.revision)) {
-                    addToast("当前专题修订号未就绪，请先刷新数据后再保存。", "warn");
-                    return;
-                  }
-                  var d = state.topicEditDraft;
+                  var checked = guardScopedDraft(editDraft, snap, {
+                    label: "专题编辑草稿",
+                    checkRevision: true,
+                    targetRevision: selected.revision,
+                    revKind: "string"
+                  });
+                  if (!checked) return;
+                  var savedEditSeq = editDraft.editSeq || 0;
+                  var dTitle = editDraft.title;
+                  var dSummary = editDraft.summary;
+                  var dGroup = editDraft.group;
+                  var dExtras = Array.isArray(editDraft.extraGroups) ? editDraft.extraGroups.slice() : [];
+                  var dVisibility = editDraft.visibility;
+                  var dContent = editDraft.content;
                   runAction("正在保存专题…", async function () {
                     var finalGroups = [];
-                    if (d.group) finalGroups.push(d.group);
-                    var extras = Array.isArray(d.extraGroups) ? d.extraGroups : [];
-                    for (var ei = 0; ei < extras.length; ei++) {
-                      var eg = String(extras[ei] || "").trim();
+                    if (dGroup) finalGroups.push(dGroup);
+                    for (var ei = 0; ei < dExtras.length; ei++) {
+                      var eg = String(dExtras[ei] || "").trim();
                       if (eg && finalGroups.indexOf(eg) < 0) finalGroups.push(eg);
                     }
                     var payload = {
-                      scopeId: state.topicEditOriginScope || snap.scopeId,
+                      scopeId: checked.scopeId,
                       key: selected.key,
-                      title: d.title,
-                      summary: d.summary,
+                      title: dTitle,
+                      summary: dSummary,
                       group: finalGroups,
-                      visibility: d.visibility,
-                      content: d.content,
-                      expectedRevision: selected.revision
+                      visibility: dVisibility,
+                      content: dContent,
+                      expectedRevision: checked.baseRevision
                     };
-                    if (targetLibId) payload.expectedLibraryId = targetLibId;
+                    if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
                     var res = await rpc("saveTopic", payload);
-                    await applyMutateResult(res, "专题「" + d.title + "」已保存");
+                    if (editDraft.editSeq === savedEditSeq) {
+                      editDraft.dirty = false;
+                    } else if (res && res.snapshot && Array.isArray(res.snapshot.topics) && (!res.snapshot.libraryId || res.snapshot.libraryId === checked.libraryId) && (!res.snapshot.scopeId || res.snapshot.scopeId === checked.scopeId)) {
+                      var updatedT = res.snapshot.topics.find(function (x) { return String(x.key || x.id || "") === selected.key; });
+                      if (updatedT && hasValidStringRev(updatedT.revision)) {
+                        editDraft.baseRevision = updatedT.revision;
+                      }
+                    }
+                    await applyMutateResult(res, "专题「" + dTitle + "」已保存");
                   });
                 }, "si-btn primary", { disabled: !canWrite || !hasTopicRev }),
                 btn("还原", function () {
-                  state.topicEditOriginLib = snap.libraryId || "";
-                  state.topicEditOriginScope = snap.scopeId || "";
-                  state.topicEditDraft = {
-                    title: selected.title,
-                    summary: selected.summary,
-                    group: selected.group || "",
-                    extraGroups: Array.isArray(selected.groups) ? selected.groups.slice(1) : [],
-                    visibility: selected.visibility || "private",
-                    content: selected.content
-                  };
+                  editDraft.title = selected.title;
+                  editDraft.summary = selected.summary;
+                  editDraft.group = selected.group || "";
+                  editDraft.extraGroups = Array.isArray(selected.groups) ? selected.groups.slice(1) : [];
+                  editDraft.visibility = selected.visibility || "private";
+                  editDraft.content = selected.content;
+                  editDraft.baseRevision = selected.revision;
+                  editDraft.originLibraryId = snap.libraryId || "";
+                  editDraft.originScopeId = snap.scopeId || "";
+                  editDraft.dirty = false;
+                  editDraft.editSeq = (editDraft.editSeq || 0) + 1;
                   populateTopicsGrid();
                 }, "si-btn", { disabled: !canWrite })
               ),
               btn("归档此专题", function () {
-                var targetLibId = guardOriginLibrary(state.topicEditOriginLib, snap, "专题归档操作");
-                if (targetLibId === null) return;
-                if (!hasValidStringRev(selected.revision)) {
-                  addToast("当前专题修订号未就绪，请先刷新数据后再归档。", "warn");
-                  return;
-                }
-                var topicRev = selected.revision;
-                var topicScope = state.topicEditOriginScope || snap.scopeId;
+                var checked = guardScopedDraft(editDraft, snap, {
+                  label: "专题归档操作",
+                  checkRevision: true,
+                  targetRevision: selected.revision,
+                  revKind: "string"
+                });
+                if (!checked) return;
+                var topicRev = checked.baseRevision;
+                var topicScope = checked.scopeId;
+                var topicLib = checked.libraryId;
+                var topicKey = selected.key;
+                var topicTitle = selected.title;
                 state.modal = {
                   title: "确认归档专题",
-                  body: "确定将「" + selected.title + "」移入已归档吗？归档后不再占用常驻目录空间，随时可在「已归档」中恢复。",
+                  body: "确定将「" + topicTitle + "」移入已归档吗？归档后不再占用常驻目录空间，随时可在「已归档」中恢复。",
                   confirmLabel: "确认归档",
                   danger: true,
                   onConfirm: function () {
-                    var confirmLibId = guardOriginLibrary(targetLibId, state.snapshot, "专题归档操作");
+                    var curSnap = state.snapshot;
+                    var curTopic = curSnap && Array.isArray(curSnap.topics)
+                      ? curSnap.topics.find(function (x) { return x.key === topicKey; })
+                      : null;
+                    var confirmCheck = guardScopedDraft(
+                      { originLibraryId: topicLib, originScopeId: topicScope, baseRevision: topicRev },
+                      curSnap,
+                      {
+                        label: "专题归档操作",
+                        checkRevision: true,
+                        targetRevision: curTopic ? curTopic.revision : null,
+                        revKind: "string"
+                      }
+                    );
                     state.modal = null;
-                    if (confirmLibId === null) { render(); return; }
+                    if (!confirmCheck) { render(); return; }
                     runAction("正在归档专题…", async function () {
-                      var payload = { scopeId: topicScope, key: selected.key, archive: true, expectedRevision: topicRev };
-                      if (confirmLibId) payload.expectedLibraryId = confirmLibId;
+                      var payload = { scopeId: confirmCheck.scopeId, key: topicKey, archive: true, expectedRevision: confirmCheck.baseRevision };
+                      if (confirmCheck.libraryId) payload.expectedLibraryId = confirmCheck.libraryId;
                       var res = await rpc("archiveTopic", payload);
-                      await applyMutateResult(res, "已归档专题「" + selected.title + "」");
+                      editDraft.dirty = false;
+                      await applyMutateResult(res, "已归档专题「" + topicTitle + "」");
                     });
                   }
                 };
@@ -2364,20 +2767,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         el("div", { className: "si-row" },
           btn("新建分组", function () {
             state.showNewGroup = !state.showNewGroup;
-            state.showNewTopic = false;
-            if (state.showNewGroup) {
-              state.newGroupOriginLib = snap.libraryId || "";
-              state.newGroupOriginScope = snap.scopeId || "";
-            }
+            if (state.showNewGroup) state.showNewTopic = false;
             render();
           }, "si-btn sm", { disabled: !canWrite }),
           btn([icon("plus", 14), "新建专题"], function () {
             state.showNewTopic = !state.showNewTopic;
-            state.showNewGroup = false;
-            if (state.showNewTopic) {
-              state.newTopicOriginLib = snap.libraryId || "";
-              state.newTopicOriginScope = snap.scopeId || "";
-            }
+            if (state.showNewTopic) state.showNewGroup = false;
             render();
           }, "si-btn primary sm", { disabled: !canWrite })
         )
@@ -2388,45 +2783,41 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         el("div", { className: "si-row" },
           el("div", { className: "si-field", style: { flex: "1 1 160px" } },
             el("label", {}, "分组标识（英文或数字，如 project-notes）"),
-            el("input", { type: "text", value: state.newGroupForm.key, onInput: function (e) {
-              if (!state.newGroupOriginLib) { state.newGroupOriginLib = snap.libraryId || ""; state.newGroupOriginScope = snap.scopeId || ""; }
-              state.newGroupForm.key = e.target.value;
+            el("input", { type: "text", value: newGroupDraft.key, onInput: function (e) {
+              newGroupDraft.key = e.target.value;
             } })
           ),
           el("div", { className: "si-field", style: { flex: "1 1 180px" } },
             el("label", {}, "分组显示名称"),
-            el("input", { type: "text", value: state.newGroupForm.title, onInput: function (e) {
-              if (!state.newGroupOriginLib) { state.newGroupOriginLib = snap.libraryId || ""; state.newGroupOriginScope = snap.scopeId || ""; }
-              state.newGroupForm.title = e.target.value;
+            el("input", { type: "text", value: newGroupDraft.title, onInput: function (e) {
+              newGroupDraft.title = e.target.value;
             } })
           )
         ),
         el("div", { className: "si-field" },
           el("label", {}, "分组简介（可选）"),
-          el("input", { type: "text", value: state.newGroupForm.summary, onInput: function (e) {
-            if (!state.newGroupOriginLib) { state.newGroupOriginLib = snap.libraryId || ""; state.newGroupOriginScope = snap.scopeId || ""; }
-            state.newGroupForm.summary = e.target.value;
+          el("input", { type: "text", value: newGroupDraft.summary, onInput: function (e) {
+            newGroupDraft.summary = e.target.value;
           } })
         ),
         el("div", { className: "si-row" },
           btn("创建分组", function () {
-            var targetLibId = guardOriginLibrary(state.newGroupOriginLib, snap, "新建分组表单");
-            if (targetLibId === null) return;
-            var gk = String(state.newGroupForm.key || "").trim();
-            var gt = String(state.newGroupForm.title || "").trim();
+            var checked = guardScopedDraft(newGroupDraft, snap, { label: "新建分组表单" });
+            if (!checked) return;
+            var gk = String(newGroupDraft.key || "").trim();
+            var gt = String(newGroupDraft.title || "").trim();
+            var gs = String(newGroupDraft.summary || "");
             if (!gk || !gt) { addToast("请填写分组标识与名称", "warn"); return; }
             runAction("正在创建分组…", async function () {
-              var payload = { scopeId: state.newGroupOriginScope || snap.scopeId, key: gk, title: gt, summary: state.newGroupForm.summary || "" };
-              if (targetLibId) payload.expectedLibraryId = targetLibId;
+              var payload = { scopeId: checked.scopeId, key: gk, title: gt, summary: gs };
+              if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
               var res = await rpc("createGroup", payload);
+              resetScopeNewGroup(checked.libraryId, checked.scopeId);
               state.showNewGroup = false;
-              state.newGroupForm = { key: "", title: "", summary: "" };
-              state.newGroupOriginLib = "";
-              state.newGroupOriginScope = "";
               await applyMutateResult(res, "已创建分组「" + gt + "」");
             });
           }, "si-btn primary sm", { disabled: state.busy }),
-          btn("取消", function () { state.showNewGroup = false; state.newGroupOriginLib = ""; state.newGroupOriginScope = ""; render(); }, "si-btn sm")
+          btn("取消", function () { state.showNewGroup = false; render(); }, "si-btn sm")
         )
       ) : null,
       state.showNewTopic ? el("div", { className: "si-paper" },
@@ -2434,76 +2825,71 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         el("div", { className: "si-row" },
           el("div", { className: "si-field", style: { flex: "1 1 160px" } },
             el("label", {}, "专题标识（英文/数字/短横线）"),
-            el("input", { type: "text", value: state.newTopicForm.key, placeholder: "如 writing-style", onInput: function (e) {
-              if (!state.newTopicOriginLib) { state.newTopicOriginLib = snap.libraryId || ""; state.newTopicOriginScope = snap.scopeId || ""; }
-              state.newTopicForm.key = e.target.value;
+            el("input", { type: "text", value: newTopicDraft.key, placeholder: "如 writing-style", onInput: function (e) {
+              newTopicDraft.key = e.target.value;
             } })
           ),
           el("div", { className: "si-field", style: { flex: "1 1 180px" } },
             el("label", {}, "专题标题"),
-            el("input", { type: "text", value: state.newTopicForm.title, placeholder: "简洁清晰的标题", onInput: function (e) {
-              if (!state.newTopicOriginLib) { state.newTopicOriginLib = snap.libraryId || ""; state.newTopicOriginScope = snap.scopeId || ""; }
-              state.newTopicForm.title = e.target.value;
+            el("input", { type: "text", value: newTopicDraft.title, placeholder: "简洁清晰的标题", onInput: function (e) {
+              newTopicDraft.title = e.target.value;
             } })
           ),
           el("div", { className: "si-field", style: { flex: "1 1 150px" } },
             el("label", {}, "所属分组"),
             el("select", {
-              value: state.newTopicForm.group,
+              value: newTopicDraft.group,
               onChange: function (e) {
-                if (!state.newTopicOriginLib) { state.newTopicOriginLib = snap.libraryId || ""; state.newTopicOriginScope = snap.scopeId || ""; }
-                state.newTopicForm.group = e.target.value;
+                newTopicDraft.group = e.target.value;
               }
             },
-              el("option", { value: "", selected: !state.newTopicForm.group }, "独立专题（不分组）"),
+              el("option", { value: "", selected: !newTopicDraft.group }, "独立专题（不分组）"),
               snap.groups.map(function (g) {
-                return el("option", { value: g.key, selected: state.newTopicForm.group === g.key }, g.title);
+                return el("option", { value: g.key, selected: newTopicDraft.group === g.key }, g.title);
               })
             )
           )
         ),
         el("div", { className: "si-field" },
           el("label", {}, "一句话简介"),
-          el("input", { type: "text", value: state.newTopicForm.summary, placeholder: "帮助助手快速判断是否需要翻阅这篇专题", onInput: function (e) {
-            if (!state.newTopicOriginLib) { state.newTopicOriginLib = snap.libraryId || ""; state.newTopicOriginScope = snap.scopeId || ""; }
-            state.newTopicForm.summary = e.target.value;
+          el("input", { type: "text", value: newTopicDraft.summary, placeholder: "帮助助手快速判断是否需要翻阅这篇专题", onInput: function (e) {
+            newTopicDraft.summary = e.target.value;
           } })
         ),
         el("div", { className: "si-field" },
           el("label", {}, "专题正文"),
-          el("textarea", { rows: 6, value: state.newTopicForm.content, onInput: function (e) {
-            if (!state.newTopicOriginLib) { state.newTopicOriginLib = snap.libraryId || ""; state.newTopicOriginScope = snap.scopeId || ""; }
-            state.newTopicForm.content = e.target.value;
+          el("textarea", { rows: 6, value: newTopicDraft.content, onInput: function (e) {
+            newTopicDraft.content = e.target.value;
           } })
         ),
         el("div", { className: "si-row" },
           btn("保存新专题", function () {
-            var targetLibId = guardOriginLibrary(state.newTopicOriginLib, snap, "新建专题表单");
-            if (targetLibId === null) return;
-            var tk = String(state.newTopicForm.key || "").trim();
-            var tt = String(state.newTopicForm.title || "").trim();
-            var ts = String(state.newTopicForm.summary || "").trim();
+            var checked = guardScopedDraft(newTopicDraft, snap, { label: "新建专题表单" });
+            if (!checked) return;
+            var tk = String(newTopicDraft.key || "").trim();
+            var tt = String(newTopicDraft.title || "").trim();
+            var ts = String(newTopicDraft.summary || "").trim();
+            var tg = String(newTopicDraft.group || "");
+            var tc = String(newTopicDraft.content || "");
             if (!tk || !tt || !ts) { addToast("请填写专题标识、标题与简介", "warn"); return; }
             runAction("正在创建专题…", async function () {
               var payload = {
-                scopeId: state.newTopicOriginScope || snap.scopeId,
+                scopeId: checked.scopeId,
                 key: tk,
                 title: tt,
                 summary: ts,
-                group: state.newTopicForm.group ? [state.newTopicForm.group] : [],
-                content: state.newTopicForm.content || ""
+                group: tg ? [tg] : [],
+                content: tc
               };
-              if (targetLibId) payload.expectedLibraryId = targetLibId;
+              if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
               var res = await rpc("createTopic", payload);
+              resetScopeNewTopic(checked.libraryId, checked.scopeId);
               state.showNewTopic = false;
-              state.newTopicForm = { key: "", title: "", summary: "", group: "", content: "" };
-              state.newTopicOriginLib = "";
-              state.newTopicOriginScope = "";
               state.selectedTopicKey = tk;
               await applyMutateResult(res, "已创建专题「" + tt + "」");
             });
           }, "si-btn primary sm", { disabled: state.busy }),
-          btn("取消", function () { state.showNewTopic = false; state.newTopicOriginLib = ""; state.newTopicOriginScope = ""; render(); }, "si-btn sm")
+          btn("取消", function () { state.showNewTopic = false; render(); }, "si-btn sm")
         )
       ) : null,
       el("div", { className: "si-chips" },
@@ -2534,25 +2920,17 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
 
   function renderSparksView(snap) {
     var canWrite = canEditLibrary() && !state.busy;
+    var bucket = ensureScopeDrafts(snap.libraryId, snap.scopeId);
+    var newSparkDraft = bucket.newSpark;
     var sparks = snap.sparks;
     var clusters = snap.sparkClusters;
     var activeCluster = state.sparkClusterId ? clusters.find(function (c) { return c.id === state.sparkClusterId; }) : null;
     var visibleCards = activeCluster ? sparks.filter(function (s) { return s.cluster === activeCluster.id; }) : sparks;
     var selected = sparks.find(function (s) { return s.id === state.selectedSparkId; }) || visibleCards[0] || sparks[0] || null;
     if (selected && state.selectedSparkId !== selected.id) state.selectedSparkId = selected.id;
-    if (selected && state.sparkEditId !== selected.id) {
-      state.sparkEditId = selected.id;
-      state.sparkEditOriginLib = snap.libraryId || "";
-      state.sparkEditOriginScope = snap.scopeId || "";
-      state.sparkEditDraft = {
-        title: selected.title,
-        triggers: selected.triggers.join("、"),
-        entities: selected.entities.join("、"),
-        vitality: selected.vitality || "ephemeral",
-        content: selected.content
-      };
-    }
+    var editDraft = selected ? ensureSparkEditDraft(snap, selected) : null;
     var hasSparkRev = Boolean(selected && hasValidSparkRev(selected.revision));
+    var sparkStale = Boolean(editDraft && selected && editDraft.dirty && editDraft.baseRevision !== selected.revision);
 
     // Build SVG Graph
     var svgW = 640, svgH = 380;
@@ -2669,7 +3047,6 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                 return;
               }
               state.selectedSparkId = card.id;
-              state.sparkEditId = "";
               render();
             }
           },
@@ -2698,10 +3075,6 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
           activeCluster ? btn("‹ 返回簇总览", function () { state.sparkClusterId = ""; render(); }, "si-btn sm") : null,
           btn([icon("plus", 14), "新建闪回"], function () {
             state.showNewSpark = !state.showNewSpark;
-            if (state.showNewSpark) {
-              state.newSparkOriginLib = snap.libraryId || "";
-              state.newSparkOriginScope = snap.scopeId || "";
-            }
             render();
           }, "si-btn primary sm", { disabled: !canWrite })
         )
@@ -2722,16 +3095,20 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             onInput: function (e) { state.linkRelDraft = e.target.value; }
           }) : null,
           linkTargetCard ? btn("确认连线", function () {
-            var targetLibId = guardOriginLibrary(state.linkOriginLib, snap, "闪回连线操作");
-            if (targetLibId === null) return;
+            var checked = guardScopedDraft(
+              { originLibraryId: state.linkOriginLib, originScopeId: state.linkOriginScope },
+              snap,
+              { label: "闪回连线操作" }
+            );
+            if (!checked) return;
             runAction("正在建立连线…", async function () {
               var payload = {
-                scopeId: state.linkOriginScope || snap.scopeId,
+                scopeId: checked.scopeId,
                 sourceId: linkSourceCard.id,
                 targetId: linkTargetCard.id,
                 rel: String(state.linkRelDraft || "").trim() || "手动关联"
               };
-              if (targetLibId) payload.expectedLibraryId = targetLibId;
+              if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
               var res = await rpc("linkSpark", payload);
               state.linkPickMode = false;
               state.linkSourceId = "";
@@ -2757,54 +3134,53 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         el("div", { className: "si-row" },
           el("div", { className: "si-field", style: { flex: "2 1 200px" } },
             el("label", {}, "卡片标题"),
-            el("input", { type: "text", value: state.newSparkForm.title, placeholder: "例如：咖啡偏好", onInput: function (e) {
-              if (!state.newSparkOriginLib) { state.newSparkOriginLib = snap.libraryId || ""; state.newSparkOriginScope = snap.scopeId || ""; }
-              state.newSparkForm.title = e.target.value;
+            el("input", { type: "text", value: newSparkDraft.title, placeholder: "例如：咖啡偏好", onInput: function (e) {
+              newSparkDraft.title = e.target.value;
             } })
           ),
           el("div", { className: "si-field", style: { flex: "1 1 140px" } },
             el("label", {}, "生命力"),
             el("select", {
-              value: state.newSparkForm.vitality,
+              value: newSparkDraft.vitality,
               onChange: function (e) {
-                if (!state.newSparkOriginLib) { state.newSparkOriginLib = snap.libraryId || ""; state.newSparkOriginScope = snap.scopeId || ""; }
-                state.newSparkForm.vitality = e.target.value;
+                newSparkDraft.vitality = e.target.value;
               }
             },
-              el("option", { value: "ephemeral", selected: state.newSparkForm.vitality === "ephemeral" }, "普通（随使用衰减）"),
-              el("option", { value: "evergreen", selected: state.newSparkForm.vitality === "evergreen" }, "常青（长期保留）")
+              el("option", { value: "ephemeral", selected: newSparkDraft.vitality === "ephemeral" }, "普通（随使用衰减）"),
+              el("option", { value: "evergreen", selected: newSparkDraft.vitality === "evergreen" }, "常青（长期保留）")
             )
           )
         ),
         el("div", { className: "si-row" },
           el("div", { className: "si-field", style: { flex: "1 1 200px" } },
             el("label", {}, "触发词（用逗号或顿号分隔）"),
-            el("input", { type: "text", value: state.newSparkForm.triggers, placeholder: "例如：咖啡、手冲、拿铁", onInput: function (e) {
-              if (!state.newSparkOriginLib) { state.newSparkOriginLib = snap.libraryId || ""; state.newSparkOriginScope = snap.scopeId || ""; }
-              state.newSparkForm.triggers = e.target.value;
+            el("input", { type: "text", value: newSparkDraft.triggers, placeholder: "例如：咖啡、手冲、拿铁", onInput: function (e) {
+              newSparkDraft.triggers = e.target.value;
             } })
           ),
           el("div", { className: "si-field", style: { flex: "1 1 200px" } },
             el("label", {}, "关联实体 / 主题（可选，逗号或顿号分隔）"),
-            el("input", { type: "text", value: state.newSparkForm.entities, placeholder: "例如：日常偏好", onInput: function (e) {
-              if (!state.newSparkOriginLib) { state.newSparkOriginLib = snap.libraryId || ""; state.newSparkOriginScope = snap.scopeId || ""; }
-              state.newSparkForm.entities = e.target.value;
+            el("input", { type: "text", value: newSparkDraft.entities, placeholder: "例如：日常偏好", onInput: function (e) {
+              newSparkDraft.entities = e.target.value;
             } })
           )
         ),
         el("div", { className: "si-field" },
           el("label", {}, "闪回内容"),
-          el("textarea", { rows: 4, value: state.newSparkForm.content, placeholder: "简短记下触发时想让助手想起的细节…", onInput: function (e) {
-            if (!state.newSparkOriginLib) { state.newSparkOriginLib = snap.libraryId || ""; state.newSparkOriginScope = snap.scopeId || ""; }
-            state.newSparkForm.content = e.target.value;
+          el("textarea", { rows: 4, value: newSparkDraft.content, placeholder: "简短记下触发时想让助手想起的细节…", onInput: function (e) {
+            newSparkDraft.content = e.target.value;
           } })
         ),
         el("div", { className: "si-row" },
           btn("保存卡片", function () {
-            var targetLibId = guardOriginLibrary(state.newSparkOriginLib, snap, "新建闪回表单");
-            if (targetLibId === null) return;
-            var nf = state.newSparkForm;
-            if (!String(nf.title || "").trim() || !String(nf.content || "").trim()) {
+            var checked = guardScopedDraft(newSparkDraft, snap, { label: "新建闪回表单" });
+            if (!checked) return;
+            var sTitle = String(newSparkDraft.title || "").trim();
+            var sContent = String(newSparkDraft.content || "").trim();
+            var sTriggers = String(newSparkDraft.triggers || "");
+            var sEntities = String(newSparkDraft.entities || "");
+            var sVitality = newSparkDraft.vitality || "ephemeral";
+            if (!sTitle || !sContent) {
               addToast("请填写闪回标题与内容", "warn");
               return;
             }
@@ -2813,23 +3189,21 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             };
             runAction("正在保存闪回卡片…", async function () {
               var payload = {
-                scopeId: state.newSparkOriginScope || snap.scopeId,
-                title: nf.title.trim(),
-                content: nf.content.trim(),
-                triggers: splitWords(nf.triggers),
-                entities: splitWords(nf.entities),
-                vitality: nf.vitality
+                scopeId: checked.scopeId,
+                title: sTitle,
+                content: sContent,
+                triggers: splitWords(sTriggers),
+                entities: splitWords(sEntities),
+                vitality: sVitality
               };
-              if (targetLibId) payload.expectedLibraryId = targetLibId;
+              if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
               var res = await rpc("saveSpark", payload);
+              resetScopeNewSpark(checked.libraryId, checked.scopeId);
               state.showNewSpark = false;
-              state.newSparkForm = { title: "", triggers: "", entities: "", vitality: "ephemeral", content: "" };
-              state.newSparkOriginLib = "";
-              state.newSparkOriginScope = "";
-              await applyMutateResult(res, "已创建闪回卡片「" + nf.title.trim() + "」");
+              await applyMutateResult(res, "已创建闪回卡片「" + sTitle + "」");
             });
           }, "si-btn primary sm", { disabled: state.busy }),
-          btn("取消", function () { state.showNewSpark = false; state.newSparkOriginLib = ""; state.newSparkOriginScope = ""; render(); }, "si-btn sm")
+          btn("取消", function () { state.showNewSpark = false; render(); }, "si-btn sm")
         )
       ) : null,
       el("div", { className: "si-spark-grid" },
@@ -2856,7 +3230,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
             }))
           )
         ),
-        selected && state.sparkEditDraft
+        selected && editDraft
           ? el("div", { className: "si-paper" },
               el("div", { className: "si-between" },
                 el("h3", {}, "卡片详情"),
@@ -2871,58 +3245,89 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   render();
                 }, "si-btn sm", { disabled: !canWrite || sparks.length < 2 })
               ),
+              sparkStale ? el("div", { className: "si-banner warn" },
+                el("span", {}, "该闪回卡片已有更新版本，您当前的本地草稿基于旧版本；请先核对差异或点击「还原」载入最新内容后再保存。")
+              ) : null,
               el("div", { className: "si-field" },
                 el("label", {}, "标题"),
-                el("input", { type: "text", value: state.sparkEditDraft.title, readOnly: !canWrite, onInput: function (e) { state.sparkEditDraft.title = e.target.value; } })
+                el("input", { type: "text", value: editDraft.title, readOnly: !canWrite, onInput: function (e) { editDraft.title = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; } })
               ),
               el("div", { className: "si-field" },
                 el("label", {}, "触发词（顿号或逗号分隔）"),
-                el("input", { type: "text", value: state.sparkEditDraft.triggers, readOnly: !canWrite, onInput: function (e) { state.sparkEditDraft.triggers = e.target.value; } })
+                el("input", { type: "text", value: editDraft.triggers, readOnly: !canWrite, onInput: function (e) { editDraft.triggers = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; } })
               ),
               el("div", { className: "si-field" },
                 el("label", {}, "生命力"),
                 el("select", {
-                  value: state.sparkEditDraft.vitality,
+                  value: editDraft.vitality,
                   disabled: !canWrite,
-                  onChange: function (e) { state.sparkEditDraft.vitality = e.target.value; }
+                  onChange: function (e) { editDraft.vitality = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; }
                 },
-                  el("option", { value: "ephemeral", selected: state.sparkEditDraft.vitality !== "evergreen" }, "普通"),
-                  el("option", { value: "evergreen", selected: state.sparkEditDraft.vitality === "evergreen" }, "常青")
+                  el("option", { value: "ephemeral", selected: editDraft.vitality !== "evergreen" }, "普通"),
+                  el("option", { value: "evergreen", selected: editDraft.vitality === "evergreen" }, "常青")
                 )
               ),
               el("div", { className: "si-field" },
                 el("label", {}, "内容"),
-                el("textarea", { rows: 5, value: state.sparkEditDraft.content, readOnly: !canWrite, onInput: function (e) { state.sparkEditDraft.content = e.target.value; } })
+                el("textarea", { rows: 5, value: editDraft.content, readOnly: !canWrite, onInput: function (e) { editDraft.content = e.target.value; editDraft.dirty = true; editDraft.editSeq = (editDraft.editSeq || 0) + 1; } })
               ),
               el("div", { className: "si-row" },
                 btn("保存卡片修改", function () {
-                  var targetLibId = guardOriginLibrary(state.sparkEditOriginLib, snap, "闪回编辑草稿");
-                  if (targetLibId === null) return;
-                  if (!hasValidSparkRev(selected.revision)) {
-                    addToast("当前闪回卡片修订号未就绪，请刷新后再保存。", "warn");
-                    return;
-                  }
-                  var d = state.sparkEditDraft;
+                  var checked = guardScopedDraft(editDraft, snap, {
+                    label: "闪回编辑草稿",
+                    checkRevision: true,
+                    targetRevision: selected.revision,
+                    revKind: "spark"
+                  });
+                  if (!checked) return;
+                  var savedEditSeq = editDraft.editSeq || 0;
+                  var dTitle = editDraft.title;
+                  var dTriggers = editDraft.triggers;
+                  var dVitality = editDraft.vitality;
+                  var dContent = editDraft.content;
                   var splitWords = function (str) {
                     return String(str || "").split(/[,，、;；]+/).map(function (x) { return x.trim(); }).filter(Boolean);
                   };
                   runAction("正在保存闪回卡片…", async function () {
                     var payload = {
-                      scopeId: state.sparkEditOriginScope || snap.scopeId,
+                      scopeId: checked.scopeId,
                       id: selected.id,
-                      expectedRevision: selected.revision,
+                      expectedRevision: checked.baseRevision,
                       patch: {
-                        title: d.title,
-                        triggers: splitWords(d.triggers),
-                        vitality: d.vitality,
-                        content: d.content
+                        title: dTitle,
+                        triggers: splitWords(dTriggers),
+                        vitality: dVitality,
+                        content: dContent
                       }
                     };
-                    if (targetLibId) payload.expectedLibraryId = targetLibId;
+                    if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
                     var res = await rpc("updateSpark", payload);
-                    await applyMutateResult(res, "闪回卡片「" + d.title + "」已更新");
+                    if (editDraft.editSeq === savedEditSeq) {
+                      editDraft.dirty = false;
+                    } else if (res && res.snapshot && (!res.snapshot.libraryId || res.snapshot.libraryId === checked.libraryId) && (!res.snapshot.scopeId || res.snapshot.scopeId === checked.scopeId)) {
+                      var rawSp = res.snapshot.sparks;
+                      var spArr = Array.isArray(rawSp) ? rawSp : (rawSp && Array.isArray(rawSp.nodes) ? rawSp.nodes : []);
+                      var updatedSp = spArr.find(function (x) { return String(x.id || "") === selected.id; });
+                      if (updatedSp && hasValidSparkRev(updatedSp.revision)) {
+                        editDraft.baseRevision = updatedSp.revision;
+                      }
+                    }
+                    await applyMutateResult(res, "闪回卡片「" + dTitle + "」已更新");
                   });
-                }, "si-btn primary sm", { disabled: !canWrite || !hasSparkRev })
+                }, "si-btn primary sm", { disabled: !canWrite || !hasSparkRev }),
+                btn("还原", function () {
+                  editDraft.title = selected.title;
+                  editDraft.triggers = selected.triggers.join("、");
+                  editDraft.entities = selected.entities.join("、");
+                  editDraft.vitality = selected.vitality || "ephemeral";
+                  editDraft.content = selected.content;
+                  editDraft.baseRevision = selected.revision;
+                  editDraft.originLibraryId = snap.libraryId || "";
+                  editDraft.originScopeId = snap.scopeId || "";
+                  editDraft.dirty = false;
+                  editDraft.editSeq = (editDraft.editSeq || 0) + 1;
+                  render();
+                }, "si-btn sm", { disabled: !canWrite })
               ),
               el("div", { className: "si-field" },
                 el("label", {}, "已关联卡片（" + (selected.manualLinks.length + selected.autoLinks.length) + "）"),
@@ -2936,8 +3341,12 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                         return el("div", { className: "si-edge-row" },
                           el("span", {}, (targetCard ? targetCard.title : tid) + " · ", el("small", {}, rel)),
                           btn("断开连线", function () {
+                            var checked = guardScopedDraft(editDraft, snap, { label: "断开闪回连线操作" });
+                            if (!checked) return;
                             runAction("正在断开连线…", async function () {
-                              var res = await rpc("unlinkSpark", { scopeId: snap.scopeId, sourceId: selected.id, targetId: tid });
+                              var payload = { scopeId: checked.scopeId, sourceId: selected.id, targetId: tid };
+                              if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
+                              var res = await rpc("unlinkSpark", payload);
                               await applyMutateResult(res, "已断开连线");
                             });
                           }, "si-btn danger sm", { disabled: !canWrite })
@@ -2994,25 +3403,26 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
     }
     var canWrite = canEditLibrary() && !state.busy;
 
-    if (typeof state.conflictManualDrafts[cur.candidateId] !== "string") {
-      state.conflictManualDrafts[cur.candidateId] = cur.current || cur.proposed || "";
+    var conflictDraftKey = scopeBucketKey(snap.libraryId, cur.scopeId || snap.scopeId) + "::" + cur.candidateId;
+    if (typeof state.conflictManualDrafts[conflictDraftKey] !== "string") {
+      state.conflictManualDrafts[conflictDraftKey] = cur.current || cur.proposed || "";
     }
 
     var previewText = choice === "keep-current"
       ? cur.current
-      : (choice === "accept-proposed" ? cur.proposed : (choice === "reject-both" ? cur.rejectBothResult : state.conflictManualDrafts[cur.candidateId]));
+      : (choice === "accept-proposed" ? cur.proposed : (choice === "reject-both" ? cur.rejectBothResult : state.conflictManualDrafts[conflictDraftKey]));
 
     var mergeCol = choice === "manual-merge"
       ? el("div", { className: "si-diff-col diff-result editing-col" },
           el("div", { className: "si-diff-head" }, el("span", {}, "合并后预览（可编辑）"), el("small", {}, "将保存为以下内容")),
           el("textarea", {
             className: "si-diff-textarea",
-            value: state.conflictManualDrafts[cur.candidateId],
-            onInput: function (e) { state.conflictManualDrafts[cur.candidateId] = e.target.value; }
+            value: state.conflictManualDrafts[conflictDraftKey],
+            onInput: function (e) { state.conflictManualDrafts[conflictDraftKey] = e.target.value; }
           }),
           el("div", { className: "si-row", style: { padding: "6px 10px", borderTop: "1px solid var(--line)" } },
-            btn("填入目前内容", function () { state.conflictManualDrafts[cur.candidateId] = cur.current; render(); }, "si-btn sm"),
-            btn("追加另一端修改", function () { state.conflictManualDrafts[cur.candidateId] = (state.conflictManualDrafts[cur.candidateId] || "") + "\n" + cur.proposed; render(); }, "si-btn sm")
+            btn("填入目前内容", function () { state.conflictManualDrafts[conflictDraftKey] = cur.current; render(); }, "si-btn sm"),
+            btn("追加另一端修改", function () { state.conflictManualDrafts[conflictDraftKey] = (state.conflictManualDrafts[conflictDraftKey] || "") + "\n" + cur.proposed; render(); }, "si-btn sm")
           )
         )
       : el("div", { className: "si-diff-col diff-result preview-col" },
@@ -3085,7 +3495,8 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                 resolution: choice
               };
               if (cur.currentRev !== null && cur.currentRev !== undefined) payload.expectedRev = cur.currentRev;
-              if (choice === "manual-merge") payload.manualBody = state.conflictManualDrafts[cur.candidateId] || "";
+              if (snap.libraryId) payload.expectedLibraryId = snap.libraryId;
+              if (choice === "manual-merge") payload.manualBody = state.conflictManualDrafts[conflictDraftKey] || "";
               try {
                 var res = await rpc("resolveConflict", payload);
                 state.conflictChoice = "keep-current";
@@ -3294,13 +3705,15 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                 !isSparks
                   ? btn("恢复到活跃", function (e) {
                       e.stopPropagation();
-                      if (!hasValidStringRev(item.revision)) {
-                        addToast("当前专题修订号未就绪，请先刷新数据后再恢复。", "warn");
-                        return;
-                      }
+                      var checked = guardScopedDraft(
+                        { originLibraryId: snap.libraryId || "", originScopeId: snap.scopeId || "", baseRevision: item.revision },
+                        snap,
+                        { label: "专题恢复操作", checkRevision: true, targetRevision: item.revision, revKind: "string" }
+                      );
+                      if (!checked) return;
                       runAction("正在恢复专题…", async function () {
-                        var payload = { scopeId: snap.scopeId, key: item.key, archive: false, expectedRevision: item.revision };
-                        if (snap.libraryId) payload.expectedLibraryId = snap.libraryId;
+                        var payload = { scopeId: checked.scopeId, key: item.key, archive: false, expectedRevision: checked.baseRevision };
+                        if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
                         var res = await rpc("archiveTopic", payload);
                         await applyMutateResult(res, "已将「" + item.title + "」恢复到活跃专题");
                       });
@@ -3438,6 +3851,7 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
         sliceN.length === 0
           ? el("small", {}, "所有活跃闪回卡片都至少触发过一次，表现良好。")
           : el("div", { className: "si-stack" }, sliceN.map(function (item) {
+              var trigDraft = ensureDiagTrigDraft(snap, item.id);
               return el("div", { style: { borderTop: "1px solid var(--line)", paddingTop: "10px" } },
                 el("div", { className: "si-between" },
                   el("div", { className: "si-row" }, el("strong", {}, item.title), pill(item.tag, "gold")),
@@ -3447,18 +3861,17 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                   el("input", {
                     type: "text",
                     style: { flex: "1 1 200px" },
-                    value: state.diagTrigDrafts[item.id] || "",
+                    value: trigDraft.value || "",
                     disabled: !canWrite,
                     placeholder: "补充一两个平时会提到的触发词…",
                     onInput: function (e) {
-                      if (!state.diagTrigOriginLib) state.diagTrigOriginLib = snap.libraryId || "";
-                      state.diagTrigDrafts[item.id] = e.target.value;
+                      trigDraft.value = e.target.value;
                     }
                   }),
                   btn("补充触发词", function () {
-                    var targetLibId = guardOriginLibrary(state.diagTrigOriginLib, snap, "触发词补充草稿");
-                    if (targetLibId === null) return;
-                    var word = String(state.diagTrigDrafts[item.id] || "").trim();
+                    var checked = guardScopedDraft(trigDraft, snap, { label: "触发词补充草稿" });
+                    if (!checked) return;
+                    var word = String(trigDraft.value || "").trim();
                     if (!word) { addToast("请先输入触发词", "warn"); return; }
                     var existing = snap.sparks.find(function (sp) { return sp.id === item.id; });
                     if (!existing || !hasValidSparkRev(existing.revision)) {
@@ -3472,14 +3885,15 @@ html[data-theme="dark"],html[data-theme="dark"] body{background:#161210;color:#f
                     }
                     runAction("正在补充触发词…", async function () {
                       var payload = {
-                        scopeId: snap.scopeId,
+                        scopeId: checked.scopeId,
                         id: item.id,
                         expectedRevision: existing.revision,
                         patch: { triggers: triggers }
                       };
-                      if (targetLibId) payload.expectedLibraryId = targetLibId;
+                      if (checked.libraryId) payload.expectedLibraryId = checked.libraryId;
                       var res = await rpc("updateSpark", payload);
-                      state.diagTrigDrafts[item.id] = "";
+                      var doneBucket = ensureScopeDrafts(checked.libraryId, checked.scopeId);
+                      if (doneBucket.diagTrigDrafts[item.id]) doneBucket.diagTrigDrafts[item.id].value = "";
                       await applyMutateResult(res, "已为「" + item.title + "」补充触发词");
                     });
                   }, "si-btn primary sm", { disabled: !canWrite || !(function () { var ex = snap.sparks.find(function (sp) { return sp.id === item.id; }); return Boolean(ex && hasValidSparkRev(ex.revision)); })() })

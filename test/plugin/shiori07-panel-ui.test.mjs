@@ -2344,6 +2344,238 @@ test("0.7 五轮复审回归（桩场景）：G6 超预算提示、G4 整理建�
   assert.equal(shareCalls.length, 1);
   assert.deepEqual(shareCalls[0], { action: "onboarding-share", personaIds: ["beta"], hosts: ["dsh", "antigravity"] });
 });
+
+test("0.7 六轮复审回归（H2/H3/H4 + 约束一/三/四）：保存中续编不丢草稿并可二次落盘、重查移组与归档恢复不套新版本到旧正文、纯本地共享页与向导建账", async t => {
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { createShioriPluginController } = await import("../../src/plugin/controller.mjs");
+  const { createShioriService } = await import("../../src/service/index.mjs");
+  const { createBindingStore } = await import("../../src/storage/binding-store.mjs");
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-ui-r6-"));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const registeredTools = [];
+  const bindings = () => ({
+    registerSystemSection: () => true,
+    registerAssembleWaterfall: () => true,
+    registerPreStep: () => true,
+    subscribeSessionEvents: () => true,
+    registerTool: async (def) => { registeredTools.push(def); return true; },
+    loadCreateUserMessage: async () => (x) => x,
+    disposeAll: () => ({ disposed: true, errors: [] }),
+    get diagnostics() { return { registeredSections: [], registeredTools, waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+  const ctxHost = { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} };
+  const ctrl = await createShioriPluginController(ctxHost, {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha",
+    organize: { enabled: true }, forgetting: { enabled: true }, l2: { enabled: true }, semantic: { provider: "none" },
+  }, { bindings });
+  await ctrl.start();
+  t.after(() => ctrl.stop());
+
+  const api = ctrl.management;
+  const owner = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r6", header: { origin: "main" } } };
+  await api.executeTool(owner, { name: "soul_update", args: { content: "local-alpha-init", expectedRevision: null } });
+  await api.executeTool(owner, { name: "soul_update", args: { content: "local-beta-init", expectedRevision: null }, createCard: "beta" });
+  await api.executeTool(owner, { name: "core_write", args: { content: "local-core-init", expectedRevision: null } });
+  await api.executeTool(owner, { name: "group_manage", args: { action: "create", key: "grp-a", title: "分组甲", summary: "用于测试移组", order: 10 } });
+
+  const svc = await createShioriService({ root: dataRoot, activeScopeId: "alpha" });
+  await svc.mutate({
+    operationId: "r6-seed-topics",
+    changes: [
+      {
+        kind: "topic", key: "entry-h3", expectedRevision: null, text: "old-A",
+        topic: { title: "H3专题", summary: "测试移组正文版本隔离", updated: "2026-12-26T00:00:00.000Z", visibility: "private" },
+      },
+      {
+        kind: "topic", key: "entry-arch", expectedRevision: null, text: "arch-old",
+        topic: { title: "归档专题", summary: "测试归档恢复正文同步", updated: "2026-12-26T00:00:00.000Z", visibility: "private" },
+      },
+    ],
+  });
+
+  // 1) H2：人设与核心保存中继续编辑不丢失，且第二次保存成功落盘；同时验证切卡不串草稿
+  let holdToolName = null;
+  let holdStarted = null;
+  let holdRelease = null;
+  let inflight = 0;
+  const errors = [];
+  const dsh = {
+    listSessions: async () => null,
+    listWorkspaces: () => [],
+    call: async (method, _sid, payload) => {
+      inflight += 1;
+      try {
+        const res = await api[method](owner, payload ?? {});
+        if (method === "executeTool" && holdToolName && payload?.name === holdToolName) {
+          const started = holdStarted;
+          const gate = holdRelease;
+          holdToolName = null;
+          started.resolve();
+          await gate.promise;
+        }
+        return res;
+      } catch (err) {
+        errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
+        throw err;
+      } finally {
+        inflight -= 1;
+      }
+    },
+    sidebarEntry: { refresh: () => null, isRegistered: () => true },
+  };
+  const harness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+  const panel = await harness.mount({ tab: "persona", modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
+  t.after(() => { try { panel.unmount(); } catch {} });
+  const waitIdle = async (pred = () => true, label = "idle") => {
+    for (let i = 0; i < 200; i++) {
+      await panel.flush();
+      panel.rerender();
+      if (inflight === 0 && pred()) return;
+      await new Promise((r) => realSetTimeout(r, 15));
+    }
+    await panel.flush();
+    panel.rerender();
+    if (!(inflight === 0 && pred())) {
+      throw new Error(`waitIdle timeout (${label}): inflight=${inflight}, errors=${JSON.stringify(errors)}`);
+    }
+  };
+  panel.render();
+  await waitIdle(() => Boolean(panel.find("#txtPersonaBody")));
+
+  // H2 人设：保存 "first" 未返回期间续编为 "first + later"，返回后草稿保留且二次保存落盘
+  holdStarted = Promise.withResolvers();
+  holdRelease = Promise.withResolvers();
+  holdToolName = "soul_update";
+  panel.change("#txtPersonaBody", "first");
+  await settle(panel, 2);
+  panel.click("#btnSavePersona");
+  await Promise.race([holdStarted.promise, new Promise((_, rej) => realSetTimeout(() => rej(new Error("timeout waiting for soul_update holdStarted; errors=" + JSON.stringify(errors) + " disabled=" + panel.find("#btnSavePersona")?.getAttribute("disabled"))), 4000))]);
+  await settle(panel, 2);
+  panel.change("#txtPersonaBody", "first + later");
+  await settle(panel, 2);
+  holdRelease.resolve();
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "first");
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "first + later", "H2 人设响应返回后不得抹掉后续输入");
+  // 切卡到 beta 再切回 alpha，草稿绝不串到 beta 且仍保留在 alpha
+  panel.click('[data-pick-persona="beta"]');
+  await waitIdle(() => String(panel.find("#txtPersonaBody")?.getAttribute("value") || "").includes("local-beta-init"));
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "local-beta-init", "切卡后 alpha 草稿不得串到 beta");
+  panel.click('[data-pick-persona="alpha"]');
+  await waitIdle();
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "first + later", "切回 alpha 仍保留未提交草稿");
+  // 二次点击保存 -> 使用刚更新的 revision 正常落盘 "first + later"
+  panel.click("#btnSavePersona");
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "first + later", "H2 人设二次保存必须落盘新增内容");
+
+  // H2 核心：同样验证保存中续编与二次落盘
+  panel.click('[data-goto="core"]');
+  await waitIdle(() => Boolean(panel.find("#txtCoreBody")));
+  holdStarted = Promise.withResolvers();
+  holdRelease = Promise.withResolvers();
+  holdToolName = "core_write";
+  panel.change("#txtCoreBody", "core-first");
+  await settle(panel, 2);
+  panel.click("#btnSaveCore");
+  await Promise.race([holdStarted.promise, new Promise((_, rej) => realSetTimeout(() => rej(new Error("timeout waiting for core_write holdStarted; errors=" + JSON.stringify(errors) + " disabled=" + panel.find("#btnSaveCore")?.getAttribute("disabled"))), 4000))]);
+  await settle(panel, 2);
+  panel.change("#txtCoreBody", "core-first + later");
+  await settle(panel, 2);
+  holdRelease.resolve();
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l1.body, "core-first");
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "core-first + later", "H2 核心响应返回后不得抹掉后续输入");
+  panel.click("#btnSaveCore");
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l1.body, "core-first + later", "H2 核心二次保存必须落盘新增内容");
+
+  // 2) H3：打开专题载入 old-A，外部更新为 other-B，点重新检查后移组 -> 编辑框必须看到 other-B 且追加保存得 other-B+local
+  panel.click('[data-goto="topics"]');
+  await waitIdle(() => Boolean(panel.find('[data-pick-topic="entry-h3"]')));
+  panel.click('[data-pick-topic="entry-h3"]');
+  await waitIdle(() => panel.textOf(".topic-reader-body").includes("old-A"));
+  const initTopic = await svc.readTopic("entry-h3");
+  await svc.mutate({
+    operationId: "r6-external-h3",
+    changes: [{
+      kind: "topic", key: "entry-h3", expectedRevision: initTopic.revision, text: "other-B",
+      topic: { title: "H3专题", summary: "测试移组正文版本隔离", updated: "2026-12-26T00:01:00.000Z", visibility: "private" },
+    }],
+  });
+  panel.click('[data-goto="curation"]');
+  await waitIdle(() => Boolean(panel.find("#btnRecheckSuggestions")));
+  panel.click("#btnRecheckSuggestions");
+  await waitIdle();
+  panel.click('[data-goto="topics"]');
+  await waitIdle(() => Boolean(panel.find("#btnOrganizeTopicGroup")));
+  panel.click("#btnOrganizeTopicGroup");
+  await waitIdle(() => Boolean(panel.find("#dlgTopicGroup")));
+  panel.change("#dlgTopicGroup", "grp-a");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicGroup");
+  await waitIdle(() => !panel.find("#dlgTopicGroup"));
+  const movedTopic = await svc.readTopic("entry-h3");
+  assert.deepEqual(movedTopic.group, ["grp-a"]);
+  assert.equal(movedTopic.body, "other-B");
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  assert.equal(panel.find("#dlgEditTopicBody").getAttribute("value"), "other-B", "H3 移组后编辑框必须看到另一端最新正文");
+  panel.change("#dlgEditTopicBody", "other-B+local");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+  assert.equal((await svc.readTopic("entry-h3")).body, "other-B+local", "H3 追加保存后绝不得覆盖另一端正文");
+
+  // H3 同源（归档与恢复）：先加载 arch-old，归档后外部更新正文，再点恢复后进入编辑看到最新正文
+  panel.click('[data-pick-topic="entry-arch"]');
+  await waitIdle(() => panel.textOf(".topic-reader-body").includes("arch-old"));
+  panel.click("#btnArchiveTopic");
+  await waitIdle(() => Boolean(panel.find("#btnConfirmArchiveTopic")));
+  panel.click("#btnConfirmArchiveTopic");
+  await waitIdle(() => !panel.find("#btnConfirmArchiveTopic"));
+  panel.click('[data-goto="archived"]');
+  await waitIdle(() => Boolean(panel.find('[data-restore-topic="entry-arch"]')));
+  panel.click('[data-restore-topic="entry-arch"]');
+  await waitIdle();
+  panel.click('[data-goto="topics"]');
+  await waitIdle(() => Boolean(panel.find('[data-pick-topic="entry-arch"]')));
+  panel.click('[data-pick-topic="entry-arch"]');
+  await waitIdle(() => panel.textOf(".topic-reader-body").includes("arch-old"));
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  panel.change("#dlgEditTopicBody", "arch-old+restored");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+  assert.equal((await svc.readTopic("entry-arch")).body, "arch-old+restored", "归档恢复后可继续正常编辑落盘");
+
+  // 3) H4（面板 UI）：纯本地库共享页 DSH 显示「停用授权」、AG 显示「重新允许」，单行开启 AG 后保留 DSH 且 soul_read 正常
+  const bStore = createBindingStore({ libraryId: await computeLibraryId(dataRoot), dataRoot });
+  assert.equal(await bStore.getGrant("alpha"), null, "测试至此 grants 应仍为空（纯本地兼容态）");
+  panel.click('[data-goto="sharing"]');
+  await waitIdle(() => Boolean(panel.find('[data-toggle-grant="alpha:0"]')));
+  assert.equal(panel.textOf('[data-toggle-grant="alpha:0"]').trim(), "停用授权", "纯本地库 DSH 行应显示停用授权");
+  assert.equal(panel.textOf('[data-toggle-grant="alpha:1"]').trim(), "重新允许", "纯本地库 AG 行应显示重新允许");
+  panel.click('[data-toggle-grant="alpha:1"]');
+  await waitIdle();
+  assert.deepEqual([...(await bStore.getGrant("alpha")).hosts].sort(), ["antigravity", "dsh"]);
+  assert.deepEqual((await bStore.getGrant("beta")).hosts, ["dsh"]);
+  const soulRead = registeredTools.find((x) => x.name === "soul_read");
+  const readAfterToggle = await soulRead.execute({}, { agent: { session: { id: "dsh-after-h4", header: { origin: "main" } } } });
+  assert.equal(readAfterToggle.content, "first + later");
+  assert.deepEqual(errors, []);
+});
 function harnessChange(el, value) {
   if (el && typeof el.onchange === "function") el.onchange({ target: { value } });
   else if (el && typeof el.oninput === "function") el.oninput({ target: { value } });

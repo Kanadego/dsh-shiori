@@ -10466,6 +10466,8 @@ window.__ModuleLoader__.load({
           graphActiveCluster: null, graphZoom: 1, selectedSparkId: "", linkPickMode: false, linkSourceId: null, linkPickedTargetId: null, linkRelDraft: "", lastLinkUndo: null,
           selectedConflictId: "", conflictPreviewChoice: "keep-current", simulateStaleRace: false, staleBannerText: "",
           curationFilter: "全部",
+          personaDraftId: null, personaDraft: undefined, personaDraftSeq: 0,
+          coreDraftPersonaId: null, coreDraft: undefined, coreDraftSeq: 0,
           searchQuery: ""
         }
       };
@@ -10658,6 +10660,16 @@ window.__ModuleLoader__.load({
       S._sharingReady = true;
       var list = Array.isArray(value) ? value : (Array.isArray(value.personas) ? value.personas : null);
       if (list) {
+        var sawExplicitField = false;
+        var anyExplicitGrant = false;
+        list.forEach(function (item) {
+          if (item && typeof item.explicitGrant === "boolean") {
+            sawExplicitField = true;
+            if (item.explicitGrant) anyExplicitGrant = true;
+          }
+        });
+        if (sawExplicitField) S._hasExplicitGrants = anyExplicitGrant;
+        else if (typeof value.authGen === "number") S._hasExplicitGrants = value.authGen > 0;
         var existingById = {};
         (Array.isArray(S.personas) ? S.personas : []).forEach(function (item) { existingById[String(item.id)] = item; });
         list.forEach(function (item) {
@@ -10714,20 +10726,40 @@ window.__ModuleLoader__.load({
         } else if (d[k] !== undefined && typeof d[k] !== "object") S.diag[k] = d[k];
       });
     }
-    function v07AdoptRealReview(Ss, view) {
+    function v07AdoptRealReview(Ss, view, opts) {
       var dir = view && view.directory && typeof view.directory === "object" ? view.directory : {};
+      var editingTopicId = opts && typeof opts.editingTopicId === "string" ? opts.editingTopicId : null;
+      var skipSet = {};
+      if (opts && Array.isArray(opts.skipInvalidateKeys)) {
+        opts.skipInvalidateKeys.forEach(function (k) { skipSet[String(k)] = true; });
+      }
       if (Array.isArray(dir.topics)) {
         dir.topics.forEach(function (dt) {
           var key = String((dt && (dt.key || dt.id)) || "");
           if (!key) return;
           var existing = Ss.topics.find(function (x) { return x.id === key; });
           if (existing) {
+            var nextUpdated = typeof dt.updated === "string" ? dt.updated : (typeof dt.updatedAt === "string" ? dt.updatedAt : "");
+            var metaChanged = false;
+            if (nextUpdated && existing.updated && existing.updated !== "刚刚" && existing.updated !== nextUpdated) metaChanged = true;
+            if (typeof dt.title === "string" && dt.title !== existing.title) metaChanged = true;
+            if (typeof dt.summary === "string" && dt.summary !== existing.summary) metaChanged = true;
+            if ((dt.visibility === "public" || dt.visibility === "private") && dt.visibility !== existing.visibility) metaChanged = true;
+            if (typeof dt.archived === "boolean" && dt.archived !== !!existing.archived) metaChanged = true;
             if (dt.visibility === "public" || dt.visibility === "private") existing.visibility = dt.visibility;
             if (typeof dt.title === "string") existing.title = dt.title;
             if (typeof dt.summary === "string") existing.summary = dt.summary;
+            if (nextUpdated) existing.updated = nextUpdated;
+            if (typeof dt.archived === "boolean") existing.archived = dt.archived;
             if (Array.isArray(dt.group)) {
               existing.group = dt.group[0] || null;
               existing._rawGroup = dt.group.slice();
+            }
+            if (metaChanged && !skipSet[key] && editingTopicId !== key && existing._detailState === "loaded") {
+              existing._detailState = "unloaded";
+              existing._detailLoaded = false;
+              existing.body = null;
+              existing._version = null;
             }
           }
         });
@@ -10764,6 +10796,15 @@ window.__ModuleLoader__.load({
       }
       function openDialog(kind, data) { dialogRef.current = { kind: kind, data: data || {} }; paint(); }
       function closeDialog() { dialogRef.current = null; paint(); }
+      function closeDialogIf(expectedDlg) {
+        if (expectedDlg && dialogRef.current === expectedDlg) dialogRef.current = null;
+        paint();
+      }
+      function currentEditingTopicId() {
+        var cur = dialogRef.current;
+        if (cur && cur.kind === "editTopic" && cur.data && typeof cur.data.id === "string") return cur.data.id;
+        return null;
+      }
 
       async function rpc(method, payload) {
         if (!dsh || typeof dsh.call !== "function") {
@@ -11468,18 +11509,46 @@ window.__ModuleLoader__.load({
         } catch (err) { /* ignore */ }
       }
 
-      function v07ReceiptTopicRevision(receipt, topicKey) {
+      function v07ReceiptTopicChange(receipt, topicKey) {
         var changes = (receipt && receipt.result && Array.isArray(receipt.result.changes))
           ? receipt.result.changes
           : (receipt && Array.isArray(receipt.changes) ? receipt.changes : null);
         if (!changes) return null;
         for (var i = 0; i < changes.length; i++) {
           var ch = changes[i];
-          if (ch && ch.kind === "topic" && String(ch.key) === String(topicKey) && typeof ch.afterRevision === "string" && ch.afterRevision.length > 0) {
-            return ch.afterRevision;
+          if (ch && ch.kind === "topic" && String(ch.key) === String(topicKey)) {
+            return {
+              beforeRevision: typeof ch.beforeRevision === "string" && ch.beforeRevision.length > 0 ? ch.beforeRevision : null,
+              afterRevision: typeof ch.afterRevision === "string" && ch.afterRevision.length > 0 ? ch.afterRevision : null
+            };
           }
         }
         return null;
+      }
+
+      async function v07ApplyMetadataReceipt(topicObj, receipt) {
+        if (!topicObj) return;
+        var change = v07ReceiptTopicChange(receipt, topicObj.id);
+        var hasLocal = topicObj._detailState === "loaded" && typeof topicObj._version === "string" && topicObj._version.length > 0;
+        if (hasLocal && change && typeof change.beforeRevision === "string" && change.beforeRevision === topicObj._version && typeof change.afterRevision === "string") {
+          topicObj._version = change.afterRevision;
+          return;
+        }
+        if (p && p.v07Context) {
+          if (change && typeof change.afterRevision === "string" && (change.beforeRevision === null || change.beforeRevision === topicObj._version)) {
+            topicObj._version = change.afterRevision;
+          }
+          return;
+        }
+        topicObj._detailState = "unloaded";
+        topicObj._detailLoaded = false;
+        topicObj.body = null;
+        topicObj._version = null;
+        try {
+          await v07SyncTopicFromServer(topicObj);
+        } catch (syncErr) {
+          /* 保持 unloaded 失效态，绝不给旧正文套新版本 */
+        }
       }
 
       async function v07SyncTopicFromServer(topicObj) {
@@ -11681,7 +11750,7 @@ window.__ModuleLoader__.load({
                 return btn([
                   h("span", { className: "si-initial" }, item.initial || String(item.name || "?").slice(0, 1).toUpperCase()),
                   h("div", { style: { flex: 1, minWidth: 0 } }, h("div", null, item.name), small(marks.join(" · ")))
-                ], function () { ui.previewPersona = item.id; S.previewPersona = item.id; ui.personaDraftId = null; ui.personaDraft = undefined; paint(); loadPersonaCard(item); }, "si-deck-btn" + (item.id === persona.id ? " selected" : ""), { "data-pick-persona": item.id, key: item.id });
+                ], function () { if (item.id !== ui.previewPersona) { ui.previewPersona = item.id; S.previewPersona = item.id; } paint(); loadPersonaCard(item); }, "si-deck-btn" + (item.id === persona.id ? " selected" : ""), { "data-pick-persona": item.id, key: item.id });
               })),
               small("选卡只预览，人设、核心和闪回会一起切换。保存修改会写入选中的卡。", { style: { marginTop: "4px", lineHeight: 1.6, display: "block" } })
             ),
@@ -11718,11 +11787,11 @@ window.__ModuleLoader__.load({
                         btn("重试加载", function () { loadPersonaCard(persona, { force: true }); }, "si-btn sm", { id: "btnRetryLoadPersona" })
                       )
                       : h("div", { className: "si-banner" }, h("span", null, "正在加载人设正文…"))) : null,
-                    h("textarea", { id: "txtPersonaBody", className: "si-editor-persona", rows: 16, value: draftPersona, readOnly: !canEdit, onChange: function (e) { if (!canEdit) return; ui.personaDraftId = persona.id; ui.personaDraft = e && e.target ? e.target.value : ""; paint(); } }, draftPersona),
+                    h("textarea", { id: "txtPersonaBody", className: "si-editor-persona", rows: 16, value: draftPersona, readOnly: !canEdit, onChange: function (e) { if (!canEdit) return; ui.personaDraftId = persona.id; ui.personaDraft = e && e.target ? e.target.value : ""; ui.personaDraftSeq = (Number(ui.personaDraftSeq) || 0) + 1; paint(); } }, draftPersona),
                     h("div", { className: "si-between" },
                       h("div", { className: "si-row" },
                         btn("保存修改", function () { savePersonaDraft(persona); }, "si-btn primary", { id: "btnSavePersona", disabled: !canEdit }),
-                        btn("还原", function () { if (!canEdit) return; ui.personaDraftId = null; ui.personaDraft = undefined; ui.personaDraft = String(persona.body || ""); ui.personaDraftId = persona.id; paint(); toast("已还原为已保存的人设正文"); }, "si-btn", { id: "btnRestorePersona", disabled: !canEdit })
+                        btn("还原", function () { if (!canEdit) return; ui.personaDraftId = persona.id; ui.personaDraft = String(persona.body || ""); ui.personaDraftSeq = (Number(ui.personaDraftSeq) || 0) + 1; paint(); toast("已还原为已保存的人设正文"); }, "si-btn", { id: "btnRestorePersona", disabled: !canEdit })
                       ),
                       small(cardReady ? (Number(draftPersona.length).toLocaleString() + " / " + Number(S.settings.personaCap).toLocaleString() + " 字符") : "等待加载完成")
                     )
@@ -11764,7 +11833,10 @@ window.__ModuleLoader__.load({
           toast("人设正文尚未加载完成，无法保存", "warn");
           return;
         }
-        var txt = ui.personaDraftId === persona.id && typeof ui.personaDraft === "string" ? ui.personaDraft : String(persona.body || "");
+        var submittedId = persona.id;
+        var hadDraft = ui.personaDraftId === submittedId && typeof ui.personaDraft === "string";
+        var submittedSeq = hadDraft ? (Number(ui.personaDraftSeq) || 0) : 0;
+        var txt = hadDraft ? ui.personaDraft : String(persona.body || "");
         var args = { content: txt, expectedRevision: persona.revision !== undefined ? persona.revision : null };
         var extra = {};
         if (persona.id !== S.scope) {
@@ -11779,13 +11851,24 @@ window.__ModuleLoader__.load({
           await refreshConflictsAfterUncommitted(persona, true, resVal);
           return;
         }
+        var clearDraftIfUnchanged = function () {
+          if (hadDraft && ui.personaDraftId === submittedId && (Number(ui.personaDraftSeq) || 0) === submittedSeq) {
+            ui.personaDraftId = null;
+            ui.personaDraft = undefined;
+            return true;
+          }
+          return false;
+        };
+        var hasNewerDraft = function () {
+          return ui.personaDraftId === submittedId && (!hadDraft || (Number(ui.personaDraftSeq) || 0) !== submittedSeq);
+        };
         var writeRev = v07WriteReceiptRevision(resVal);
         if (writeRev !== null) {
           persona.body = txt;
           persona.revision = writeRev;
-          ui.personaDraftId = null; ui.personaDraft = undefined;
+          clearDraftIfUnchanged();
           S.history.unshift({ id: "rpc-p-" + Date.now(), time: "刚刚", host: hm.badge, kind: "人设卡修改", target: "人设卡 · " + persona.name, detail: "在管理面板更新了人设正文", status: "已生效", canUndo: false, undone: false });
-          toast("人设卡「" + persona.name + "」已保存");
+          toast(hasNewerDraft() ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
           return;
         }
         if (!(p && p.v07Context)) {
@@ -11795,17 +11878,21 @@ window.__ModuleLoader__.load({
               var remoteChanged = refView.l0.text !== txt;
               persona.body = refView.l0.text;
               persona.revision = refView.l0.revision;
-              ui.personaDraftId = null; ui.personaDraft = undefined;
+              clearDraftIfUnchanged();
               S.history.unshift({ id: "rpc-p-" + Date.now(), time: "刚刚", host: hm.badge, kind: "人设卡修改", target: "人设卡 · " + persona.name, detail: "在管理面板更新了人设正文", status: "已生效", canUndo: false, undone: false });
-              toast(remoteChanged ? "已保存，但另一端在此期间更新了人设卡，已为你刷新为最新版本" : "人设卡「" + persona.name + "」已保存", remoteChanged ? "warn" : "ok");
+              if (remoteChanged) {
+                toast(hasNewerDraft() ? "已保存，另一端在此期间更新了人设卡；你的后续草稿已保留" : "已保存，但另一端在此期间更新了人设卡，已为你刷新为最新版本", "warn");
+              } else {
+                toast(hasNewerDraft() ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
+              }
               return;
             }
           } catch (refErr) { /* 读回失败时不强行篡改版本号 */ }
         }
         persona.body = txt;
-        ui.personaDraftId = null; ui.personaDraft = undefined;
+        clearDraftIfUnchanged();
         S.history.unshift({ id: "rpc-p-" + Date.now(), time: "刚刚", host: hm.badge, kind: "人设卡修改", target: "人设卡 · " + persona.name, detail: "在管理面板更新了人设正文", status: "已生效", canUndo: false, undone: false });
-        toast("人设卡「" + persona.name + "」已保存");
+        toast(hasNewerDraft() ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
       }
 
       function renderCorePage() {
@@ -11833,7 +11920,7 @@ window.__ModuleLoader__.load({
                     btn("重试加载", function () { loadPersonaCard(persona, { force: true }); }, "si-btn sm", { id: "btnRetryLoadCore" })
                   )
                   : h("div", { className: "si-banner" }, h("span", null, "正在加载核心记忆正文…"))) : null,
-                h("textarea", { id: "txtCoreBody", className: "si-editor-core", rows: 20, value: draftCore, readOnly: !canEditCore, onChange: function (e) { if (!canEditCore) return; ui.coreDraftPersonaId = persona.id; ui.coreDraft = e && e.target ? e.target.value : ""; paint(); } }, draftCore),
+                h("textarea", { id: "txtCoreBody", className: "si-editor-core", rows: 20, value: draftCore, readOnly: !canEditCore, onChange: function (e) { if (!canEditCore) return; ui.coreDraftPersonaId = persona.id; ui.coreDraft = e && e.target ? e.target.value : ""; ui.coreDraftSeq = (Number(ui.coreDraftSeq) || 0) + 1; paint(); } }, draftCore),
                 h("div", { className: "si-between" },
                   btn("保存修改", function () { saveCoreDraft(persona); }, "si-btn primary", { id: "btnSaveCore", disabled: !canEditCore }),
                   small(cardReady ? ("正文 " + String(draftCore).length + " 字符") : "等待加载完成")
@@ -11852,7 +11939,10 @@ window.__ModuleLoader__.load({
           toast("核心记忆尚未加载完成，无法保存", "warn");
           return;
         }
-        var txt = ui.coreDraftPersonaId === persona.id && typeof ui.coreDraft === "string" ? ui.coreDraft : String(persona.coreBody || "");
+        var submittedId = persona.id;
+        var hadDraft = ui.coreDraftPersonaId === submittedId && typeof ui.coreDraft === "string";
+        var submittedSeq = hadDraft ? (Number(ui.coreDraftSeq) || 0) : 0;
+        var txt = hadDraft ? ui.coreDraft : String(persona.coreBody || "");
         var args = { content: txt, expectedRevision: persona.coreRevision !== undefined ? persona.coreRevision : null };
         var extra = {};
         if (persona.id !== S.scope) {
@@ -11867,13 +11957,24 @@ window.__ModuleLoader__.load({
           await refreshConflictsAfterUncommitted(persona, false, resVal);
           return;
         }
+        var clearDraftIfUnchanged = function () {
+          if (hadDraft && ui.coreDraftPersonaId === submittedId && (Number(ui.coreDraftSeq) || 0) === submittedSeq) {
+            ui.coreDraftPersonaId = null;
+            ui.coreDraft = undefined;
+            return true;
+          }
+          return false;
+        };
+        var hasNewerDraft = function () {
+          return ui.coreDraftPersonaId === submittedId && (!hadDraft || (Number(ui.coreDraftSeq) || 0) !== submittedSeq);
+        };
         var writeRev = v07WriteReceiptRevision(resVal);
         if (writeRev !== null) {
           persona.coreBody = txt;
           persona.coreRevision = writeRev;
-          ui.coreDraftPersonaId = null; ui.coreDraft = undefined;
+          clearDraftIfUnchanged();
           S.history.unshift({ id: "rpc-c-" + Date.now(), time: "刚刚", host: hm.badge, kind: "核心记忆修改", target: persona.name + " · 核心记忆", detail: "在管理面板更新了核心记忆正文", status: "已生效", canUndo: false, undone: false });
-          toast("核心记忆已保存");
+          toast(hasNewerDraft() ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
           return;
         }
         if (!(p && p.v07Context)) {
@@ -11884,17 +11985,21 @@ window.__ModuleLoader__.load({
               var remoteChanged = readBody !== txt;
               persona.coreBody = readBody;
               persona.coreRevision = refView.l1.revision;
-              ui.coreDraftPersonaId = null; ui.coreDraft = undefined;
+              clearDraftIfUnchanged();
               S.history.unshift({ id: "rpc-c-" + Date.now(), time: "刚刚", host: hm.badge, kind: "核心记忆修改", target: persona.name + " · 核心记忆", detail: "在管理面板更新了核心记忆正文", status: "已生效", canUndo: false, undone: false });
-              toast(remoteChanged ? "已保存，但另一端在此期间更新了核心记忆，已为你刷新为最新版本" : "核心记忆已保存", remoteChanged ? "warn" : "ok");
+              if (remoteChanged) {
+                toast(hasNewerDraft() ? "已保存，另一端在此期间更新了核心记忆；你的后续草稿已保留" : "已保存，但另一端在此期间更新了核心记忆，已为你刷新为最新版本", "warn");
+              } else {
+                toast(hasNewerDraft() ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
+              }
               return;
             }
           } catch (refErr) { /* 读回失败时不强行篡改版本号 */ }
         }
         persona.coreBody = txt;
-        ui.coreDraftPersonaId = null; ui.coreDraft = undefined;
+        clearDraftIfUnchanged();
         S.history.unshift({ id: "rpc-c-" + Date.now(), time: "刚刚", host: hm.badge, kind: "核心记忆修改", target: persona.name + " · 核心记忆", detail: "在管理面板更新了核心记忆正文", status: "已生效", canUndo: false, undone: false });
-        toast("核心记忆已保存");
+        toast(hasNewerDraft() ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
       }
 
       function openEditTopicDialog(selected) {
@@ -12683,18 +12788,19 @@ window.__ModuleLoader__.load({
         var cards = S.personas.filter(function (x) { return x.id !== "global"; });
         var initialShared = {};
         var draftShared = {};
-        var hasExistingGrants = false;
+        var hasExistingGrants = S._hasExplicitGrants !== undefined ? !!S._hasExplicitGrants : false;
         cards.forEach(function (item) {
           var on = !!item.sharedToAg;
           initialShared[item.id] = on;
           draftShared[item.id] = on;
-          if (Array.isArray(item.grants) && item.grants.length > 0) hasExistingGrants = true;
+          if (S._hasExplicitGrants === undefined && Array.isArray(item.grants) && item.grants.length > 0) hasExistingGrants = true;
         });
         openDialog("wizard", { initialShared: initialShared, draftShared: draftShared, hasExistingGrants: hasExistingGrants });
       }
 
       async function saveWizard(d) {
         if (!canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var cards = S.personas.filter(function (x) { return x.id !== "global"; });
         var hasDraft = Boolean(d && d.draftShared && typeof d.draftShared === "object");
         var initialShared = (d && d.initialShared && typeof d.initialShared === "object") ? d.initialShared : {};
@@ -12712,7 +12818,7 @@ window.__ModuleLoader__.load({
         });
         if (newlyShared.length === 0 && newlyUnshared.length === 0) {
           if (hasExistingGrants) {
-            closeDialog();
+            closeDialogIf(submittedDlg);
             toast("共享设置未变化");
             return;
           }
@@ -12756,7 +12862,7 @@ window.__ModuleLoader__.load({
             }
           });
         }
-        closeDialog();
+        closeDialogIf(submittedDlg);
         toast("已保存共享选择：勾选的人设卡会共享给 Antigravity 使用");
       }
 
@@ -12822,9 +12928,14 @@ window.__ModuleLoader__.load({
         var payload = { operationId: newOpId(), planId: plan.planId, planDigest: plan.planDigest, confirmed: true };
         if (fields.action === "edit-topic") payload.content = content;
         var receipt = await rpc("executePlan", payload);
+        var skipKeys = [];
+        if (fields && typeof fields.topicKey === "string" && fields.topicKey) skipKeys.push(fields.topicKey);
+        if (fields && Array.isArray(fields.topicKeys)) {
+          fields.topicKeys.forEach(function (k) { if (typeof k === "string" && k) skipKeys.push(k); });
+        }
         try {
           var freshView = await rpc("getMemoryView", { includeDirectory: true, review: S._reviewMode || "all", archivedSparks: false });
-          v07AdoptRealReview(S, freshView);
+          v07AdoptRealReview(S, freshView, { editingTopicId: currentEditingTopicId(), skipInvalidateKeys: skipKeys });
         } catch (refreshError) { /* 刷新签名失败不掩盖已成功提交 */ }
         return receipt;
       }
@@ -12832,7 +12943,7 @@ window.__ModuleLoader__.load({
         if (restricted() || !canAdmin()) return;
         try {
           var view = await rpc("getMemoryView", { includeDirectory: true, review: S._reviewMode || "all", archivedSparks: true });
-          v07AdoptRealReview(S, view);
+          v07AdoptRealReview(S, view, { editingTopicId: currentEditingTopicId() });
           ui.curationRecheck = false;
           paint();
           toast("已重新检查最近记录");
@@ -12945,11 +13056,7 @@ window.__ModuleLoader__.load({
         try { receipt = await commitPlan(fields, null); }
         catch (error) { toast("恢复专题失败：" + v07Error(error), "err"); return; }
         t.archived = false;
-        var nextVer = v07ReceiptTopicRevision(receipt, t.id);
-        if (nextVer !== null) t._version = nextVer;
-        else if (!(p && p.v07Context) && t._detailState === "loaded") {
-          try { await v07SyncTopicFromServer(t); } catch (syncErr) { /* ignore */ }
-        }
+        await v07ApplyMetadataReceipt(t, receipt);
         ui.expandedArchivedTopicId = null;
         paint();
         toast("已把「" + t.title + "」恢复到活跃专题");
@@ -13339,8 +13446,9 @@ window.__ModuleLoader__.load({
       }
 
       async function confirmSwitchPersona(dlg) {
+        var submittedDlg = dialogRef.current;
         var target = getPersona(dlg.data.targetId);
-        if (!hm.canSwitchSessionCard || !canAdmin()) { closeDialog(); toast("Antigravity 已有对话不支持中途换卡，请在 DSH 端操作", "warn"); return; }
+        if (!hm.canSwitchSessionCard || !canAdmin()) { closeDialogIf(submittedDlg); toast("Antigravity 已有对话不支持中途换卡，请在 DSH 端操作", "warn"); return; }
         var sess = currentSessionObj();
         var snap = readConfig();
         if (!snap) { toast("设置暂时不可读，请稍后再试", "err"); return; }
@@ -13351,12 +13459,13 @@ window.__ModuleLoader__.load({
         try { await mutateConfig([{ op: "set", path: ["sessionPersonas"], value: next }]); }
         catch (error) { toast("切换会话人设失败：" + v07Error(error), "err"); return; }
         sess.boundPersona = target.id;
-        closeDialog();
+        closeDialogIf(submittedDlg);
         toast("已将该对话切换为「" + target.name + "」，下一轮对话生效");
       }
 
       async function saveDefaultsDialog(d, ws, scopeTarget) {
         if (!canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var choice = String(d.choice || "");
         var snap = readConfig();
         if (!snap) { toast("设置暂时不可读，请稍后再试", "err"); return; }
@@ -13380,17 +13489,18 @@ window.__ModuleLoader__.load({
         }
         if (scopeTarget === "all") {
           S.globalFallbackPersona = choice || "global";
-          closeDialog();
+          closeDialogIf(submittedDlg);
           toast("已保存所有工作区的后备默认卡：" + personaName(S.globalFallbackPersona));
         } else {
           ws.defaultPersona = choice || "";
-          closeDialog();
+          closeDialogIf(submittedDlg);
           toast("已保存工作区「" + (ws.label || ws.path) + "」的默认人设");
         }
       }
 
       async function createPersonaFromDialog(d) {
         if (!canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var name = String(d.name || "").trim();
         if (!name) { toast("请填写人设卡名称", "warn"); return; }
         var body = String(d.body || "");
@@ -13403,9 +13513,8 @@ window.__ModuleLoader__.load({
         S.personas.push(v07NormalizePersona({ id: id, name: name, body: body, revision: newRev, coreRevision: null, _loaded: true, sharedToAg: false, grants: [] }));
         ui.previewPersona = id;
         S.previewPersona = id;
-        ui.personaDraftId = null; ui.personaDraft = undefined;
         await refreshPersonaCardRefs();
-        closeDialog();
+        closeDialogIf(submittedDlg);
         toast("已新建人设卡「" + name + "」");
       }
 
@@ -13425,6 +13534,7 @@ window.__ModuleLoader__.load({
 
       async function createGroupFromDialog(d) {
         if (!canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var name = String(d.name || "").trim();
         if (!name) { toast("请填写分组名称", "warn"); return; }
         var summary = String(d.summary || ("收纳与「" + name + "」相关的专题")).replace(/[\r\n]+/g, " ").trim();
@@ -13442,12 +13552,13 @@ window.__ModuleLoader__.load({
         var resVal = v07Unwrap(res) || {};
         var id = String((resVal.group && resVal.group.key) || resVal.key || key);
         S.topicGroups.push({ id: id, name: name, summary: summary, order: order });
-        closeDialog();
+        closeDialogIf(submittedDlg);
         toast("已新建分组「" + name + "」");
       }
 
       async function createTopicFromDialog(d) {
         if (!canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var title = String(d.title || "").trim();
         if (!title) { toast("请填写专题标题", "warn"); return; }
         var summary = String(d.summary || "").trim();
@@ -13457,30 +13568,26 @@ window.__ModuleLoader__.load({
         var createReceipt;
         try { createReceipt = await commitPlan(fields, body); }
         catch (error) { toast("新建专题失败：" + v07Error(error), "err"); return; }
-        var finalVer = v07ReceiptTopicRevision(createReceipt, id);
-        var assignedGroup = null;
-        var needServerSync = false;
+        var createChange = v07ReceiptTopicChange(createReceipt, id);
+        var nt = v07NormalizeTopic({ id: id, title: title, summary: summary, body: body, group: null, visibility: "private", updated: "刚刚", _detailState: "loaded", _detailError: "" });
+        nt._version = createChange ? createChange.afterRevision : null;
+        nt._rawGroup = [];
+        nt._detailLoaded = true;
         if (d.group) {
           try {
             var moveReceipt = await commitPlan({ action: "move", topicKeys: [id], groupKey: d.group }, null);
-            assignedGroup = d.group;
-            var moveVer = v07ReceiptTopicRevision(moveReceipt, id);
-            if (moveVer !== null) finalVer = moveVer;
-            else needServerSync = true;
+            nt.group = d.group;
+            nt._rawGroup = [d.group];
+            await v07ApplyMetadataReceipt(nt, moveReceipt);
           } catch (moveErr) {
             toast("专题已创建，但移入分组失败：" + v07Error(moveErr), "warn");
           }
-        }
-        var nt = v07NormalizeTopic({ id: id, title: title, summary: summary, body: body, group: assignedGroup, visibility: "private", updated: "刚刚", _detailState: "loaded", _detailError: "" });
-        nt._version = finalVer;
-        nt._rawGroup = assignedGroup ? [assignedGroup] : [];
-        nt._detailLoaded = true;
-        if (needServerSync && !(p && p.v07Context)) {
+        } else if (nt._version === null && !(p && p.v07Context)) {
           try { await v07SyncTopicFromServer(nt); } catch (syncErr) { /* 保留本地创建副本 */ }
         }
         S.topics.push(nt);
         ui.selectedGroup = "all"; ui.selectedTopicId = id; ui.topicExpanded = false;
-        closeDialog();
+        closeDialogIf(submittedDlg);
         toast("已新建专题「" + title + "」");
       }
 
@@ -13490,6 +13597,7 @@ window.__ModuleLoader__.load({
           toast("专题正文尚未加载完成，无法保存", "warn");
           return;
         }
+        var submittedDlg = dialogRef.current;
         var body = d && typeof d.value === "string" ? d.value : (typeof et.body === "string" ? et.body : "");
         var expectedVersion = (d && d.expectedVersion !== undefined)
           ? d.expectedVersion
@@ -13499,47 +13607,52 @@ window.__ModuleLoader__.load({
         try { editReceipt = await commitPlan(fields, body); }
         catch (error) { toast("保存专题正文失败：" + v07Error(error), "err"); return; }
         if (editReceipt && editReceipt.noChange === true) {
-          closeDialog();
+          var unchangedDraft = !(submittedDlg && dialogRef.current === submittedDlg && d && typeof d.value === "string" && d.value !== body);
+          if (unchangedDraft) closeDialogIf(submittedDlg);
           toast("内容未变化，无需保存");
           return;
         }
-        et.body = body; et.chars = body.length; et.updated = "刚刚";
-        var nextVer = v07ReceiptTopicRevision(editReceipt, et.id);
-        if (nextVer !== null) {
-          et._version = nextVer;
+        et.body = body; et.chars = body.length;
+        if (!et.updated) et.updated = "刚刚";
+        var editChange = v07ReceiptTopicChange(editReceipt, et.id);
+        if (editChange && editChange.afterRevision !== null) {
+          et._version = editChange.afterRevision;
         } else if (!(p && p.v07Context)) {
           try { await v07SyncTopicFromServer(et); } catch (syncErr) { /* ignore */ }
         }
-        closeDialog();
+        if (submittedDlg && dialogRef.current === submittedDlg && d && typeof d.value === "string" && d.value !== body) {
+          d.expectedVersion = et._version !== undefined ? et._version : null;
+          paint();
+          toast("已保存专题「" + et.title + "」的正文，后续新增内容已保留在编辑框");
+          return;
+        }
+        closeDialogIf(submittedDlg);
         toast("已保存专题「" + et.title + "」的正文");
       }
 
       async function saveOrganizeTopic(ot, gid) {
         if (!ot || !canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var fields = { action: gid ? "move" : "remove-all", topicKeys: [ot.id] };
         if (gid) fields.groupKey = gid;
         var receipt;
         try { receipt = await commitPlan(fields, null); }
         catch (error) { toast("整理分组失败：" + v07Error(error), "err"); return; }
         if (receipt && receipt.noChange === true) {
-          closeDialog();
+          closeDialogIf(submittedDlg);
           toast("分组未变化，无需保存");
           return;
         }
         ot.group = gid || null;
         ot._rawGroup = gid ? [gid] : [];
-        var nextVer = v07ReceiptTopicRevision(receipt, ot.id);
-        if (nextVer !== null) {
-          ot._version = nextVer;
-        } else if (!(p && p.v07Context) && ot._detailState === "loaded") {
-          try { await v07SyncTopicFromServer(ot); } catch (syncErr) { /* ignore */ }
-        }
-        closeDialog();
+        await v07ApplyMetadataReceipt(ot, receipt);
+        closeDialogIf(submittedDlg);
         toast("「" + ot.title + "」已调整为：" + groupNameOf(ot.group));
       }
 
       async function confirmArchiveTopic(at) {
         if (!at || !canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var fields = { kind: "archive-topic", topicKey: at.id, archive: true };
         if (S._directoryBinding) fields.expectedBinding = S._directoryBinding;
         if (at._version !== undefined && at._version !== null) fields.expectedVersion = at._version;
@@ -13547,14 +13660,14 @@ window.__ModuleLoader__.load({
         try { receipt = await commitPlan(fields, null); }
         catch (error) { toast("归档专题失败：" + v07Error(error), "err"); return; }
         at.archived = true;
-        var nextVer = v07ReceiptTopicRevision(receipt, at.id);
-        if (nextVer !== null) at._version = nextVer;
-        closeDialog();
+        await v07ApplyMetadataReceipt(at, receipt);
+        closeDialogIf(submittedDlg);
         toast("已归档「" + at.title + "」，随时可在「已归档」恢复");
       }
 
       async function confirmMoveSuggestion(sg, picked) {
         if (!sg || !canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         var keys = picked.map(function (it) { return it.key; });
         if (!keys.length) return;
         var fields = { action: "move", topicKeys: keys, groupKey: sg.targetGroupId };
@@ -13562,7 +13675,7 @@ window.__ModuleLoader__.load({
         try { receipt = await commitPlan(fields, null); }
         catch (error) { toast("移入分组失败：" + v07Error(error), "err"); return; }
         if (receipt && receipt.noChange === true) {
-          closeDialog();
+          closeDialogIf(submittedDlg);
           toast("所选专题未变化，无需移动");
           return;
         }
@@ -13571,20 +13684,17 @@ window.__ModuleLoader__.load({
           if (tp) {
             tp.group = sg.targetGroupId;
             tp._rawGroup = [sg.targetGroupId];
-            var nextVer = v07ReceiptTopicRevision(receipt, tp.id);
-            if (nextVer !== null) tp._version = nextVer;
-            else if (!(p && p.v07Context) && tp._detailState === "loaded") {
-              try { await v07SyncTopicFromServer(tp); } catch (syncErr) { /* ignore */ }
-            }
+            await v07ApplyMetadataReceipt(tp, receipt);
           }
         }
         sg.status = "applied";
-        closeDialog();
+        closeDialogIf(submittedDlg);
         toast("已将 " + picked.length + " 篇专题移入「" + (sg.targetGroupName || groupNameOf(sg.targetGroupId)) + "」");
       }
 
-      async function saveSummaryEdit(sg2, topic, val) {
+      async function saveSummaryEdit(sg2, topic, val, dlgData) {
         if (!sg2 || !topic || !canAdmin() || restricted()) return;
+        var submittedDlg = dialogRef.current;
         if (topic._detailState !== "loaded" && !(p && p.v07Context)) {
           await loadTopicDetail(topic, { force: topic._detailState === "error" });
         }
@@ -13597,19 +13707,25 @@ window.__ModuleLoader__.load({
         try { receipt = await commitPlan(fields, topic.body); }
         catch (error) { toast("保存简介失败：" + v07Error(error), "err"); return; }
         if (receipt && receipt.noChange === true) {
-          closeDialog();
+          var unchangedSum = !(submittedDlg && dialogRef.current === submittedDlg && dlgData && String(dlgData.value || "").trim() !== val);
+          if (unchangedSum) closeDialogIf(submittedDlg);
           toast("内容未变化，无需保存");
           return;
         }
         topic.summary = val;
-        var nextVer = v07ReceiptTopicRevision(receipt, topic.id);
-        if (nextVer !== null) {
-          topic._version = nextVer;
+        var sumChange = v07ReceiptTopicChange(receipt, topic.id);
+        if (sumChange && sumChange.afterRevision !== null) {
+          topic._version = sumChange.afterRevision;
         } else if (!(p && p.v07Context)) {
           try { await v07SyncTopicFromServer(topic); } catch (syncErr) { /* ignore */ }
         }
         sg2.status = "applied";
-        closeDialog();
+        if (submittedDlg && dialogRef.current === submittedDlg && dlgData && String(dlgData.value || "").trim() !== val) {
+          paint();
+          toast("已更新「" + topic.title + "」的简介，后续新增内容已保留在编辑框");
+          return;
+        }
+        closeDialogIf(submittedDlg);
         toast("已更新「" + topic.title + "」的简介");
       }
 
@@ -13838,7 +13954,7 @@ window.__ModuleLoader__.load({
                 btn("保存简介", function () {
                   var val = String(d.value || "").trim();
                   if (!val) { toast("简介不能为空", "warn"); return; }
-                  saveSummaryEdit(sg2, topic, val);
+                  saveSummaryEdit(sg2, topic, val, d);
                 }, "si-btn primary", { id: "dlgSaveSummary", disabled: sumLoading || Boolean(sumError) })
               )
             ]

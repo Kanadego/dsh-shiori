@@ -1160,6 +1160,7 @@ export function createPanelV07Service(options = {}) {
       throw friendlyStoreError(error);
     }
     const grantMap = grants && typeof grants === "object" ? grants : {};
+    const hasExplicitGrants = Object.keys(grantMap).length > 0;
     const defaultDshPersonas = (defaultsDsh?.workspaces ?? []).map((w) => w?.personaId).filter(Boolean);
     const defaultAntiPersonas = (defaultsAnti?.workspaces ?? []).map((w) => w?.personaId).filter(Boolean);
     const ids = await listKnownPersonaIds([
@@ -1182,13 +1183,22 @@ export function createPanelV07Service(options = {}) {
       return (defaults?.workspaces ?? []).some((w) => w?.canonicalPath === workspaceCanonical && w?.personaId === personaId);
     };
     const personas = ids.map((personaId) => {
-      const grant = grantMap[personaId] ?? { granted: false, epoch: 0, hosts: null, workspaces: null, revokedWorkspaces: [], updatedAt: null, updatedBy: null };
+      const explicitGrant = Object.prototype.hasOwnProperty.call(grantMap, personaId) ? grantMap[personaId] : null;
+      const grant = explicitGrant ?? { granted: false, epoch: 0, hosts: null, workspaces: null, revokedWorkspaces: [], updatedAt: null, updatedBy: null };
+      const localDshCompat = !hasExplicitGrants && personaId !== "global";
+      const dshDesc = localDshCompat
+        ? { granted: true, hostAllowed: true, workspaceAllowed: true, status: "已共享", reason: null }
+        : describeForHost(grant, "dsh");
+      const agDesc = localDshCompat
+        ? { granted: false, hostAllowed: false, workspaceAllowed: false, status: "未共享", reason: "not-granted" }
+        : describeForHost(grant, "antigravity");
       return {
         personaId,
         name: personaId,
-        granted: grant.granted === true,
-        dsh: describeForHost(grant, "dsh"),
-        antigravity: describeForHost(grant, "antigravity"),
+        granted: localDshCompat ? true : grant.granted === true,
+        explicitGrant: Boolean(explicitGrant),
+        dsh: dshDesc,
+        antigravity: agDesc,
         isGlobalFallback: {
           dsh: defaultsDsh?.globalDefault === personaId,
           antigravity: defaultsAnti?.globalDefault === personaId,
@@ -1246,7 +1256,8 @@ export function createPanelV07Service(options = {}) {
         if (wasEmpty) {
           const localIds = await listKnownPersonaIds([]);
           for (const localId of localIds) {
-            if (targetSet.has(localId)) continue;
+            if (localId === "global") continue;
+            if (targetSet.has(localId) && requestedHosts.includes("dsh")) continue;
             await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
           }
         }
@@ -1271,7 +1282,7 @@ export function createPanelV07Service(options = {}) {
         if (wasEmpty) {
           const localIds = await listKnownPersonaIds([]);
           for (const localId of localIds) {
-            if (localId === payload.personaId) continue;
+            if (localId === "global") continue;
             await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
           }
         }

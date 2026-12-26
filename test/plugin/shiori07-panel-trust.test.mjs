@@ -2050,3 +2050,123 @@ test("0.7 五轮复审回归（G7）：目录与专题详情端到端透传 visi
     await ctrl.stop();
   }
 });
+
+test("0.7 六轮复审回归（H4）：纯本地库共享概览真实权限投影、首次单行开 AG 保留 DSH、首次单行关 DSH 保兄弟卡且已显式关 DSH 不复活", async (t) => {
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const ownerCtx = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r6-h4", header: { origin: "main" } } };
+
+  // 场景 1：纯本地库（grants 为空）-> 概览投影 DSH 已共享 / AG 未共享；首次单行开 AG 保留原卡及兄弟卡的 DSH 权限
+  const roots1 = await mkdtemp(path.join(tmpdir(), "shiori07-r6-h4-a-"));
+  t.after(async () => rm(roots1, RM_OPTS));
+  const dataRoot1 = path.join(roots1, "data");
+  const stateRoot1 = path.join(roots1, "state");
+  await mkdir(dataRoot1, { recursive: true });
+  await mkdir(stateRoot1, { recursive: true });
+
+  const tools1 = [];
+  const bindings1 = () => ({
+    registerSystemSection() { return true; },
+    registerAssembleWaterfall() { return true; },
+    registerPreStep() { return true; },
+    subscribeSessionEvents() { return true; },
+    async registerTool(def) { tools1.push(def); return true; },
+    async loadCreateUserMessage() { return (x) => x; },
+    disposeAll() { return { disposed: true, errors: [] }; },
+    get diagnostics() { return { registeredSections: [], registeredTools: tools1, waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+
+  const ctrl1 = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot: dataRoot1, stateRoot: stateRoot1,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: bindings1 });
+  await ctrl1.start();
+  try {
+    await ctrl1.management.executeTool(ownerCtx, {
+      name: "soul_update", args: { content: "alpha-local-body", expectedRevision: null },
+    });
+    await mkdir(path.join(dataRoot1, "persona"), { recursive: true });
+    await writeFile(path.join(dataRoot1, "persona", "beta.md"), "beta-local-body", "utf8");
+
+    const bStore1 = createBindingStore({ libraryId: await computeLibraryId(dataRoot1), dataRoot: dataRoot1 });
+    assert.equal(await bStore1.getGrant("alpha"), null);
+    assert.equal(await bStore1.getGrant("beta"), null);
+
+    const overview0 = await ctrl1.management.getSharingOverview(ownerCtx, {});
+    assert.equal(overview0.authGen, 0);
+    const alpha0 = overview0.personas.find((x) => x.personaId === "alpha");
+    const beta0 = overview0.personas.find((x) => x.personaId === "beta");
+    assert.ok(alpha0 && beta0);
+    assert.equal(alpha0.explicitGrant, false);
+    assert.equal(alpha0.dsh.granted, true, "纯本地库 DSH 应投影为已共享");
+    assert.equal(alpha0.dsh.status, "已共享");
+    assert.equal(alpha0.antigravity.granted, false, "纯本地库 AG 应投影为未共享");
+    assert.equal(alpha0.antigravity.status, "未共享");
+    assert.equal(beta0.dsh.granted, true);
+    assert.equal(beta0.antigravity.granted, false);
+
+    // 首次单行开启 alpha 的 AG -> alpha 应同时拥有 dsh 和 antigravity，beta 保留 dsh
+    const toggled = await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"],
+    });
+    assert.equal(toggled.ok, true);
+    const alphaGrant = await bStore1.getGrant("alpha");
+    const betaGrant = await bStore1.getGrant("beta");
+    assert.deepEqual([...alphaGrant.hosts].sort(), ["antigravity", "dsh"]);
+    assert.deepEqual(betaGrant.hosts, ["dsh"]);
+
+    const soulRead = tools1.find((x) => x.name === "soul_read");
+    const readRes = await soulRead.execute({}, { agent: { session: { id: "fresh-dsh", header: { origin: "main" } } } });
+    assert.equal(readRes.content, "alpha-local-body", "首次单行开 AG 后新 DSH 会话仍可读原卡");
+
+    // 守住 F3b：显式撤销 alpha 的 DSH 后，再次 toggle-grant 开 AG 或重跑向导不得复活 DSH
+    await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["dsh"],
+    });
+    assert.deepEqual((await bStore1.getGrant("alpha")).hosts, ["antigravity"]);
+    await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"],
+    });
+    assert.deepEqual((await bStore1.getGrant("alpha")).hosts, ["antigravity"], "已显式关 DSH 后不得因 toggle-grant 复活");
+    await ctrl1.management.updateSharingAccess(ownerCtx, {
+      action: "onboarding-share", personaIds: ["alpha"], hosts: ["dsh", "antigravity"],
+    });
+    assert.deepEqual((await bStore1.getGrant("alpha")).hosts, ["antigravity"], "已显式关 DSH 后不得因向导复活");
+  } finally {
+    await ctrl1.stop();
+  }
+
+  // 场景 2：纯本地库首次单行关闭 alpha 的 DSH -> 仅关闭 alpha，兄弟卡 beta 仍保留 DSH
+  const roots2 = await mkdtemp(path.join(tmpdir(), "shiori07-r6-h4-b-"));
+  t.after(async () => rm(roots2, RM_OPTS));
+  const dataRoot2 = path.join(roots2, "data");
+  const stateRoot2 = path.join(roots2, "state");
+  await mkdir(dataRoot2, { recursive: true });
+  await mkdir(stateRoot2, { recursive: true });
+
+  const ctrl2 = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot: dataRoot2, stateRoot: stateRoot2,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await ctrl2.start();
+  try {
+    await mkdir(path.join(dataRoot2, "persona"), { recursive: true });
+    await writeFile(path.join(dataRoot2, "persona", "alpha.md"), "alpha-2", "utf8");
+    await writeFile(path.join(dataRoot2, "persona", "beta.md"), "beta-2", "utf8");
+    const bStore2 = createBindingStore({ libraryId: await computeLibraryId(dataRoot2), dataRoot: dataRoot2 });
+    await ctrl2.management.updateSharingAccess(ownerCtx, {
+      action: "toggle-grant", personaId: "alpha", granted: false, hosts: ["dsh"],
+    });
+    const a2 = await bStore2.getGrant("alpha");
+    const b2 = await bStore2.getGrant("beta");
+    assert.equal(a2.granted, false);
+    assert.deepEqual(a2.hosts, []);
+    assert.equal(b2.granted, true);
+    assert.deepEqual(b2.hosts, ["dsh"], "关闭单卡 DSH 时兄弟本地卡必须保留 DSH 权限");
+  } finally {
+    await ctrl2.stop();
+  }
+});

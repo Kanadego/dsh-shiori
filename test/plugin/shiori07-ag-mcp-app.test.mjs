@@ -916,10 +916,15 @@ test("panel.html CSP 约束、脚本文法与启动回执/多分组静态断言"
   assert.match(html, /not-scored/);
   assert.match(html, /err\.code === "LIBRARY_CHANGED"/);
   assert.match(html, /guardOriginLibrary/);
-  assert.match(html, /newTopicOriginLib/);
-  assert.match(html, /newGroupOriginLib/);
+  assert.match(html, /guardScopedDraft/);
+  assert.match(html, /scopeBucketKey/);
+  assert.match(html, /ensureScopeDrafts/);
+  assert.match(html, /scopedDrafts/);
+  assert.match(html, /personaDrafts/);
+  assert.match(html, /originScopeId/);
+  assert.match(html, /baseRevision/);
+  assert.match(html, /syncDraftsWithSnapshot/);
   assert.match(html, /newPersonaOriginLib/);
-  assert.match(html, /newSparkOriginLib/);
   assert.match(html, /host:\s*hostName/);
   assert.match(html, /hasValidSparkRev/);
 });
@@ -1571,5 +1576,297 @@ test("0.7 五轮复审回归（G1/G2/G3）：缺失修订号拒写、单宿主�
     for (const sc of ["topic", "group", "persona", "spark"]) {
       await runCrossLibScenario(sc);
     }
+  }
+});
+
+test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单双顺序防串卡 + 往返切回恢复原草稿", async (t) => {
+  const chrome = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+  if (!(await exists(chrome))) {
+    t.skip("未检测到本机 Chrome，跳过真实浏览器回归");
+    return;
+  }
+
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-round6-h1-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const dataRoot = path.join(base, "lib");
+  const env = {
+    PLUGIN_DATA: path.join(base, "pd"),
+    SHIORI_AG_CONFIG: path.join(base, "ag.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "state"),
+  };
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const backend = createAppBackend({ env });
+  const init = await backend.handleAction("initLibrary", {
+    dataRoot,
+    defaultPersona: "alpha",
+    writeMode: "controlled",
+  });
+  const libraryId = init.snapshot.libraryId;
+  await backend.handleAction("createPersona", {
+    personaId: "beta",
+    content: "# beta\n",
+    expectedLibraryId: libraryId,
+  });
+
+  const snapAlpha = await backend.handleAction("getSnapshot", { scopeId: "alpha" });
+  const snapBeta = await backend.handleAction("getSnapshot", { scopeId: "beta" });
+  const html = await readFile(path.join(AG_DIR, "panel.html"), "utf8");
+
+  async function runSwitchScenario(kind, hide) {
+    const pageFile = path.join(base, `h1-${kind}-${hide ? "hide" : "open"}.html`);
+    function host(a, b, hideFlag, scKind, panelHtml) {
+      const frame = document.querySelector("iframe");
+      const out = document.querySelector("pre");
+      const log = [];
+      function record(ev) { log.push(ev); out.textContent = JSON.stringify(log); }
+      let reads = 0;
+      window.addEventListener("message", (ev) => {
+        const { id, method, params } = ev.data || {};
+        if (!id) return;
+        if (method === "tools/call") {
+          const q = params.arguments;
+          record(q);
+          if (q.action !== "getSnapshot") return;
+          reads += 1;
+        }
+        frame.contentWindow.postMessage({
+          jsonrpc: "2.0",
+          id,
+          result: method === "ui/initialize" ? {} : { structuredContent: reads === 1 ? a : b },
+        }, "*");
+        if (method !== "tools/call") return;
+        setTimeout(() => {
+          try {
+            const doc = frame.contentDocument;
+            const btn = (s) => [...doc.querySelectorAll("button")].find((x) => x.textContent.trim() === s);
+            const input = (sel, text) => {
+              const e = doc.querySelector(sel);
+              e.value = text;
+              e.dispatchEvent(new frame.contentWindow.Event("input"));
+            };
+            const toggle = scKind === "createTopic" ? "新建专题" : scKind === "saveSpark" ? "新建闪回" : "新建分组";
+            const save = scKind === "createTopic" ? "保存新专题" : scKind === "saveSpark" ? "保存卡片" : "创建分组";
+            if (reads === 1) {
+              btn(scKind === "saveSpark" ? "闪回图谱" : "专题记忆").click();
+              btn(toggle).click();
+              if (scKind === "createGroup") {
+                const paper = [...doc.querySelectorAll("h3")].find((x) => x.textContent === "新建专题分组").parentNode;
+                const values = ["draft-a", "A-title", "private-A"];
+                paper.querySelectorAll("input").forEach((e, i) => {
+                  e.value = values[i];
+                  e.dispatchEvent(new frame.contentWindow.Event("input"));
+                });
+              } else if (scKind === "saveSpark") {
+                input('input[placeholder*="咖啡偏好"]', "A-title");
+                input('input[placeholder*="手冲"]', "coffee");
+                input('textarea[rows="4"]', "private-A");
+              } else {
+                input('input[placeholder="如 writing-style"]', "draft-a");
+                input('input[placeholder="简洁清晰的标题"]', "A-title");
+                input('input[placeholder^="帮助助手"]', "A-summary");
+                input('textarea[rows="6"]', "private-A");
+              }
+              if (hideFlag) btn(toggle).click();
+              const sel = doc.querySelector("select.si-head-select");
+              sel.value = "beta";
+              sel.dispatchEvent(new frame.contentWindow.Event("change"));
+            } else {
+              if (hideFlag && !doc.querySelector('textarea[rows="6"],textarea[rows="4"]')) btn(toggle)?.click();
+              const field = scKind === "createGroup"
+                ? [...doc.querySelectorAll("h3")].find((x) => x.textContent === "新建专题分组")?.parentNode.querySelectorAll("input")[2]
+                : doc.querySelector(scKind === "saveSpark" ? 'textarea[rows="4"]' : 'textarea[rows="6"]');
+              record({ afterRefresh: true, view: doc.querySelector("select.si-head-select").value, body: field?.value });
+              if (!hideFlag && field?.value === "private-A") {
+                field.value = "typed-in-B";
+                field.dispatchEvent(new frame.contentWindow.Event("input"));
+              }
+              btn(save)?.click();
+            }
+          } catch (e) {
+            record({ err: e.message });
+          }
+        }, 120);
+      });
+      frame.srcdoc = panelHtml;
+    }
+    await writeFile(
+      pageFile,
+      `<!doctype html><meta charset="utf-8"><pre></pre><iframe width="1280" height="900"></iframe><script>(${host.toString()})(${JSON.stringify(snapAlpha)},${JSON.stringify(snapBeta)},${JSON.stringify(hide)},${JSON.stringify(kind)},decodeURIComponent(escape(atob("${Buffer.from(html).toString("base64")}"))))</script>`,
+      "utf8",
+    );
+    const dom = execFileSync(chrome, [
+      "--headless", "--no-first-run", "--no-default-browser-check",
+      "--disable-background-networking", "--disable-sync", "--disable-extensions",
+      "--disable-component-update",
+      `--user-data-dir=${path.join(base, `prof-${kind}-${hide}`)}`,
+      "--virtual-time-budget=4500",
+      "--dump-dom",
+      pathToFileURL(pageFile).href,
+    ], { encoding: "utf8", windowsHide: true, timeout: 25000, maxBuffer: 4000000, stdio: ["ignore", "pipe", "ignore"] });
+    const log = JSON.parse(dom.match(/<pre>(.*?)<\/pre>/s)[1]);
+    assert.ok(!log.some((x) => x.err), JSON.stringify(log));
+    const after = log.find((x) => x.afterRefresh);
+    assert.equal(after.view, "beta");
+    if (!hide) {
+      assert.equal(after.body, undefined, `${kind} 未折叠切卡后表单必须自动收起`);
+    } else {
+      assert.equal(after.body, "", `${kind} 折叠切卡再展开后 beta 表单必须为空`);
+    }
+    const q = log.find((x) => x.action === kind);
+    assert.equal(q, undefined, `${kind} (hide=${hide}) 不得误发跨人设写请求`);
+  }
+
+  for (const kind of ["createTopic", "createGroup", "saveSpark"]) {
+    for (const hide of [false, true]) {
+      await runSwitchScenario(kind, hide);
+    }
+  }
+
+  // 往返验证：alpha 填草稿 -> 切 beta 看到干净表单并填 beta-only -> 切回 alpha 展开验证 private-A 完整恢复并提交到 alpha -> 再切 beta 确认 beta-only 仍在
+  async function runRoundTripScenario(kind) {
+    const pageFile = path.join(base, `h1-roundtrip-${kind}.html`);
+    function host(a, b, scKind, panelHtml) {
+      const frame = document.querySelector("iframe");
+      const out = document.querySelector("pre");
+      const log = [];
+      function record(ev) { log.push(ev); out.textContent = JSON.stringify(log); }
+      let reads = 0;
+      window.addEventListener("message", (ev) => {
+        const { id, method, params } = ev.data || {};
+        if (!id) return;
+        if (method === "tools/call") {
+          const q = params.arguments;
+          record(q);
+          if (q.action === "getSnapshot") {
+            reads += 1;
+            const targetSnap = q.payload && q.payload.scopeId === "beta" ? b : a;
+            frame.contentWindow.postMessage({ jsonrpc: "2.0", id, result: { structuredContent: targetSnap } }, "*");
+          } else {
+            // 模拟写成功返回原快照，随后切换到 beta 验证 alpha 提交未清空 beta 草稿
+            frame.contentWindow.postMessage({ jsonrpc: "2.0", id, result: { structuredContent: { ok: true, snapshot: a } } }, "*");
+            setTimeout(() => {
+              try {
+                const doc = frame.contentDocument;
+                const sel = doc.querySelector("select.si-head-select");
+                sel.value = "beta";
+                sel.dispatchEvent(new frame.contentWindow.Event("change"));
+              } catch (e) {
+                record({ err: e.message });
+              }
+            }, 140);
+            return;
+          }
+        } else {
+          frame.contentWindow.postMessage({ jsonrpc: "2.0", id, result: {} }, "*");
+          return;
+        }
+        setTimeout(() => {
+          try {
+            const doc = frame.contentDocument;
+            const btn = (s) => [...doc.querySelectorAll("button")].find((x) => x.textContent.trim() === s);
+            const input = (sel, text) => {
+              const e = doc.querySelector(sel);
+              e.value = text;
+              e.dispatchEvent(new frame.contentWindow.Event("input"));
+            };
+            const toggle = scKind === "createTopic" ? "新建专题" : scKind === "saveSpark" ? "新建闪回" : "新建分组";
+            const save = scKind === "createTopic" ? "保存新专题" : scKind === "saveSpark" ? "保存卡片" : "创建分组";
+            const readField = () => scKind === "createGroup"
+              ? [...doc.querySelectorAll("h3")].find((x) => x.textContent === "新建专题分组")?.parentNode.querySelectorAll("input")[2]
+              : doc.querySelector(scKind === "saveSpark" ? 'textarea[rows="4"]' : 'textarea[rows="6"]');
+            const switchTo = (sid) => {
+              const sel = doc.querySelector("select.si-head-select");
+              sel.value = sid;
+              sel.dispatchEvent(new frame.contentWindow.Event("change"));
+            };
+            if (reads === 1) {
+              btn(scKind === "saveSpark" ? "闪回图谱" : "专题记忆").click();
+              btn(toggle).click();
+              if (scKind === "createGroup") {
+                const paper = [...doc.querySelectorAll("h3")].find((x) => x.textContent === "新建专题分组").parentNode;
+                const values = ["rt-draft-a", "RT-A", "private-A"];
+                paper.querySelectorAll("input").forEach((e, i) => {
+                  e.value = values[i];
+                  e.dispatchEvent(new frame.contentWindow.Event("input"));
+                });
+              } else if (scKind === "saveSpark") {
+                input('input[placeholder*="咖啡偏好"]', "RT-A");
+                input('input[placeholder*="手冲"]', "coffee");
+                input('textarea[rows="4"]', "private-A");
+              } else {
+                input('input[placeholder="如 writing-style"]', "rt-draft-a");
+                input('input[placeholder="简洁清晰的标题"]', "RT-A");
+                input('input[placeholder^="帮助助手"]', "RT-A-summary");
+                input('textarea[rows="6"]', "private-A");
+              }
+              switchTo("beta");
+            } else if (reads === 2) {
+              // 在 beta 页展开表单应为空，随后填入 beta-only 再切回 alpha
+              btn(toggle).click();
+              const fB = readField();
+              record({ step: "beta-clean", body: fB?.value });
+              fB.value = "beta-only";
+              fB.dispatchEvent(new frame.contentWindow.Event("input"));
+              switchTo("alpha");
+            } else if (reads === 3) {
+              // 切回 alpha 展开表单应完整恢复 private-A，然后提交
+              btn(toggle).click();
+              const fA = readField();
+              record({ step: "alpha-restored", body: fA?.value });
+              btn(save).click();
+            } else if (reads === 4) {
+              // 再次切到 beta 展开表单，确认 alpha 提交没有清空 beta 的草稿
+              btn(toggle).click();
+              const fB2 = readField();
+              record({ step: "beta-preserved", body: fB2?.value });
+            }
+          } catch (e) {
+            record({ err: e.message });
+          }
+        }, 120);
+      });
+      frame.srcdoc = panelHtml;
+    }
+    await writeFile(
+      pageFile,
+      `<!doctype html><meta charset="utf-8"><pre></pre><iframe width="1280" height="900"></iframe><script>(${host.toString()})(${JSON.stringify(snapAlpha)},${JSON.stringify(snapBeta)},${JSON.stringify(kind)},decodeURIComponent(escape(atob("${Buffer.from(html).toString("base64")}"))))</script>`,
+      "utf8",
+    );
+    const dom = execFileSync(chrome, [
+      "--headless", "--no-first-run", "--no-default-browser-check",
+      "--disable-background-networking", "--disable-sync", "--disable-extensions",
+      "--disable-component-update",
+      `--user-data-dir=${path.join(base, `prof-rt-${kind}`)}`,
+      "--virtual-time-budget=6500",
+      "--dump-dom",
+      pathToFileURL(pageFile).href,
+    ], { encoding: "utf8", windowsHide: true, timeout: 30000, maxBuffer: 4000000, stdio: ["ignore", "pipe", "ignore"] });
+    const log = JSON.parse(dom.match(/<pre>(.*?)<\/pre>/s)[1]);
+    assert.ok(!log.some((x) => x.err), JSON.stringify(log));
+    assert.equal(log.find((x) => x.step === "beta-clean")?.body, "", `${kind}: beta 展开应为空表单`);
+    assert.equal(log.find((x) => x.step === "alpha-restored")?.body, "private-A", `${kind}: 切回 alpha 应恢复 private-A`);
+    assert.equal(log.find((x) => x.step === "beta-preserved")?.body, "beta-only", `${kind}: alpha 提交不得清空 beta 草稿`);
+    const submitReq = log.find((x) => x.action === kind);
+    assert.ok(submitReq, `${kind}: 恢复后应能正常提交`);
+    assert.equal(submitReq.payload.scopeId, "alpha", `${kind}: 恢复提交必须归属 alpha`);
+    assert.equal(submitReq.payload.expectedLibraryId, libraryId);
+    await backend.handleAction(submitReq.action, submitReq.payload);
+    const afterAlpha = await backend.handleAction("getSnapshot", { scopeId: "alpha" });
+    const afterBeta = await backend.handleAction("getSnapshot", { scopeId: "beta" });
+    if (kind === "createGroup") {
+      assert.equal(afterAlpha.groups.find((x) => x.key === "rt-draft-a")?.summary, "private-A");
+      assert.equal(afterBeta.groups.find((x) => x.key === "rt-draft-a"), undefined);
+    } else if (kind === "saveSpark") {
+      assert.equal(afterAlpha.sparks.find((x) => x.title === "RT-A")?.content, "private-A");
+      assert.equal(afterBeta.sparks.find((x) => x.title === "RT-A"), undefined);
+    } else {
+      assert.equal(afterAlpha.topics.find((x) => x.key === "rt-draft-a")?.body, "private-A");
+      assert.equal(afterBeta.topics.find((x) => x.key === "rt-draft-a"), undefined);
+    }
+  }
+
+  for (const kind of ["createTopic", "createGroup", "saveSpark"]) {
+    await runRoundTripScenario(kind);
   }
 });

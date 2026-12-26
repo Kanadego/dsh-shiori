@@ -85,7 +85,7 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 
 import {
-  atomicReplace, assertEncodableUtf8, decodeUtf8Strict, stableStringify, sha256Buffer,
+  atomicReplace, assertEncodableUtf8, decodeUtf8Strict, sleep, stableStringify, sha256Buffer,
 } from '../storage/fsutil.mjs';
 import {
   validateScopeId, validateOperationId, assertNoCaseCollision,
@@ -899,6 +899,22 @@ function validateLoadedDb(db, expectedScopeId, file) {
   return db;
 }
 
+const TRANSIENT_IO = new Set(['EPERM', 'EBUSY']);
+
+async function readDbBufferWithRetry(dbFile, attempts = 8, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fsp.readFile(dbFile);
+    } catch (err) {
+      last = err;
+      if (!TRANSIENT_IO.has(err?.code)) throw err;
+      await sleep(delayMs * (i + 1));
+    }
+  }
+  throw last;
+}
+
 /** 加载 scope 数据库；文件不存在返回 null；损坏/占用/IO 异常一律抛错。 */
 async function loadDb(dbFile, expectedScopeId) {
   let stat;
@@ -913,7 +929,7 @@ async function loadDb(dbFile, expectedScopeId) {
   }
   let buf;
   try {
-    buf = await fsp.readFile(dbFile);
+    buf = await readDbBufferWithRetry(dbFile);
   } catch (err) {
     throw wrapIoError('sparks 数据库读取', err);
   }
@@ -932,10 +948,23 @@ async function loadDb(dbFile, expectedScopeId) {
   return validateLoadedDb(parsed, expectedScopeId, dbFile);
 }
 
-async function persistDb(dbFile, db) {
+async function persistDb(dbFile, db, attempts = 8, delayMs = 5) {
   // stableStringify 键排序 → 相同逻辑库得到相同字节，便于 diff 与哈希校验
   const text = `${stableStringify(db)}\n`;
-  await atomicReplace(dbFile, Buffer.from(text, 'utf8'));
+  const data = Buffer.from(text, 'utf8');
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await atomicReplace(dbFile, data);
+      return;
+    } catch (err) {
+      last = err;
+      const code = err?.cause?.code ?? err?.details?.ioCode ?? err?.code;
+      if (!TRANSIENT_IO.has(code)) throw err;
+      await sleep(delayMs * (i + 1));
+    }
+  }
+  throw last;
 }
 
 const fingerprintOf = (payload) => sha256Buffer(Buffer.from(stableStringify(payload), 'utf8'));

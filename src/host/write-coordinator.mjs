@@ -36,6 +36,10 @@ export const RECOVERY_MARKER_FILE = "recovery-pending";
 export const WRITE_COORD_UNAVAILABLE_CODE = "WRITE_COORDINATION_UNAVAILABLE";
 export const COORD_PROBE_PREFIX = ".write-probe-";
 const STATE_TMP_PREFIX = ".state.json.tmp-";
+const INIT_DIR_PREFIX = ".shiori-tx.init-";
+const TX_RECEIPT_DIR = "receipts";
+const INIT_RACE_IO = new Set(["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"]);
+const TRANSIENT_READ_IO = new Set(["EPERM", "EBUSY"]);
 const RECOVERY_MARKERS = new Set([
   RECOVERY_MARKER_FILE,
   "recovery-required",
@@ -161,6 +165,140 @@ function unexpectedEntry(entries) {
 
 // ── 异步检查（create/verify/refresh/runTransaction 使用）────────────────────
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readFileWithRetryAsync(io, file, attempts = 8, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await io.readFile(file, "utf8");
+    } catch (error) {
+      last = error;
+      if (!TRANSIENT_READ_IO.has(error?.code)) throw error;
+      await sleep(delayMs);
+    }
+  }
+  throw last;
+}
+
+async function cleanupInitDirAsync(io, dir) {
+  if (typeof io.rm === "function") {
+    try {
+      await io.rm(dir, { recursive: true, force: true });
+      return;
+    } catch { /* fallback to manual recursive cleanup */ }
+  }
+  try {
+    const entries = await io.readdir(dir);
+    for (const name of entries) {
+      const child = path.join(dir, name);
+      try {
+        const st = await io.lstat(child);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          await cleanupInitDirAsync(io, child);
+        } else {
+          await io.unlink(child);
+        }
+      } catch { /* best effort */ }
+    }
+  } catch { /* best effort */ }
+  try {
+    await io.rmdir(dir);
+  } catch { /* best effort */ }
+}
+
+async function initCoordDirAsync({ io, txDir, payload }) {
+  // 情形 A：.shiori-tx 尚不存在时，先在同级唯一临时目录内写全 receipts + state.json，
+  // 再以整目录 rename 原子发布。并发冷启动只有一个 rename 胜出，落败方清理临时目录后
+  // 重读并严格校验赢家发布的状态，绝不覆盖已有状态。
+  const parentDir = path.dirname(txDir);
+  const tmpDir = path.join(parentDir, `${INIT_DIR_PREFIX}${process.pid}-${randomUUID()}`);
+  const receiptsDir = path.join(tmpDir, TX_RECEIPT_DIR);
+  const tmpState = path.join(tmpDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
+  const stagedState = path.join(tmpDir, WRITE_COORD_STATE_FILE);
+  let createdTmpDir = false;
+  try {
+    try {
+      await io.mkdir(tmpDir);
+      createdTmpDir = true;
+      await io.mkdir(receiptsDir);
+    } catch (error) {
+      throw wrapFailure("coord-create-failed", `cannot create coordination directory ${txDir}: ${error?.message}`, error);
+    }
+    try {
+      await io.writeFile(tmpState, serializeState(payload), { flag: "wx", mode: 0o600 });
+      await io.rename(tmpState, stagedState);
+    } catch (error) {
+      throw wrapFailure("coord-not-writable", `cannot initialize coordination state: ${error?.message}`, error);
+    }
+    try {
+      await io.rename(tmpDir, txDir);
+      createdTmpDir = false;
+      return { published: true };
+    } catch (error) {
+      let appeared = null;
+      try { appeared = await io.lstat(txDir); } catch { appeared = null; }
+      if (INIT_RACE_IO.has(error?.code) && appeared !== null) {
+        return { published: false };
+      }
+      throw wrapFailure("coord-not-writable", `cannot publish coordination directory ${txDir}: ${error?.message}`, error);
+    }
+  } finally {
+    if (createdTmpDir) await cleanupInitDirAsync(io, tmpDir);
+  }
+}
+
+async function publishStateExclusiveAsync(io, txDir, stateFile, payload) {
+  // 情形 B：.shiori-tx 已存在但 state.json 缺失时，严禁 rename 覆盖目标；
+  // 优先写临时文件后 link(tmp, stateFile)（遇已存在必报 EEXIST 且原子可见），
+  // 缺 link 或跨设备/不支持时退回 writeFile(..., { flag: "wx" }) 排他创建。
+  const data = serializeState(payload);
+  if (typeof io.link === "function") {
+    const tmp = path.join(txDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
+    try {
+      await io.writeFile(tmp, data, { flag: "wx", mode: 0o600 });
+      try {
+        await io.link(tmp, stateFile);
+        return { published: true };
+      } catch (error) {
+        if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
+          return { published: false, raceError: error };
+        }
+        if (error?.code !== "EXDEV" && error?.code !== "ENOSYS" && error?.code !== "EOPNOTSUPP" && error?.code !== "ENOTSUP") {
+          throw error;
+        }
+      }
+    } finally {
+      try { await io.unlink(tmp); } catch { /* best effort */ }
+    }
+  }
+  try {
+    await io.writeFile(stateFile, data, { flag: "wx", mode: 0o600 });
+    return { published: true };
+  } catch (error) {
+    if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
+      return { published: false, raceError: error };
+    }
+    throw error;
+  }
+}
+
+async function readExistingStateAsync(io, stateFile) {
+  try {
+    const stateStat = await io.lstat(stateFile);
+    if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
+      throw wrapFailure("state-invalid", "coordination state path is not a regular file");
+    }
+    return await readFileWithRetryAsync(io, stateFile);
+  } catch (error) {
+    if (error?.code === WRITE_COORD_UNAVAILABLE_CODE) throw error;
+    if (error?.code === "ENOENT") return null;
+    throw wrapFailure("state-unreadable", `cannot read coordination state: ${error?.message}`, error);
+  }
+}
+
 async function writeStateAtomicAsync(io, txDir, stateFile, payload) {
   const tmp = path.join(txDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
   try {
@@ -184,11 +322,7 @@ async function checkCoordinationAsync({ io, txDir, stateFile, now, runtime }) {
     if (runtime?.initialized) {
       throw wrapFailure("coord-missing", `coordination directory disappeared after initialization; refusing to recreate: ${txDir}`);
     }
-    try {
-      await io.mkdir(txDir, { recursive: true });
-    } catch (error) {
-      throw wrapFailure("coord-create-failed", `cannot create coordination directory ${txDir}: ${error?.message}`, error);
-    }
+    await initCoordDirAsync({ io, txDir, payload: freshState(now()) });
     try {
       stat = await io.lstat(txDir);
     } catch (error) {
@@ -210,17 +344,7 @@ async function checkCoordinationAsync({ io, txDir, stateFile, now, runtime }) {
     throw wrapFailure(odd.reason, `unexpected entry ${JSON.stringify(odd.entry)} in coordination directory ${txDir}`);
   }
 
-  let raw = null;
-  try {
-    const stateStat = await io.lstat(stateFile);
-    if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
-      throw wrapFailure("state-invalid", "coordination state path is not a regular file");
-    }
-    raw = await io.readFile(stateFile, "utf8");
-  } catch (error) {
-    if (error?.code === WRITE_COORD_UNAVAILABLE_CODE) throw error;
-    if (error?.code !== "ENOENT") throw wrapFailure("state-unreadable", `cannot read coordination state: ${error?.message}`, error);
-  }
+  let raw = await readExistingStateAsync(io, stateFile);
 
   if (raw === null) {
     // 仅首次初始化允许建立初版 ready 状态；运行期状态文件消失属于状态丢失，
@@ -229,12 +353,21 @@ async function checkCoordinationAsync({ io, txDir, stateFile, now, runtime }) {
       throw wrapFailure("state-missing", `coordination state file disappeared after initialization; refusing to reset generation: ${stateFile}`);
     }
     const payload = freshState(now());
+    let publishResult;
     try {
-      await writeStateAtomicAsync(io, txDir, stateFile, payload);
+      publishResult = await publishStateExclusiveAsync(io, txDir, stateFile, payload);
     } catch (error) {
       throw wrapFailure("coord-not-writable", `cannot initialize coordination state: ${error?.message}`, error);
     }
-    raw = JSON.stringify(payload);
+    raw = await readExistingStateAsync(io, stateFile);
+    if (raw === null) {
+      const cause = publishResult?.raceError;
+      throw wrapFailure(
+        "coord-not-writable",
+        `cannot initialize coordination state: ${cause?.message ?? "state file missing after publish"}`,
+        cause,
+      );
+    }
   }
 
   let payload;
@@ -261,20 +394,132 @@ async function checkCoordinationAsync({ io, txDir, stateFile, now, runtime }) {
 
 // ── 同步检查（工具层 assertWritable 每次调用即验证，不依赖缓存）────────────────
 
-function writeStateAtomicSync(syncIo, txDir, stateFile, payload) {
-  const tmp = path.join(txDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
+function cleanupInitDirSync(syncIo, dir) {
+  if (typeof syncIo.rmSync === "function") {
+    try {
+      syncIo.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch { /* fallback to manual recursive cleanup */ }
+  }
+  try {
+    const entries = syncIo.readdirSync(dir);
+    for (const name of entries) {
+      const child = path.join(dir, name);
+      try {
+        const st = syncIo.lstatSync(child);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          cleanupInitDirSync(syncIo, child);
+        } else {
+          syncIo.unlinkSync(child);
+        }
+      } catch { /* best effort */ }
+    }
+  } catch { /* best effort */ }
+  try {
+    syncIo.rmdirSync(dir);
+  } catch { /* best effort */ }
+}
+
+function initCoordDirSync({ syncIo, txDir, payload }) {
+  const parentDir = path.dirname(txDir);
+  const tmpDir = path.join(parentDir, `${INIT_DIR_PREFIX}${process.pid}-${randomUUID()}`);
+  const receiptsDir = path.join(tmpDir, TX_RECEIPT_DIR);
+  const tmpState = path.join(tmpDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
+  const stagedState = path.join(tmpDir, WRITE_COORD_STATE_FILE);
+  let createdTmpDir = false;
   let fd;
   try {
-    fd = syncIo.openSync(tmp, "wx", 0o600);
-    syncIo.writeFileSync(fd, serializeState(payload));
+    try {
+      syncIo.mkdirSync(tmpDir);
+      createdTmpDir = true;
+      syncIo.mkdirSync(receiptsDir);
+    } catch (error) {
+      throw wrapFailure("coord-create-failed", `cannot create coordination directory ${txDir}: ${error?.message}`, error);
+    }
+    try {
+      fd = syncIo.openSync(tmpState, "wx", 0o600);
+      syncIo.writeFileSync(fd, serializeState(payload));
+      syncIo.fsyncSync?.(fd);
+      syncIo.closeSync(fd);
+      fd = undefined;
+      syncIo.renameSync(tmpState, stagedState);
+    } catch (error) {
+      if (fd !== undefined) { try { syncIo.closeSync(fd); } catch { /* ignore */ } fd = undefined; }
+      throw wrapFailure("coord-not-writable", `cannot initialize coordination state: ${error?.message}`, error);
+    }
+    try {
+      syncIo.renameSync(tmpDir, txDir);
+      createdTmpDir = false;
+      return { published: true };
+    } catch (error) {
+      let appeared = null;
+      try { appeared = syncIo.lstatSync(txDir); } catch { appeared = null; }
+      if (INIT_RACE_IO.has(error?.code) && appeared !== null) {
+        return { published: false };
+      }
+      throw wrapFailure("coord-not-writable", `cannot publish coordination directory ${txDir}: ${error?.message}`, error);
+    }
+  } finally {
+    if (fd !== undefined) { try { syncIo.closeSync(fd); } catch { /* ignore */ } }
+    if (createdTmpDir) cleanupInitDirSync(syncIo, tmpDir);
+  }
+}
+
+function publishStateExclusiveSync(syncIo, txDir, stateFile, payload) {
+  const data = serializeState(payload);
+  if (typeof syncIo.linkSync === "function") {
+    const tmp = path.join(txDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
+    let fd;
+    try {
+      fd = syncIo.openSync(tmp, "wx", 0o600);
+      syncIo.writeFileSync(fd, data);
+      syncIo.fsyncSync?.(fd);
+      syncIo.closeSync(fd);
+      fd = undefined;
+      try {
+        syncIo.linkSync(tmp, stateFile);
+        return { published: true };
+      } catch (error) {
+        if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
+          return { published: false, raceError: error };
+        }
+        if (error?.code !== "EXDEV" && error?.code !== "ENOSYS" && error?.code !== "EOPNOTSUPP" && error?.code !== "ENOTSUP") {
+          throw error;
+        }
+      }
+    } finally {
+      if (fd !== undefined) { try { syncIo.closeSync(fd); } catch { /* ignore */ } }
+      try { syncIo.unlinkSync(tmp); } catch { /* best effort */ }
+    }
+  }
+  let fd;
+  try {
+    fd = syncIo.openSync(stateFile, "wx", 0o600);
+    syncIo.writeFileSync(fd, data);
     syncIo.fsyncSync?.(fd);
     syncIo.closeSync(fd);
     fd = undefined;
-    syncIo.renameSync(tmp, stateFile);
+    return { published: true };
   } catch (error) {
     if (fd !== undefined) { try { syncIo.closeSync(fd); } catch { /* ignore */ } }
-    try { syncIo.unlinkSync(tmp); } catch { /* ignore */ }
+    if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
+      return { published: false, raceError: error };
+    }
     throw error;
+  }
+}
+
+function readExistingStateSync(syncIo, stateFile) {
+  try {
+    const stateStat = syncIo.lstatSync(stateFile);
+    if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
+      throw wrapFailure("state-invalid", "coordination state path is not a regular file");
+    }
+    return syncIo.readFileSync(stateFile, "utf8");
+  } catch (error) {
+    if (error?.code === WRITE_COORD_UNAVAILABLE_CODE) throw error;
+    if (error?.code === "ENOENT") return null;
+    throw wrapFailure("state-unreadable", `cannot read coordination state: ${error?.message}`, error);
   }
 }
 
@@ -290,11 +535,7 @@ function checkCoordinationSync({ syncIo, txDir, stateFile, now, runtime }) {
     if (runtime?.initialized) {
       throw wrapFailure("coord-missing", `coordination directory disappeared after initialization; refusing to recreate: ${txDir}`);
     }
-    try {
-      syncIo.mkdirSync(txDir, { recursive: true });
-    } catch (error) {
-      throw wrapFailure("coord-create-failed", `cannot create coordination directory ${txDir}: ${error?.message}`, error);
-    }
+    initCoordDirSync({ syncIo, txDir, payload: freshState(now()) });
     try {
       stat = syncIo.lstatSync(txDir);
     } catch (error) {
@@ -316,30 +557,29 @@ function checkCoordinationSync({ syncIo, txDir, stateFile, now, runtime }) {
     throw wrapFailure(odd.reason, `unexpected entry ${JSON.stringify(odd.entry)} in coordination directory ${txDir}`);
   }
 
-  let raw = null;
-  try {
-    const stateStat = syncIo.lstatSync(stateFile);
-    if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
-      throw wrapFailure("state-invalid", "coordination state path is not a regular file");
-    }
-    raw = syncIo.readFileSync(stateFile, "utf8");
-  } catch (error) {
-    if (error?.code === WRITE_COORD_UNAVAILABLE_CODE) throw error;
-    if (error?.code !== "ENOENT") throw wrapFailure("state-unreadable", `cannot read coordination state: ${error?.message}`, error);
-  }
+  let raw = readExistingStateSync(syncIo, stateFile);
 
   if (raw === null) {
-    // 与异步检查一致：运行期 state.json 消失必须拒写，首次初始化才写初版状态。
+    // 与异步检查一致：运行期 state.json 消失必须拒写，首次初始化只做排他发布。
     if (runtime?.initialized) {
       throw wrapFailure("state-missing", `coordination state file disappeared after initialization; refusing to reset generation: ${stateFile}`);
     }
     const payload = freshState(now());
+    let publishResult;
     try {
-      writeStateAtomicSync(syncIo, txDir, stateFile, payload);
+      publishResult = publishStateExclusiveSync(syncIo, txDir, stateFile, payload);
     } catch (error) {
       throw wrapFailure("coord-not-writable", `cannot initialize coordination state: ${error?.message}`, error);
     }
-    raw = JSON.stringify(payload);
+    raw = readExistingStateSync(syncIo, stateFile);
+    if (raw === null) {
+      const cause = publishResult?.raceError;
+      throw wrapFailure(
+        "coord-not-writable",
+        `cannot initialize coordination state: ${cause?.message ?? "state file missing after publish"}`,
+        cause,
+      );
+    }
   }
 
   let payload;
@@ -524,13 +764,27 @@ async function createTransactionCoordinator({
   }
 
   async function markRecoveryPending(reason = "manual recovery marker") {
-    // 走注入的 asyncIo，且运行期绝不创建缺失的协调目录（R1/R2）。
+    // 走注入的 asyncIo，全程在 .shiori-lock 内写标记，且运行期绝不创建缺失的协调目录（R1/R2）。
     await requireCoordDirPresent("cannot write recovery marker");
     const marker = path.join(txDir, RECOVERY_MARKER_FILE);
     try {
-      await asyncIo.writeFile(marker, `${JSON.stringify({ reason, at: new Date(now()).toISOString() })}\n`, "utf8");
+      await withLock(realRoot, {
+        timeoutMs: lockTimeoutMs,
+        retryMs,
+        owner: { app: "shiori", workspace: "library", instance: instanceId, reason: "mark-recovery-pending" },
+      }, async () => {
+        await requireCoordDirPresent("cannot write recovery marker");
+        try {
+          await asyncIo.writeFile(marker, `${JSON.stringify({ reason, at: new Date(now()).toISOString() })}\n`, "utf8");
+        } catch (error) {
+          throw wrapFailure("coord-not-writable", `cannot write recovery marker: ${error?.message}`, error);
+        }
+      });
     } catch (error) {
-      throw wrapFailure("coord-not-writable", `cannot write recovery marker: ${error?.message}`, error);
+      if (error?.code === "LOCK_BUSY" && isPlainObject(error.details)) {
+        error.details = { ...error.details, writeMode: "transaction", instanceId };
+      }
+      throw error;
     }
     return refresh();
   }

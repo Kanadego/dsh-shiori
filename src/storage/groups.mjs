@@ -17,13 +17,14 @@
 //   NOT_FOUND（清单或组不存在）、REVISION_CONFLICT（CAS 失败）。
 // 纯逻辑校验（清单形状/key 规范）由 core/groups.mjs 抛出（同形状同 code）。
 
+import { randomBytes } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 
-import { invalidInput, invalidState, notFound, revisionConflict } from './errors.mjs';
+import { invalidInput, invalidState, notFound, revisionConflict, wrapIoError } from './errors.mjs';
 import { groupsFilePath, assertNoEscapeViaSymlink } from './paths.mjs';
 import { withLock } from './lockfile.mjs';
-import { atomicReplace, readFileOrNull, sha256Buffer } from './fsutil.mjs';
+import { atomicReplace, readFileOrNull, sha256Buffer, sleep } from './fsutil.mjs';
 import {
   GROUPS_VERSION, defaultGroupsTemplate, validateGroupKey, validateGroupsData,
   serializeGroupsFile, parseGroupsFile, normalizeTopicsInput, planGroupMigration, isHex64,
@@ -48,6 +49,69 @@ async function toRootReal(dataRoot) {
       throw notFound(`dataRoot 不存在: ${dataRoot}`, { dataRoot, ioCode: err.code });
     }
     throw err;
+  }
+}
+
+const TRANSIENT_IO = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+async function atomicReplaceWithRetry(file, buffer, attempts = 8, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try { await atomicReplace(file, buffer); return; } catch (err) {
+      last = err;
+      const code = err?.cause?.code ?? err?.details?.ioCode ?? err?.code;
+      if (!TRANSIENT_IO.has(code)) throw err;
+      await sleep(delayMs * (i + 1));
+    }
+  }
+  throw last;
+}
+
+async function writeExclusiveSynced(file, buffer) {
+  let handle;
+  let created = false;
+  try {
+    handle = await fsp.open(file, 'wx', 0o600);
+    created = true;
+    await handle.writeFile(buffer);
+    await handle.sync();
+  } catch (err) {
+    if (handle !== undefined) { try { await handle.close(); } catch { /* ignore */ } handle = undefined; }
+    if (created) { try { await fsp.unlink(file); } catch { /* best effort */ } }
+    throw err;
+  } finally {
+    if (handle !== undefined) { try { await handle.close(); } catch { /* ignore */ } }
+  }
+}
+
+async function publishFileExclusive(file, buffer) {
+  const tmp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.tmp-${randomBytes(6).toString('hex')}`,
+  );
+  try {
+    await writeExclusiveSynced(tmp, buffer);
+    try {
+      await fsp.link(tmp, file);
+      return true;
+    } catch (err) {
+      if (err?.code === 'EEXIST') return false;
+      if (err?.code !== 'EXDEV' && err?.code !== 'ENOSYS' && err?.code !== 'EOPNOTSUPP' && err?.code !== 'ENOTSUP') {
+        throw wrapIoError(`link ${file}`, err);
+      }
+    }
+  } catch (err) {
+    if (err?.code === 'IO_ERROR') throw err;
+    throw wrapIoError(`write ${tmp}`, err);
+  } finally {
+    await fsp.unlink(tmp).catch(() => {});
+  }
+  try {
+    await writeExclusiveSynced(file, buffer);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EEXIST') return false;
+    throw wrapIoError(`write ${file}`, err);
   }
 }
 
@@ -100,7 +164,18 @@ export async function ensureGroupsFile({ dataRoot, scopeId, lockTimeoutMs, retry
     }
     const data = { version: GROUPS_VERSION, groups: defaultGroupsTemplate() };
     const buffer = serializeGroupsFile(data);
-    await atomicReplace(file, buffer);
+    const created = await publishFileExclusive(file, buffer);
+    if (!created) {
+      const existing = await readFileOrNull(file);
+      if (existing === null) {
+        throw invalidState(`groups.json 排他初始化遇到并发冲突后文件缺失: ${file}`, { file, scopeId });
+      }
+      return {
+        created: false,
+        revision: sha256Buffer(existing),
+        data: parseGroupsFile(existing, `groups.json(${scopeId})`),
+      };
+    }
     return { created: true, revision: sha256Buffer(buffer), data };
   });
 }
@@ -136,7 +211,7 @@ export async function writeGroups({
       });
     }
     const buffer = serializeGroupsFile(data);
-    await atomicReplace(file, buffer);
+    await atomicReplaceWithRetry(file, buffer);
     return { revision: sha256Buffer(buffer), data };
   });
 }
@@ -216,7 +291,7 @@ export async function deleteGroup({
       groups: data.groups.filter((g) => g.key !== key),
     };
     const buffer = serializeGroupsFile(nextData);
-    await atomicReplace(file, buffer);
+    await atomicReplaceWithRetry(file, buffer);
     return { revision: sha256Buffer(buffer), data: nextData, members, migration };
   });
 }
