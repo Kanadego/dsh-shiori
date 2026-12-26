@@ -109,7 +109,7 @@ flowchart TB
 - `plugin.json`：声明插件 `shiori`（版本字段为 `0.7.0`），提供生命周期钩子、stdio MCP 与原生 MCP App 管理面板。
 - `hooks.json` / `hook.mjs`：挂载 `SessionStart` 与 `PreInvocation`，从 stdin 读取宿主 JSON，stdout 严格输出单个 JSON 对象（`{}` 或 `{ injectSteps: [...] }`）。配置解析优先级为环境变量 > 本地配置文件 `shiori-antigravity.json`（位于 `SHIORI_AG_CONFIG`、`PLUGIN_DATA` 或插件目录）；当 `<dataRoot>/.shiori-binding/` 存在时自动挂载真实 `createBindingStore` / `createBindingPolicy`，缺策略或凭据时 fail-closed 输出 `{}`。
 - `mcp_config.json` / `server.mjs`：以 stdio JSON-RPC 2.0 提供工具与 MCP App 服务。无独立面板后端时缺省为只读模式；显式配置 `SHIORI_WRITE_MODE=controlled`（或在独立面板中初始化启用）时，先经 `version-guard.mjs` 的 `inspectLibrary` 拦截未升级 0.6 库（抛 `UPGRADE_REQUIRED`），再装配短事务写协调器，锁与状态统一收敛在 `<dataRoot>/.shiori-tx/` 与 `<dataRoot>/.shiori-lock`（依托 `src/storage/lockfile.mjs` 的多锁路径 `AsyncLocalStorage` 重入栈避免嵌套死等；`.shiori-ag-tx` 仅保留空目录兼容旧诊断，不再用于持锁）。
-- `app-backend.mjs` / `panel.html`：遵循 SEP-1865 MCP Apps 与 Antigravity UI 扩展协议暴露 `ui://shiori/panel.html`（MIME `text/html;profile=mcp-app`）、入口工具 `shiori_open_panel`（挂载 `aux_pane` 侧边栏与 `global` 左侧全局栏，标题「Shiori 记忆」），以及声明 `visibility: ["app"]` 对模型完全不可见的管理通道 `shiori_app_rpc`。面板为单文件自包含 HTML（零外部资源、零 `innerHTML`/`eval`/`localStorage`，兼容严苛 CSP），支持零 DSH 首次初始化、0.6 副本复制升级、全量记忆/人设/闪回/冲突/授权/设置管理及实时适配器热重载。
+- `app-backend.mjs` / `panel.html`：遵循 SEP-1865 MCP Apps 与 Antigravity UI 扩展协议暴露 `ui://shiori/panel.html`（MIME `text/html;profile=mcp-app`）、入口工具 `shiori_open_panel`（挂载 `aux_pane` 侧边栏与 `global` 左侧全局栏，标题「Shiori 记忆」），以及声明 `visibility: ["app"]` 对模型完全不可见的管理通道 `shiori_app_rpc`。面板为单文件自包含 HTML（零外部资源、零 `innerHTML`/`eval`/`localStorage`，兼容严苛 CSP），支持零 DSH 首次初始化（持 `.shiori-lock` 锁并排他发布 `.shiori-library.json`，禁止只读模式调用或覆写已有 0.7 库授权）、0.6 副本复制升级、全量记忆/人设/闪回/冲突/授权/设置管理及实时适配器热重载；遇到损坏文件显式暴露错误态而不伪装为空数据，建卡失败自动回滚并支持冲突裁决崩溃恢复幂等。
 
 ### 3.2 工作区绑定与 `authGen` 撤权机制
 
@@ -118,9 +118,9 @@ flowchart TB
 - **库标识**：DSH 侧 `computeLibraryId` 与 Antigravity 侧 `inspectMeta` 均对真实 `dataRoot` 做 `SHA-256`，跨宿主核对是否指向同一物理库。
 - **工作区四态**：统一归一化为 `single`、`multi`、`none` 或 `unknown`。仅明确无目录时使用 `none` 并回落宿主全局默认人设（初装为空白）；多根工作区（`multi`）委托 `bindingPolicy` 逐根核验，仅当全部根目录一致映射到同一已授权人设卡时放行，含未映射目录或映射冲突一律拒绝；路径歧义、别名冲突或缺失时归为 `unknown`，拒绝私有访问。
 - **权限矩阵**：主代理按持久化绑定与实时授权判断；子代理与未知身份禁止注入、私有读、写入和裁决，只可读取或搜索明确标为 `public` 的 Topic；`manage` 动作永不通过普通会话 `authorize` 放行。
-- **授权代次（`authGen` / `epoch`）**：每次撤权与重授都会推进单调递增的代次整数。读写请求和延迟队列必须核对 `expectedEpoch`，因此撤权会立即阻断后续私有操作与追加注入，旧代次操作即使在重授后也不会复活。
+- **授权代次（`authGen` / `epoch`）与原子变更**：每次撤权与重授都会推进单调递增的代次整数。首次共享播种与局部权限修改统一经 `binding-store.mjs` 的单锁单次原子写入（`mutateGrantsAtomic`）完成，避免并发撤权被覆盖或中途失败留下半成品授权表，且局部权限变更仅影响明确指定的宿主或工作区范围。读写请求、延迟队列以及 DSH 生产默认管理面 RPC（含跨卡 `cardRef` 预览）均实时核验授权状态与代次，撤权立即阻断后续私有读写与注入，旧代次操作即使在重授后也不会复活。
 - **防伪造约束**：`access-policy.mjs`、`dsh-access.mjs` 与 `antigravity-adapter.mjs` 会按闭合参数白名单（`allowedKeysFor`）拦截未知键与身份/作用域/路径伪造字段（如 `scopeId`、`personaId`、`ownerId`、`rootSessionId`、`isAdmin` 等）；管理能力使用闭包 `WeakSet` 签发，无法通过 JSON 字段自证。写入中途若授权发生变化，统一返回 `"authorization-changed"` 原因并拒写。
-- **换卡差异**：DSH 保留会话切卡能力；Antigravity 在界面和 `antigravity-adapter.mjs` 后端同时禁用已有对话中途换卡。
+- **换卡差异**：DSH 保留会话切卡能力；Antigravity 在界面和 `antigravity-adapter.mjs` 后端同时禁用已有对话中途换卡。同会话内的系统提示词与压缩恢复注入始终沿用锁存人设（`new-session-only`），受控写模式下模型工具 `soul_read` 与 DSH 一致读取最新磁盘人设以捕获编辑基准。
 
 ---
 
@@ -138,7 +138,7 @@ flowchart TB
 | `historical-receipt` | `HISTORICAL_RECEIPT` | 只还原生成当时的状态快照，绝不授予当前访问权限 |
 | `dsh-admin` | 核验后 `VERIFIED_ADMIN` | 仅限 DSH 宿主，须通过 owner 身份或可信证明，并实时复核撤权与 `expectedAuthGen` |
 
-`verifyLivePanelAccess` 在每次打开或执行管理操作时重新向策略层核对当前授权与代次；授权过期时返回 `AUTH_STALE`，已撤权返回 `ACCESS_REVOKED`。
+`verifyLivePanelAccess` 在每次打开或执行管理操作时重新向策略层核对当前授权与代次；授权过期时返回 `AUTH_STALE`，已撤权返回 `ACCESS_REVOKED`。DSH 插件详情默认槽位（`plugins.bundle.config`）直接渲染 0.7 管理面板；整页加载、整理建议重查与专题详情读取均核对活跃人设与目录绑定一致性，所有编辑器草稿按记忆库、人设、目标对象与基线版本分桶隔离，人设/核心/分组/闪回写入统一携带打开时的 `cardRef` 或 `expectedBinding` 交由服务端防跨卡错写；跨卡只读预览通过纯 `{ cardRef }` 返回的 `l1.indexPreview` 与目标卡图谱实现，不放开 `includeDirectory: true` 写通道。
 
 ### 4.2 wire 28 管理 RPC
 
@@ -171,7 +171,7 @@ DSH 面板（`client/index.js`）与 Antigravity 原生 MCP App 面板（`antigr
 - **`transaction`（0.7 默认）**：读取、模型思考、等待用户与向量推理期间不持有长期写席位；仅在真正落盘提交时通过 `runTransaction` 短暂获取 `<dataRoot>/.shiori-lock`，提交后立即释放。DSH 侧 `controller.start()` 在默认 `transaction` 模式下会先执行 `createVersionGuard` 核验/初始化 `.shiori-library.json` 与 0.6 占位哨兵，再挂载短事务协调器；`stop()` 与 `destroyData` 会同步停止版本守卫防止哨兵心跳复活已删目录。
 - **`seat`（0.6 回退）**：委托 `src/host/seat.mjs` 的长期座位守卫，保留向后回退能力。
 
-短事务状态统一存放在 `<dataRoot>/.shiori-tx/`（`write-coordinator.mjs` 与 `tx-coordinator.mjs` 共用状态格式）：协调目录被文件/链接占用、不可写、`state.json` 损坏/缺失或存在恢复未完成标记（含 `recovery-incomplete.json`）时，协调器与 `src/sparks/store.mjs` 写入口**一律 fail-closed** 拒写，不触碰正文。底层 `src/storage/lockfile.mjs` 通过 `AsyncLocalStorage` 维护多锁路径重入栈，支持不同锁目录嵌套加锁并在同路径非栈顶重入时报错防死锁。
+短事务状态统一存放在 `<dataRoot>/.shiori-tx/`（`write-coordinator.mjs` 与 `tx-coordinator.mjs` 共用状态格式）：协调目录被文件/链接占用、不可写、既有协调目录缺失或损坏 `state.json`（含重启后）、或存在恢复未完成标记（含 `recovery-incomplete.json`）时，协调器以及 `src/sparks/store.mjs`、`src/storage/groups.mjs` 写入口**一律 fail-closed** 拒写，不触碰正文；并发进程若命中其他存活写者的正常 `committing` 临界窗口，会先等待 `<dataRoot>/.shiori-lock` 释放后再于锁内复核状态。只读打开、只读查询与只读/恢复挂起态的自动评估均保持零落盘。底层 `src/storage/lockfile.mjs` 通过 `AsyncLocalStorage` 维护多锁路径重入栈，支持不同锁目录嵌套加锁并在同路径非栈顶重入时报错防死锁。
 
 配套的写入与恢复原语：
 

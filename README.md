@@ -75,7 +75,7 @@ dsh --profile web --dump-config
 > 以下仅保留最新大版本摘要；`0.6.x` 及更早版本完整记录已拆移至 [CHANGELOG.md](CHANGELOG.md)。
 
 <details open>
-<summary><b>0.7</b></summary>
+<summary><b>v0.7.0</b></summary>
 
 - **双宿主按授权共享与 Antigravity 独立可用**：新增 Antigravity 原生插件（钩子、stdio MCP 与「Shiori 记忆」原生 MCP App 管理面板），既可与 DSH 同机按授权共享同一记忆库，也可不装 DSH 独立完成初始化、管理与双向受控写入；支持多根工作区一致授权核验、首次勾选共享人设卡、按工作区与宿主分别设置默认人设与实时撤权。Antigravity 已有对话禁止中途换卡。
 - **管理面板与主题隔离**：DSH 管理面板（wire 28）与 Antigravity 原生 MCP App 面板均支持全量记忆、冲突、共享与设置管理，同时把授权/裁决等管理通道与模型工具严格隔离；新增双端亮暗色四组合主题隔离、三栏冲突对照与原地编辑合并、闪回图谱跨簇连线与撤销，以及大白话召回诊断。
