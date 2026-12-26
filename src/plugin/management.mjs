@@ -844,6 +844,7 @@ export function createManagement(deps) {
         if (!row) fail("NOT_FOUND", "该专题已不存在，请刷新");
         extra.topic = {
           key: row.key, title: row.title, summary: row.summary, content: row.body, binding,
+          visibility: (row.visibility === "public" || row.extra?.visibility === "public") ? "public" : "private",
           version: row.revision, updated: row.updated, archivedAt: row.archivedAt ?? null,
           origin: row.createdIn ? { session: row.createdIn, created: row.createdOn ?? null, harness: row.createdByHost ?? null } : null,
           archiveKnown: row.archiveOrigin === "auto-inactive" || !!row.archivedAt && row.archivedAt === row.archiveRecord,

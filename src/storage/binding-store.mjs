@@ -13,7 +13,7 @@
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
-import { invalidInput, invalidState } from "./errors.mjs";
+import { invalidInput, invalidState, revisionConflict } from "./errors.mjs";
 import { atomicReplace, decodeUtf8Strict, hasLoneSurrogate, readFileOrNull } from "./fsutil.mjs";
 import { withLock } from "./lockfile.mjs";
 import { comparableRoot, resolveWithLinks } from "./path-canon.mjs";
@@ -455,12 +455,21 @@ export function createBindingStore({
     return structuredClone(doc.personas);
   }
 
+function validateExpectedEpoch(expectedEpoch) {
+  if (expectedEpoch === undefined || expectedEpoch === null) return null;
+  if (!Number.isInteger(expectedEpoch) || expectedEpoch < 0) {
+    throw invalidInput("expectedEpoch must be a non-negative integer", { expectedEpoch });
+  }
+  return expectedEpoch;
+}
+
   async function setGrant({
     personaId,
     granted = true,
     hosts = null,
     workspaces = null,
     preserveWorkspaces = false,
+    expectedEpoch = null,
     actorId = "trusted-admin",
   } = {}) {
     validatePersonaId(personaId);
@@ -473,8 +482,9 @@ export function createBindingStore({
     if (typeof preserveWorkspaces !== "boolean") {
       throw invalidInput("preserveWorkspaces must be a boolean", { preserveWorkspaces });
     }
+    const expectedEpochNum = validateExpectedEpoch(expectedEpoch);
     if (!granted) {
-      return revokeGrant({ personaId, actorId });
+      return revokeGrant({ personaId, expectedEpoch: expectedEpochNum, actorId });
     }
     const nextHosts = normalizeHostsList(hosts);
     const normalizedInputWorkspaces = preserveWorkspaces ? null : normalizeWorkspacesFilter(workspaces);
@@ -484,6 +494,13 @@ export function createBindingStore({
       const doc = await readGrantsDoc();
       const prev = hasOwnKey(doc.personas, personaId) ? doc.personas[personaId] : null;
       const prevEpoch = prev ? prev.epoch : 0;
+      if (expectedEpochNum !== null && prevEpoch !== expectedEpochNum) {
+        throw revisionConflict("grant epoch mismatch", {
+          personaId,
+          expectedEpoch: expectedEpochNum,
+          actualEpoch: prevEpoch,
+        });
+      }
 
       // preserveWorkspaces=true 且已有记录时，在存储锁内保留既有 workspaces 白名单与 revokedWorkspaces，
       // 避免仅切换宿主权限时误清空工作区限制或恢复被撤权目录。
@@ -554,12 +571,14 @@ export function createBindingStore({
     addWorkspaces = null,
     revokeWorkspaces = null,
     restoreWorkspaces = null,
+    expectedEpoch = null,
     actorId = "trusted-admin",
   } = {}) {
     validatePersonaId(personaId);
     if (RESERVED_PROTO_KEYS.has(personaId)) {
       throw invalidInput(`personaId "${personaId}" is a reserved property name`, { personaId });
     }
+    const expectedEpochNum = validateExpectedEpoch(expectedEpoch);
     const actor = requireNonEmptyString(actorId, "actorId");
     const normAddHosts = addHosts !== null && addHosts !== undefined ? normalizeHostsList(addHosts) : [];
     const normRemoveHosts = removeHosts !== null && removeHosts !== undefined ? normalizeHostsList(removeHosts) : [];
@@ -577,6 +596,14 @@ export function createBindingStore({
     return withSharedLock(async () => {
       const doc = await readGrantsDoc();
       const prev = hasOwnKey(doc.personas, personaId) ? doc.personas[personaId] : null;
+      const prevEpoch = prev ? prev.epoch : 0;
+      if (expectedEpochNum !== null && prevEpoch !== expectedEpochNum) {
+        throw revisionConflict("grant epoch mismatch", {
+          personaId,
+          expectedEpoch: expectedEpochNum,
+          actualEpoch: prevEpoch,
+        });
+      }
       const base = prev ?? {
         granted: false,
         epoch: 0,
@@ -589,7 +616,11 @@ export function createBindingStore({
       if (normSetHosts !== null) {
         nextHosts = [...normSetHosts];
       } else {
-        const hostSet = new Set(base.hosts);
+        // 若此前被整卡撤销（granted=false 且并非仅因白名单工作区清空），不得复活旧 hosts 中未操作的宿主。
+        const effectivePrevHosts = (base.granted || (Array.isArray(base.workspaces) && base.workspaces.length === 0))
+          ? base.hosts
+          : [];
+        const hostSet = new Set(effectivePrevHosts);
         for (const h of normAddHosts) hostSet.add(h);
         for (const h of normRemoveHosts) hostSet.delete(h);
         nextHosts = [...hostSet].sort();
@@ -669,6 +700,7 @@ export function createBindingStore({
     host = null,
     workspacePath = null,
     seedLocalHostIfAbsent = null,
+    expectedEpoch = null,
     actorId = "trusted-admin",
   } = {}) {
     validatePersonaId(personaId);
@@ -679,6 +711,7 @@ export function createBindingStore({
     if (seedLocalHostIfAbsent !== null && seedLocalHostIfAbsent !== undefined) {
       validateHostName(seedLocalHostIfAbsent);
     }
+    const expectedEpochNum = validateExpectedEpoch(expectedEpoch);
     const canonicalWs = workspacePath !== null && workspacePath !== undefined
       ? normalizeWorkspacePath(workspacePath, "workspacePath")
       : null;
@@ -696,6 +729,14 @@ export function createBindingStore({
         updatedAt: null,
         updatedBy: null,
       };
+      const actualEpoch = hadEntry ? prev.epoch : 0;
+      if (expectedEpochNum !== null && actualEpoch !== expectedEpochNum) {
+        throw revisionConflict("grant epoch mismatch", {
+          personaId,
+          expectedEpoch: expectedEpochNum,
+          actualEpoch,
+        });
+      }
 
       const nextEpoch = prev.epoch + 1;
       let nextHosts = [...prev.hosts];

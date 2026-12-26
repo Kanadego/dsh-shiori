@@ -36,8 +36,10 @@ function resolveEffectivePersonaCap(settings, defaultMaxChars) {
   return defaultMaxChars;
 }
 
-function resolveStrictExpectedRevision(rawExpected, fallbackCurrent, { allowServiceToken = false, extractRawHex = false } = {}) {
-  if (rawExpected === undefined) return fallbackCurrent;
+function resolveStrictExpectedRevision(rawExpected, { allowServiceToken = false, extractRawHex = false } = {}) {
+  if (rawExpected === undefined) {
+    throw makeAppError("INVALID_INPUT", "缺少 expectedRevision，请刷新页面获取最新修订号后再保存。");
+  }
   if (rawExpected === null) return null;
   if (typeof rawExpected !== "string") {
     throw makeAppError("INVALID_INPUT", "expectedRevision 格式无效，请刷新页面获取最新修订号后再保存。");
@@ -1331,7 +1333,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
       const expectedRevision = createOnly
         ? null
-        : resolveStrictExpectedRevision(payload.expectedRevision, current.revision, { allowServiceToken: false });
+        : resolveStrictExpectedRevision(payload.expectedRevision, { allowServiceToken: false });
 
       const committed = await personaAdapter.commit({
         operationId: nextOpId(createOnly ? "ag-persona-create" : "ag-persona-save"),
@@ -1391,8 +1393,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
     const revision = await runShortTx(dataRoot, async (realRoot) => {
       const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, now });
-      const cur = await service.readCore();
-      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, cur.revision, {
+      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, {
         allowServiceToken: true,
         extractRawHex: false,
       });
@@ -1547,8 +1548,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       if (existing === null) {
         throw makeAppError("NOT_FOUND", `专题「${key}」不存在。`);
       }
-      const { ownerScope, revision: currentRevision, parsed } = existing;
-      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, currentRevision, {
+      const { ownerScope, parsed } = existing;
+      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, {
         allowServiceToken: true,
         extractRawHex: true,
       });
@@ -1627,7 +1628,11 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       if (existing === null) {
         throw makeAppError("NOT_FOUND", `专题「${key}」不存在。`);
       }
-      const { ownerScope, revision: currentRevision, parsed } = existing;
+      const { ownerScope, parsed } = existing;
+      const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, {
+        allowServiceToken: true,
+        extractRawHex: true,
+      });
       const extra = extractTopicExtra(parsed.meta);
       const iso = now().toISOString();
       if (payload.archive) {
@@ -1640,7 +1645,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         changes: [{
           kind: "topic",
           key,
-          expectedRevision: currentRevision,
+          expectedRevision,
           topic: {
             title: parsed.meta.title,
             summary: parsed.meta.summary,
@@ -1753,6 +1758,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     if (!scopeId) throw makeAppError("INVALID_INPUT", "缺少人设作用域 scopeId。");
     if (!id) throw makeAppError("INVALID_INPUT", "缺少闪回卡 ID。");
     if (!isPlainRecord(payload.patch)) throw makeAppError("INVALID_INPUT", "patch 必须是对象。");
+    if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) {
+      throw makeAppError("INVALID_INPUT", "缺少有效的 expectedRevision，请刷新页面获取最新修订号后再保存。");
+    }
 
     const { openSparkStore } = await loadMod("src/sparks/store.mjs");
     await runShortTx(dataRoot, async (realRoot) => {
@@ -1761,7 +1769,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const opId = nextOpId("ag-spark-update");
         const opts = {
           operationId: opId,
-          ...(Number.isInteger(payload.expectedRevision) ? { expectedRevision: payload.expectedRevision } : {}),
+          expectedRevision: payload.expectedRevision,
         };
         if (payload.patch.state === "archived") {
           await store.forget(id, { mode: "archive", ...opts });
@@ -2122,8 +2130,49 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const personaId = nonEmptyString(payload.personaId);
         if (!personaId) throw makeAppError("INVALID_INPUT", "缺少 personaId。");
         if (typeof payload.granted !== "boolean") throw makeAppError("INVALID_INPUT", "granted 必须是布尔值。");
+        if (payload.host !== undefined && payload.host !== null && !VALID_HOSTS.includes(payload.host)) {
+          throw makeAppError("INVALID_INPUT", "host 参数无效，仅支持 dsh 或 antigravity。");
+        }
+        if (payload.expectedEpoch !== undefined && payload.expectedEpoch !== null
+          && (!Number.isInteger(payload.expectedEpoch) || payload.expectedEpoch < 0)) {
+          throw makeAppError("INVALID_INPUT", "expectedEpoch 必须是非负整数。");
+        }
+        const expectedEpoch = Number.isInteger(payload.expectedEpoch) ? payload.expectedEpoch : null;
+        const targetHost = VALID_HOSTS.includes(payload.host) ? payload.host : null;
+        const targetWorkspace = nonEmptyString(payload.workspacePath);
+
         const { wasUnshared, seeded } = await seedLocalDshBaselineIfUnshared(realRoot, store, actorId);
-        if (payload.granted) {
+        let lockExpectedEpoch = expectedEpoch;
+        if (expectedEpoch !== null && wasUnshared) {
+          if (expectedEpoch !== 0) {
+            throw makeAppError("REVISION_CONFLICT", "授权状态已变更，请刷新后重试。", {
+              expectedEpoch,
+              actualEpoch: 0,
+            });
+          }
+          lockExpectedEpoch = null;
+        }
+        const epochOpt = lockExpectedEpoch !== null ? { expectedEpoch: lockExpectedEpoch } : {};
+
+        if (targetHost !== null) {
+          // 局部单宿主增量语义：锁内仅修改目标宿主，完整保留另一宿主、workspaces 白名单与 revokedWorkspaces
+          if (payload.granted) {
+            await store.patchGrant({
+              personaId,
+              addHosts: [targetHost],
+              ...epochOpt,
+              actorId,
+            });
+          } else {
+            await store.revokeGrant({
+              personaId,
+              host: targetHost,
+              ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
+              ...epochOpt,
+              actorId,
+            });
+          }
+        } else if (payload.granted) {
           const prev = await store.getGrant(personaId);
           const hosts = Array.isArray(payload.hosts) && payload.hosts.length > 0
             ? [...new Set(payload.hosts.filter((h) => VALID_HOSTS.includes(h)))]
@@ -2139,8 +2188,13 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
           if (payload.workspaces === undefined && prev?.granted === true && removedHosts.length > 0 && addedHosts.length === 0) {
             // 仅收缩宿主时逐个调用 revokeGrant，锁内完整保留 workspaces 与 revokedWorkspaces
-            for (const removedHost of removedHosts) {
-              await store.revokeGrant({ personaId, host: removedHost, actorId });
+            for (let ri = 0; ri < removedHosts.length; ri += 1) {
+              await store.revokeGrant({
+                personaId,
+                host: removedHosts[ri],
+                ...(ri === 0 ? epochOpt : {}),
+                actorId,
+              });
             }
           } else {
             const nextWorkspaces = payload.workspaces !== undefined
@@ -2152,16 +2206,29 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
               hosts: resolvedHosts,
               workspaces: nextWorkspaces,
               ...(payload.workspaces === undefined ? { preserveWorkspaces: true } : {}),
+              ...epochOpt,
+              actorId,
+            });
+          }
+        } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
+          const revokeHosts = [...new Set(payload.hosts.filter((h) => VALID_HOSTS.includes(h)))];
+          if (revokeHosts.length === 0) {
+            throw makeAppError("INVALID_INPUT", "hosts 包含无效的宿主标识。");
+          }
+          for (let ri = 0; ri < revokeHosts.length; ri += 1) {
+            await store.revokeGrant({
+              personaId,
+              host: revokeHosts[ri],
+              ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
+              ...(ri === 0 ? epochOpt : {}),
               actorId,
             });
           }
         } else {
-          const targetHost = VALID_HOSTS.includes(payload.host) ? payload.host : null;
-          const targetWorkspace = nonEmptyString(payload.workspacePath);
           await store.revokeGrant({
             personaId,
-            ...(targetHost !== null ? { host: targetHost } : {}),
             ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
+            ...epochOpt,
             actorId,
           });
         }

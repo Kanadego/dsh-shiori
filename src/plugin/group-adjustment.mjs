@@ -66,6 +66,7 @@ export function directoryForPanel(snapshot, entries, binding) {
     expansion: { signature: snapshot.signature, diagnostics: snapshot.projection.diagnostics },
     topics: snapshot.topics.map(t => ({
       key: t.key, title: t.title, summary: t.summary, updated: t.updated, group: t.scopeId === snapshot.activeScopeId ? t.group : [],
+      visibility: (t.visibility === "public" || t.extra?.visibility === "public") ? "public" : "private",
       indexVisibility: t.indexVisibility ?? "follow", groupLocked: t.groupLocked ?? false,
       pinned: t.pinned, archived: !!t.archivedAt, retention: t.retention,
       writableScope: t.scopeId === snapshot.activeScopeId,

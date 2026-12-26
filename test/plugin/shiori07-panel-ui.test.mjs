@@ -1755,6 +1755,7 @@ test("V07 写接口返回 UNAVAILABLE 时严格 fail-closed：不报成功、保
 
   await tap(shMount.panel, "#btnOpenWizardInline");
   assert.ok(shMount.panel.find(".si-dialog"), "向导弹窗应打开");
+  await tap(shMount.panel, "[data-wiz-card=\"amber\"]");
   await tap(shMount.panel, "#btnSaveWizard");
   assert.match(textOf(shMount.panel), /保存共享选择失败/);
   assert.ok(!textOf(shMount.panel).includes("已保存共享选择"), "UNAVAILABLE 时不得提示已保存共享选择");
@@ -1939,6 +1940,409 @@ test("0.7 真实后端集成（无 v07Context 桩）：默认插件详情渲染 
   await waitIdle(() => textOf(panel).includes("活跃闪回"));
   assert.ok(textOf(panel).includes("暂未聊到"), "召回诊断应映射真实 attribution.kind 为中文归因标签");
   assert.deepEqual(errors, [], "全流程直连真实后端不应产生任何协议错误");
+});
+
+test("0.7 五轮复审回归（G4/G5/G6/G7/G8 + 三条全局约束）：专题加载门控、合法清空、简介保正文、分组后即编、无变更/超预算、公开标签、人设/核心防错配与向导最小增量", async t => {
+  const { mkdtemp, rm, mkdir } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { createShioriPluginController } = await import("../../src/plugin/controller.mjs");
+  const { createShioriService } = await import("../../src/service/index.mjs");
+
+  const base = await mkdtemp(path.join(os.tmpdir(), "shiori07-r5-ui-"));
+  t.after(async () => rm(base, { recursive: true, force: true }));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const entries = [];
+  const bindings = () => ({
+    registerSystemSection() { return true; },
+    registerAssembleWaterfall() { return true; },
+    registerPreStep() { return true; },
+    subscribeSessionEvents() { return true; },
+    async registerTool(tDef) { entries.push(tDef); return true; },
+    async loadCreateUserMessage() { return (x) => x; },
+    disposeAll() { return { disposed: true, errors: [] }; },
+    get diagnostics() { return { registeredSections: [], registeredTools: entries, waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+  const ctx = { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} };
+  const ctrl = await createShioriPluginController(ctx, {
+    mode: "active", allowActive: true, toolMode: "full",
+    dataRoot, stateRoot, ownerId: "local", defaultPersona: "alpha",
+    organize: { enabled: true }, forgetting: { enabled: true }, l2: { enabled: true },
+    semantic: { provider: "none" },
+  }, { bindings });
+  await ctrl.start();
+  t.after(async () => ctrl.stop());
+
+  const owner = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "r5-ui-s1", header: { origin: "main" } } };
+  const api = ctrl.management;
+  const subagentTool = (name, args = {}) => {
+    const entry = entries.find((item) => item.name === name);
+    assert.ok(entry, "missing DSH tool " + name);
+    return entry.execute(args, { agent: { session: { id: "r5-sub", header: { origin: "subagent", delegationDepth: 1 } } } });
+  };
+
+  await api.executeTool(owner, { name: "soul_update", args: { content: "# alpha\n初始人设", expectedRevision: null } });
+  await api.executeTool(owner, { name: "soul_update", args: { content: "# beta\n未加载卡真实正文", expectedRevision: null }, createCard: "beta" });
+  await api.executeTool(owner, { name: "core_write", args: { content: "# 核心\n初始核心", expectedRevision: null } });
+  await api.executeTool(owner, { name: "group_manage", args: { action: "create", key: "grp-work", title: "工作组", summary: "工作资料", order: 10 } });
+
+  const svc = await createShioriService({ root: dataRoot, activeScopeId: "alpha" });
+  await svc.mutate({
+    operationId: "r5-seed-topics",
+    changes: [
+      {
+        kind: "topic", key: "t-priv", expectedRevision: null, text: "宝贵私密正文",
+        topic: { title: "私密专题", summary: "私密简介，这段摘要故意写得非常非常长以便整理建议可以建议精简它的长度用于测试保存简介不会清空未加载的专题正文内容", updated: "2026-12-26T00:00:00.000Z", visibility: "private" },
+      },
+      {
+        kind: "topic", key: "t-pub", expectedRevision: null, text: "公开可读正文",
+        topic: { title: "公开专题", summary: "对外可读简介", updated: "2026-12-26T00:00:00.000Z", visibility: "public" },
+      },
+    ],
+  });
+
+  // G7 后端 + 子代理实读对照
+  const pubRead = await subagentTool("memory_read", { topic: "t-pub" });
+  assert.ok(JSON.stringify(pubRead).includes("公开可读正文"), "子代理应能读公开专题");
+  await assert.rejects(() => subagentTool("memory_read", { topic: "t-priv" }), "子代理不得读私密专题");
+
+  // 构造可注入延迟/失败/并发写入的真实桥接
+  let delayTopicKey = null;
+  let releaseTopicLoad = null;
+  let failTopicKeyOnce = null;
+  let delayCardRef = false;
+  let releaseCardLoad = null;
+  let failCardRefOnce = false;
+  let interceptToolWrite = null;
+  const errors = [];
+  const executedPlans = [];
+  let inflight = 0;
+
+  const dsh = {
+    listSessions: async () => null,
+    listWorkspaces: () => [],
+    call: async (method, _sid, payload) => {
+      inflight += 1;
+      try {
+        if (method === "executePlan") executedPlans.push(payload);
+        if (method === "getMemoryView" && payload?.topicKey && payload.topicKey === failTopicKeyOnce) {
+          failTopicKeyOnce = null;
+          throw Object.assign(new Error("模拟详情读取失败"), { code: "IO_ERROR" });
+        }
+        if (method === "getMemoryView" && payload?.topicKey && payload.topicKey === delayTopicKey) {
+          await new Promise(resolve => { releaseTopicLoad = resolve; });
+          delayTopicKey = null;
+        }
+        if (method === "getMemoryView" && payload?.cardRef && failCardRefOnce) {
+          failCardRefOnce = false;
+          throw Object.assign(new Error("模拟跨卡读取失败"), { code: "IO_ERROR" });
+        }
+        if (method === "getMemoryView" && payload?.cardRef && delayCardRef) {
+          await new Promise(resolve => { releaseCardLoad = resolve; });
+          delayCardRef = false;
+        }
+        const result = await api[method](owner, payload ?? {});
+        if (method === "executeTool" && interceptToolWrite) {
+          const fn = interceptToolWrite;
+          interceptToolWrite = null;
+          await fn(payload, result);
+        }
+        return result;
+      } catch (err) {
+        errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
+        throw err;
+      } finally {
+        inflight -= 1;
+      }
+    },
+    sidebarEntry: { refresh: () => null, isRegistered: () => true },
+  };
+
+  const harness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+  const status = await api.getStatus(owner, {});
+  const panel = await harness.mount({ tab: "topics", modeStatus: status, dsh, slotProps: { workbench: true } });
+  t.after(() => { try { panel.unmount(); } catch {} });
+  const waitIdle = async (pred = () => true) => {
+    for (let i = 0; i < 400; i++) {
+      await panel.flush();
+      panel.rerender();
+      if (inflight === 0 && pred()) return;
+      await new Promise(r => realSetTimeout(r, 15));
+    }
+    await panel.flush();
+    panel.rerender();
+  };
+  panel.render();
+  await waitIdle(() => Boolean(panel.find("#btnEditTopicMock")));
+
+  // G7：列表与详情正确区分「公开」与「私人」
+  assert.match(panel.textOf('[data-pick-topic="t-pub"]'), /公开/);
+  assert.match(panel.textOf('[data-pick-topic="t-priv"]'), /私人/);
+
+  // G4 + G6：默认选中第一篇直接点“编辑正文”并原样保存 -> 保留原文、不调用 executePlan、零 RPC 错误
+  const executedBeforeNoop = executedPlans.length;
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  assert.equal(panel.find("#dlgEditTopicBody").attributes.value, "宝贵私密正文");
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+  assert.equal(executedPlans.length, executedBeforeNoop, "无变更保存不得调用 executePlan");
+  assert.equal((await api.getMemoryView(owner, { topicKey: "t-priv" })).topic.content, "宝贵私密正文");
+  assert.deepEqual(errors, []);
+
+  // G4（加载中禁用 + 加载失败禁用/重试）：点选 t-pub 时先模拟失败，再在加载中立即点编辑
+  failTopicKeyOnce = "t-pub";
+  panel.click('[data-pick-topic="t-pub"]');
+  await waitIdle(() => Boolean(panel.find("#btnRetryTopicReader")));
+  assert.match(textOf(panel), /加载专题正文失败/);
+  // 失败状态下点编辑并再次拦截重试使其处于 loading 态
+  delayTopicKey = "t-pub";
+  panel.click("#btnEditTopicMock");
+  await settle(panel, 3);
+  assert.ok(panel.find("#dlgSaveTopicBody"), "编辑弹窗应打开");
+  assert.equal(panel.find("#dlgSaveTopicBody").getAttribute("disabled"), "true", "加载期间必须禁用保存正文按钮");
+  // 加载期间强行点击保存也不得提交
+  panel.click("#dlgSaveTopicBody");
+  await settle(panel, 2);
+  assert.ok(panel.find("#dlgSaveTopicBody"), "加载中点击保存不得关闭弹窗或提交");
+  releaseTopicLoad();
+  await waitIdle(() => panel.find("#dlgSaveTopicBody")?.getAttribute("disabled") !== "true");
+  assert.equal(panel.find("#dlgEditTopicBody").attributes.value, "公开可读正文", "加载完成后应自动填充正文");
+  assert.match(panel.textOf(".col-reader"), /公开/, "详情页应显示公开标签");
+  // 合法清空正文后再改回，确认合法空正文允许保存
+  panel.change("#dlgEditTopicBody", "");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+  assert.equal((await api.getMemoryView(owner, { topicKey: "t-pub" })).topic.content, "", "合法清空正文应被允许");
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  assert.equal(panel.find("#dlgEditTopicBody").attributes.value, "");
+  panel.change("#dlgEditTopicBody", "公开恢复正文");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+  assert.equal((await api.getMemoryView(owner, { topicKey: "t-pub" })).topic.content, "公开恢复正文");
+
+  // G5：带分组新建 -> 立即编辑正文 -> 移出分组 -> 立即编辑正文 -> 再移入分组 -> 立即编辑正文
+  panel.click("#btnNewTopic");
+  await waitIdle(() => Boolean(panel.find("#dlgTopicTitle")));
+  panel.change("#dlgTopicTitle", "带组即时编");
+  panel.change("#dlgTopicSummary", "验证版本同步");
+  panel.change("#dlgTopicGroupParent", "grp-work");
+  panel.change("#dlgTopicBody", "版本一");
+  await settle(panel, 2);
+  panel.click("#dlgSaveNewTopic");
+  await waitIdle(() => !panel.find("#dlgTopicTitle"));
+
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  panel.change("#dlgEditTopicBody", "版本二");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+
+  panel.click("#btnOrganizeTopicGroup");
+  await waitIdle(() => Boolean(panel.find("#dlgTopicGroup")));
+  panel.change("#dlgTopicGroup", "");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicGroup");
+  await waitIdle(() => !panel.find("#dlgTopicGroup"));
+
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  panel.change("#dlgEditTopicBody", "版本三");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+
+  panel.click("#btnOrganizeTopicGroup");
+  await waitIdle(() => Boolean(panel.find("#dlgTopicGroup")));
+  panel.change("#dlgTopicGroup", "grp-work");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicGroup");
+  await waitIdle(() => !panel.find("#dlgTopicGroup"));
+
+  panel.click("#btnEditTopicMock");
+  await waitIdle(() => Boolean(panel.find("#dlgEditTopicBody")));
+  panel.change("#dlgEditTopicBody", "版本四");
+  await settle(panel, 2);
+  panel.click("#dlgSaveTopicBody");
+  await waitIdle(() => !panel.find("#dlgEditTopicBody"));
+
+  const createdKey = (await api.getMemoryView(owner, { includeDirectory: true })).directory.topics.find(x => x.title === "带组即时编").key;
+  assert.equal((await api.getMemoryView(owner, { topicKey: createdKey })).topic.content, "版本四");
+
+  // 约束二（未加载人设卡防空提交与防空复制 + 失败重试）
+  panel.click('[data-goto="persona"]');
+  await waitIdle(() => Boolean(panel.find("#txtPersonaBody")));
+  delayCardRef = true;
+  panel.click('[data-pick-persona="beta"]');
+  await settle(panel, 3);
+  assert.equal(panel.find("#btnSavePersona").getAttribute("disabled"), "true", "未加载人设卡必须禁用保存按钮");
+  assert.equal(panel.find("#btnCopyPersona").getAttribute("disabled"), "true", "未加载人设卡必须禁用复制按钮");
+  releaseCardLoad();
+  await waitIdle(() => panel.find("#btnSavePersona")?.getAttribute("disabled") !== "true");
+  assert.match(panel.find("#txtPersonaBody").attributes.value, /未加载卡真实正文/);
+
+  // 2) G4 同源（整理建议编辑简介）：未加载专题先自动加载正文再保存简介，加载失败则中止保存且不清空正文
+  const sumErrors = [];
+  let sumInflight = 0;
+  let failSumDetailOnce = true;
+  const sumDsh = {
+    listSessions: async () => null,
+    listWorkspaces: () => [],
+    call: async (method, _sid, payload) => {
+      sumInflight += 1;
+      try {
+        if (method === "getMemoryView" && payload?.topicKey === "t-priv" && failSumDetailOnce) {
+          failSumDetailOnce = false;
+          throw Object.assign(new Error("模拟简介编辑前详情失败"), { code: "IO_ERROR" });
+        }
+        return await api[method](owner, payload ?? {});
+      } catch (err) {
+        sumErrors.push({ method, code: err?.code, message: err?.message });
+        throw err;
+      } finally {
+        sumInflight -= 1;
+      }
+    },
+    sidebarEntry: { refresh: () => null, isRegistered: () => true },
+  };
+  const sumHarness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+  const sumPanel = await sumHarness.mount({ tab: "curation", modeStatus: await api.getStatus(owner, {}), dsh: sumDsh, slotProps: { workbench: true } });
+  t.after(() => { try { sumPanel.unmount(); } catch {} });
+  const waitSumIdle = async (pred = () => true) => {
+    for (let i = 0; i < 80; i++) {
+      await sumPanel.flush();
+      sumPanel.rerender();
+      if (sumInflight === 0 && pred()) return;
+      await new Promise(r => realSetTimeout(r, 15));
+    }
+    await sumPanel.flush();
+    sumPanel.rerender();
+  };
+  sumPanel.render();
+  await waitSumIdle(() => Boolean(sumPanel.find('[data-sg-edit-summary]')));
+  // 此时尚未进入过专题页，t-priv 为未加载状态；首次点击编辑简介触发加载并模拟失败 -> 禁止保存，不清空正文
+  sumPanel.click('[data-sg-edit-summary]');
+  await waitSumIdle(() => Boolean(sumPanel.find("#btnRetryEditSummaryLoad")));
+  assert.equal(sumPanel.find("#dlgSaveSummary").getAttribute("disabled"), "true", "详情加载失败时必须禁用保存简介按钮");
+  // 点击重试加载成功后自动启用并保存精简简介，且原正文「宝贵私密正文」完整保留
+  sumPanel.click("#btnRetryEditSummaryLoad");
+  await waitSumIdle(() => sumPanel.find("#dlgSaveSummary")?.getAttribute("disabled") !== "true");
+  sumPanel.change("#dlgNewSummary", "精简后的私密简介");
+  await settle(sumPanel, 2);
+  sumPanel.click("#dlgSaveSummary");
+  await waitSumIdle(() => !sumPanel.find("#dlgNewSummary"));
+  const afterSummaryTopic = (await api.getMemoryView(owner, { topicKey: "t-priv" })).topic;
+  assert.equal(afterSummaryTopic.summary, "精简后的私密简介");
+  assert.equal(afterSummaryTopic.content, "宝贵私密正文", "未加载专题直接改简介必须先加载正文，绝不清空原文");
+
+  // 切回 alpha 并验证 G8（人设与核心穿插外部并发写入，不得静默覆盖）
+  panel.click('[data-pick-persona="alpha"]');
+  await waitIdle();
+  const errorsBeforeG8 = errors.length;
+  interceptToolWrite = async (_p, res) => {
+    await api.executeTool(owner, { name: "soul_update", args: { content: "外部并发人设", expectedRevision: res.revision } });
+  };
+  panel.change("#txtPersonaBody", "DSH-人设一");
+  await settle(panel, 2);
+  panel.click("#btnSavePersona");
+  await waitIdle();
+  panel.change("#txtPersonaBody", "DSH-人设二");
+  await settle(panel, 2);
+  panel.click("#btnSavePersona");
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "外部并发人设", "G8：人设穿插并发写入不得被下一次保存静默覆盖");
+  assert.ok(errors.length > errorsBeforeG8, "过期版本应被服务端拒绝");
+
+  panel.click('[data-goto="core"]');
+  await waitIdle(() => Boolean(panel.find("#txtCoreBody")));
+  interceptToolWrite = async (_p, res) => {
+    await api.executeTool(owner, { name: "core_write", args: { content: "外部并发核心", expectedRevision: res.revision } });
+  };
+  panel.change("#txtCoreBody", "DSH-核心一");
+  await settle(panel, 2);
+  panel.click("#btnSaveCore");
+  await waitIdle();
+  panel.change("#txtCoreBody", "DSH-核心二");
+  await settle(panel, 2);
+  panel.click("#btnSaveCore");
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l1.body, "外部并发核心", "G8：核心穿插并发写入不得被下一次保存静默覆盖");
+});
+
+test("0.7 五轮复审回归（桩场景）：G6 超预算提示、G4 整理建议编辑简介先加载防清空、G8 committed=false 不报成功、约束三向导最小增量", async t => {
+  // 1) G6 超预算：previewPlan 返回 executable:false + indexBudget.allowed:false，不调用 executePlan 且提示上限
+  const budgetCtx = fixture();
+  let execCount = 0;
+  const budgetMount = await mountPanel(t, budgetCtx, {
+    tab: "topics",
+    handlers: {
+      previewPlan: async () => ({
+        planId: "plan-over-budget", planDigest: "d-over", executable: false,
+        changedItems: 1, diff: [{ path: "topics/t1" }],
+        indexBudget: { allowed: false, hardCap: 10000, deltaChars: 350 },
+      }),
+      executePlan: async () => { execCount += 1; return { ok: true }; },
+    },
+  });
+  await tap(budgetMount.panel, "#btnEditTopicMock");
+  await fill(budgetMount.panel, "#dlgEditTopicBody", "修改后的正文");
+  await tap(budgetMount.panel, "#dlgSaveTopicBody");
+  assert.equal(execCount, 0, "超预算计划不得调用 executePlan");
+  assert.match(textOf(budgetMount.panel), /预算上限.*10,000/, "应展示实际预算上限提示");
+  assert.ok(budgetMount.panel.find("#dlgEditTopicBody"), "超预算失败后应保留编辑框");
+
+  // 2) G8 committed=false：受保护模式返回冲突回执时不得覆写本地正文或报成功
+  const cfWriteCtx = fixture();
+  const cfWriteMount = await mountPanel(t, cfWriteCtx, {
+    tab: "persona",
+    handlers: {
+      executeTool: async () => ({ ok: true, committed: false, status: "conflict", candidateId: "cf-new", frozen: true }),
+      listConflicts: async () => ({ ok: true, conflicts: cfWriteCtx.conflicts }),
+    },
+  });
+  await fill(cfWriteMount.panel, "#txtPersonaBody", "未提交草稿");
+  await tap(cfWriteMount.panel, "#btnSavePersona");
+  assert.ok(!textOf(cfWriteMount.panel).includes("已保存"), "committed=false 不得提示已保存");
+  assert.match(textOf(cfWriteMount.panel), /冲突处理/, "应提醒前往冲突处理");
+
+  // 3) 约束三：共享向导最小增量修改（两张卡仅改 beta，绝不触碰 alpha；零改动不发 RPC）
+  const wizCtx = fixture();
+  wizCtx.personas.push({
+    id: "beta", name: "贝塔", initial: "贝", sharedToAg: false, frozen: false,
+    body: "贝塔正文", coreBody: "", revision: "rev-b", coreRevision: null,
+    grants: [
+      { host: "DSH 端", workspace: "全部工作区", status: "active" },
+      { host: "Antigravity 端", workspace: "全部工作区", status: "revoked" },
+    ],
+  });
+  const shareCalls = [];
+  const wizMount = await mountPanel(t, wizCtx, {
+    tab: "sharing",
+    handlers: {
+      updateSharingAccess: async (payload) => {
+        shareCalls.push(payload);
+        return { ok: true, action: payload.action, authGen: 2, overview: {} };
+      },
+    },
+  });
+  // 打开后不改任何复选框直接点保存 -> 零 RPC
+  await tap(wizMount.panel, "#btnOpenWizardInline");
+  await tap(wizMount.panel, "#btnSaveWizard");
+  assert.equal(shareCalls.length, 0, "已有授权且未改动任何复选框时不得发覆写 RPC");
+  // 仅勾选 beta -> 只对 beta 发 onboarding-share，不携带未改动的 amber
+  await tap(wizMount.panel, "#btnOpenWizardInline");
+  await tap(wizMount.panel, '[data-wiz-card="beta"]');
+  await tap(wizMount.panel, "#btnSaveWizard");
+  assert.equal(shareCalls.length, 1);
+  assert.deepEqual(shareCalls[0], { action: "onboarding-share", personaIds: ["beta"], hosts: ["dsh", "antigravity"] });
 });
 function harnessChange(el, value) {
   if (el && typeof el.onchange === "function") el.onchange({ target: { value } });

@@ -58,6 +58,7 @@ const SERIAL_POOL_FILES = [
   "semantic/incremental.test.mjs",
   "semantic/daemon.test.mjs",
   "semantic/shiori07-daemon-bridge.test.mjs",
+  "storage/shiori07-compat-undo.test.mjs",
   "release/stage-regression.test.mjs",
 ];
 

@@ -8,13 +8,13 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   createMcpHandler,
@@ -273,17 +273,21 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
   assert.equal(dupIris.isError, true);
   assert.equal(dupIris.structuredContent.error.code, "ALREADY_EXISTS");
 
+  const amberRev0 = createIris.structuredContent.snapshot.personas.find((p) => p.id === "amber").revision;
   const saveAmber = await callRpc(handler, "savePersona", {
     personaId: "amber",
     content: "# 琥珀\n\n独立面板写入暗号：STANDALONE-AMBER-V2\n",
+    expectedRevision: amberRev0,
   });
   assert.equal(saveAmber.isError, undefined);
   assert.match(saveAmber.structuredContent.snapshot.personas.find((p) => p.id === "amber").content, /STANDALONE-AMBER-V2/);
 
   // 4) 保存核心记忆
+  const coreRev0 = saveAmber.structuredContent.snapshot.core.revision;
   const saveCoreRes = await callRpc(handler, "saveCore", {
     scopeId: "amber",
     content: "# 核心记忆\n\n- 长期偏好：STANDALONE-CORE-V2\n",
+    expectedRevision: coreRev0,
   });
   assert.equal(saveCoreRes.isError, undefined);
   assert.match(saveCoreRes.structuredContent.snapshot.core.body, /STANDALONE-CORE-V2/);
@@ -327,11 +331,22 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
   assert.equal(archTopic.visibility, "public");
   assert.match(archTopic.body, /PUBLIC-TOPIC-STANDALONE-BODY/);
 
-  const archRes = await callRpc(handler, "archiveTopic", { scopeId: "amber", key: "arch-guide", archive: true });
+  const archRes = await callRpc(handler, "archiveTopic", {
+    scopeId: "amber",
+    key: "arch-guide",
+    archive: true,
+    expectedRevision: archTopic.revision,
+  });
   assert.equal(archRes.isError, undefined);
-  assert.equal(archRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide").archived, true);
+  const archivedTopic = archRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide");
+  assert.equal(archivedTopic.archived, true);
 
-  const unarchRes = await callRpc(handler, "archiveTopic", { scopeId: "amber", key: "arch-guide", archive: false });
+  const unarchRes = await callRpc(handler, "archiveTopic", {
+    scopeId: "amber",
+    key: "arch-guide",
+    archive: false,
+    expectedRevision: archivedTopic.revision,
+  });
   assert.equal(unarchRes.isError, undefined);
   assert.equal(unarchRes.structuredContent.snapshot.topics.find((item) => item.key === "arch-guide").archived, false);
 
@@ -442,6 +457,7 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
   const blockedSave = await callRpc(handler, "savePersona", {
     personaId: "amber",
     content: "# 琥珀\n\n冻结期间尝试覆盖",
+    expectedRevision: currentAmber.revision,
   });
   assert.equal(blockedSave.isError, true);
   assert.equal(blockedSave.structuredContent.error.code, "CONFLICT_LOCKED");
@@ -770,7 +786,7 @@ test("审查修复回归（#3/#4/#5/#7/#8/#9/#10）：脱敏打开、冲突防�
   // #9 保存专题保留多分组并去重
   await callRpc(handler, "createGroup", { scopeId: "alpha", key: "first", title: "第一组" });
   await callRpc(handler, "createGroup", { scopeId: "alpha", key: "second", title: "第二组" });
-  await callRpc(handler, "createTopic", {
+  const multiCreated = await callRpc(handler, "createTopic", {
     scopeId: "alpha",
     key: "multi-grp",
     title: "多分组专题",
@@ -778,11 +794,13 @@ test("审查修复回归（#3/#4/#5/#7/#8/#9/#10）：脱敏打开、冲突防�
     group: ["first", "second"],
     content: "body-v1",
   });
+  const multiRev = multiCreated.structuredContent.snapshot.topics.find((x) => x.key === "multi-grp").revision;
   const saveMulti = await callRpc(handler, "saveTopic", {
     scopeId: "alpha",
     key: "multi-grp",
     group: ["first", "second", "first"],
     content: "body-v2",
+    expectedRevision: multiRev,
   });
   assert.equal(saveMulti.isError, undefined);
   assert.deepEqual(
@@ -897,6 +915,13 @@ test("panel.html CSP 约束、脚本文法与启动回执/多分组静态断言"
   assert.match(html, /evidence-truncated/);
   assert.match(html, /not-scored/);
   assert.match(html, /err\.code === "LIBRARY_CHANGED"/);
+  assert.match(html, /guardOriginLibrary/);
+  assert.match(html, /newTopicOriginLib/);
+  assert.match(html, /newGroupOriginLib/);
+  assert.match(html, /newPersonaOriginLib/);
+  assert.match(html, /newSparkOriginLib/);
+  assert.match(html, /host:\s*hostName/);
+  assert.match(html, /hasValidSparkRev/);
 });
 
 test("0.7 三轮复审回归（Q1/Q4）：跨面板与同后端切库拦截 LIBRARY_CHANGED、同库正常写、AG 漂移裁决重试幂等", async (t) => {
@@ -962,7 +987,8 @@ test("0.7 三轮复审回归（Q1/Q4）：跨面板与同后端切库拦截 LIBR
   // Q4（AG 侧）：漂移到 C 后手工合并，相同 operationId 原样重试幂等成功，异正文抛 OPERATION_CONFLICT
   const allow = () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true });
   const csB = createConflictStore({ dataRoot: libB, authorize: allow, verifyAdmin: allow });
-  const coreA = (await panel2.handleAction("saveCore", { scopeId: "alpha", content: "A", expectedLibraryId: initB.snapshot.libraryId })).snapshot.core;
+  const coreInitBRev = (await panel2.handleAction("getSnapshot", { scopeId: "alpha" })).core.revision;
+  const coreA = (await panel2.handleAction("saveCore", { scopeId: "alpha", content: "A", expectedRevision: coreInitBRev, expectedLibraryId: initB.snapshot.libraryId })).snapshot.core;
   const cand = await csB.recordCandidate({
     scopeId: "alpha", operationId: "ag-q4-cand", actor: "dsh",
     kind: "core", target: "core", base: "base", current: "A", proposed: "B",
@@ -1043,7 +1069,8 @@ test("0.7 二轮复审回归（R4/R5）：切库只读与可写均保目标库�
   const { createConflictStore } = await import("../../src/storage/conflict-store.mjs");
   const allow = () => ({ allowed: true, trustedAdmin: true, isAdmin: true, admin: true });
   const csB = createConflictStore({ dataRoot: libB, authorize: allow, verifyAdmin: allow });
-  const coreA = (await backendB.handleAction("saveCore", { scopeId: "beta", content: "A" })).snapshot.core;
+  const coreInitBetaRev = (await backendB.handleAction("getSnapshot", { scopeId: "beta" })).core.revision;
+  const coreA = (await backendB.handleAction("saveCore", { scopeId: "beta", content: "A", expectedRevision: coreInitBetaRev })).snapshot.core;
   const cand = await csB.recordCandidate({
     scopeId: "beta", operationId: "r5-cand", actor: "dsh",
     kind: "core", target: "core", base: "init", current: "A", proposed: "B",
@@ -1250,4 +1277,299 @@ test("0.7 四轮复审回归（F3a/F4b/F5/F7）：纯本地库首次共享保 DS
   });
   assert.equal(savedLong.ok, true);
   assert.equal(savedLong.snapshot.personas.find((p) => p.id === "alpha").chars, 13000);
+});
+
+test("0.7 五轮复审回归（G1/G2/G3）：缺失修订号拒写、单宿主增量授权防复活与跨库草稿全表单隔离", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-round5-ag-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const dataRootA = path.join(base, "lib-a");
+  const dataRootB = path.join(base, "lib-b");
+  const wsA = path.join(base, "ws-a");
+  const wsSub = path.join(wsA, "sub-revoked");
+  await mkdir(wsSub, { recursive: true });
+
+  const envA = {
+    PLUGIN_DATA: path.join(base, "pd-a"),
+    SHIORI_AG_CONFIG: path.join(base, "ag-a.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "state-a"),
+  };
+  const envB = {
+    PLUGIN_DATA: path.join(base, "pd-b"),
+    SHIORI_AG_CONFIG: path.join(base, "ag-b.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "state-b"),
+  };
+
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const backendA = createAppBackend({ env: envA });
+  const initA = await backendA.handleAction("initLibrary", {
+    dataRoot: dataRootA,
+    defaultPersona: "alpha",
+    writeMode: "controlled",
+    workspacePaths: [wsA],
+  });
+  const libA = initA.snapshot.libraryId;
+
+  // 1) G1：savePersona / saveCore / saveTopic / archiveTopic / updateSpark 省略 expectedRevision 一律报 INVALID_INPUT 且磁盘正文不变
+  await backendA.handleAction("createTopic", {
+    scopeId: "alpha",
+    key: "g1-note",
+    title: "G1 专题",
+    summary: "校验必填版本号",
+    content: "topic-v1",
+    expectedLibraryId: libA,
+  });
+  const sparkSaved = await backendA.handleAction("saveSpark", {
+    scopeId: "alpha",
+    title: "G1 闪回",
+    content: "spark-v1",
+    triggers: ["g1"],
+    expectedLibraryId: libA,
+  });
+  const sparkId = sparkSaved.spark.id;
+
+  const snapV1 = await backendA.handleAction("getSnapshot", { scopeId: "alpha" });
+  await backendA.handleAction("savePersona", {
+    personaId: "alpha",
+    content: "persona-v2",
+    expectedRevision: snapV1.personas.find((p) => p.id === "alpha").revision,
+    expectedLibraryId: libA,
+  });
+  await backendA.handleAction("saveCore", {
+    scopeId: "alpha",
+    content: "core-v2",
+    expectedRevision: snapV1.core.revision,
+    expectedLibraryId: libA,
+  });
+  await backendA.handleAction("saveTopic", {
+    scopeId: "alpha",
+    key: "g1-note",
+    content: "topic-v2",
+    expectedRevision: snapV1.topics.find((x) => x.key === "g1-note").revision,
+    expectedLibraryId: libA,
+  });
+  await backendA.handleAction("updateSpark", {
+    scopeId: "alpha",
+    id: sparkId,
+    patch: { content: "spark-v2" },
+    expectedRevision: 1,
+    expectedLibraryId: libA,
+  });
+
+  await assert.rejects(
+    backendA.handleAction("savePersona", { personaId: "alpha", content: "stale-overwrite", expectedLibraryId: libA }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    backendA.handleAction("saveCore", { scopeId: "alpha", content: "stale-overwrite", expectedLibraryId: libA }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    backendA.handleAction("saveTopic", { scopeId: "alpha", key: "g1-note", content: "stale-overwrite", expectedLibraryId: libA }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    backendA.handleAction("archiveTopic", { scopeId: "alpha", key: "g1-note", archive: true, expectedLibraryId: libA }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    backendA.handleAction("updateSpark", { scopeId: "alpha", id: sparkId, patch: { content: "stale-overwrite" }, expectedLibraryId: libA }),
+    { code: "INVALID_INPUT" },
+  );
+  await assert.rejects(
+    backendA.handleAction("updateSpark", { scopeId: "alpha", id: sparkId, patch: { content: "stale-overwrite" }, expectedRevision: "2", expectedLibraryId: libA }),
+    { code: "INVALID_INPUT" },
+  );
+
+  const snapAfterG1 = await backendA.handleAction("getSnapshot", { scopeId: "alpha" });
+  assert.equal(snapAfterG1.personas.find((p) => p.id === "alpha").content, "persona-v2");
+  assert.equal(snapAfterG1.core.body, "core-v2");
+  assert.equal(snapAfterG1.topics.find((x) => x.key === "g1-note").body, "topic-v2");
+  assert.equal(snapAfterG1.topics.find((x) => x.key === "g1-note").archived, false);
+  assert.equal(snapAfterG1.sparks.find((x) => x.id === sparkId).content, "spark-v2");
+
+  // 2) G2：单宿主增量切换不复活已被另一端撤销的宿主、保留工作区白名单/撤销列表，且 expectedEpoch 过期时拒绝
+  const bsA = createBindingStore({ dataRoot: dataRootA, libraryId: libA });
+  await bsA.setGrant({ personaId: "alpha", granted: true, hosts: ["antigravity", "dsh"], workspaces: [wsA], actorId: "admin" });
+  await bsA.revokeGrant({ personaId: "alpha", workspacePath: wsSub, actorId: "admin" });
+  const epochBefore = (await bsA.getGrant("alpha")).epoch;
+
+  // DSH 侧撤销 antigravity，此时仅剩 dsh
+  await bsA.revokeGrant({ personaId: "alpha", host: "antigravity", actorId: "dsh" });
+  assert.deepEqual((await bsA.getGrant("alpha")).hosts, ["dsh"]);
+
+  // 携带过期 expectedEpoch 时拒绝
+  await assert.rejects(
+    backendA.handleAction("updateSharing", {
+      action: "toggle-grant",
+      personaId: "alpha",
+      host: "dsh",
+      granted: false,
+      expectedEpoch: epochBefore,
+      expectedLibraryId: libA,
+    }),
+    { code: "REVISION_CONFLICT" },
+  );
+
+  // 旧 AG 面板仅关闭 dsh（单宿主增量）：结果必须为 granted=false, hosts=[]，绝不复活 antigravity，且保留 workspaces/revokedWorkspaces
+  await backendA.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    host: "dsh",
+    granted: false,
+    expectedLibraryId: libA,
+  });
+  const afterCloseDsh = await bsA.getGrant("alpha");
+  assert.equal(afterCloseDsh.granted, false);
+  assert.deepEqual(afterCloseDsh.hosts, []);
+  assert.equal(afterCloseDsh.workspaces.length, 1);
+  assert.equal(afterCloseDsh.revokedWorkspaces.length, 1);
+
+  // 反向：仅开启 antigravity 不得复活 dsh，且工作区限制保持不变
+  await backendA.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    host: "antigravity",
+    granted: true,
+    expectedLibraryId: libA,
+  });
+  const afterEnableAg = await bsA.getGrant("alpha");
+  assert.equal(afterEnableAg.granted, true);
+  assert.deepEqual(afterEnableAg.hosts, ["antigravity"]);
+  assert.equal(afterEnableAg.workspaces.length, 1);
+  assert.equal(afterEnableAg.revokedWorkspaces.length, 1);
+
+  // 整卡撤销后仅开启 dsh 不得复活 antigravity
+  await backendA.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    granted: false,
+    expectedLibraryId: libA,
+  });
+  await backendA.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    host: "dsh",
+    granted: true,
+    expectedLibraryId: libA,
+  });
+  const afterReenableDsh = await bsA.getGrant("alpha");
+  assert.equal(afterReenableDsh.granted, true);
+  assert.deepEqual(afterReenableDsh.hosts, ["dsh"]);
+
+  // 3) G3（Chrome 真实渲染验证）：跨库刷新后新建专题、新建分组、新建人设、新建闪回草稿全部隔离，不会标上 B 库 ID 写入 B 库
+  const chrome = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+  if (await exists(chrome)) {
+    const snapA = await backendA.handleAction("getSnapshot", { scopeId: "alpha" });
+    const initB = await createAppBackend({ env: envB }).handleAction("initLibrary", {
+      dataRoot: dataRootB,
+      defaultPersona: "alpha",
+      writeMode: "controlled",
+    });
+    const snapB = initB.snapshot;
+    assert.notEqual(snapA.libraryId, snapB.libraryId);
+
+    const html = await readFile(path.join(AG_DIR, "panel.html"), "utf8");
+    async function runCrossLibScenario(scenario) {
+      const pageFile = path.join(base, `g3-${scenario}.html`);
+      function host(a, b, sc, panelHtml) {
+        const frame = document.querySelector("iframe");
+        const out = document.querySelector("pre");
+        const log = [];
+        function record(ev) { log.push(ev); out.textContent = JSON.stringify(log); }
+        let reads = 0;
+        window.addEventListener("message", (ev) => {
+          const { id, method, params } = ev.data || {};
+          if (!id) return;
+          if (method === "tools/call") {
+            const q = params.arguments;
+            record(q);
+            if (q.action !== "getSnapshot") return;
+            reads += 1;
+          }
+          frame.contentWindow.postMessage({
+            jsonrpc: "2.0",
+            id,
+            result: method === "ui/initialize" ? {} : { structuredContent: reads === 1 ? a : b },
+          }, "*");
+          if (method !== "tools/call") return;
+          setTimeout(() => {
+            try {
+              const doc = frame.contentDocument;
+              const btn = (s) => [...doc.querySelectorAll("button")].find((x) => x.textContent.trim() === s);
+              const input = (sel, text) => {
+                const e = doc.querySelector(sel);
+                e.value = text;
+                e.dispatchEvent(new frame.contentWindow.Event("input"));
+              };
+              if (reads === 1) {
+                if (sc === "topic") {
+                  btn("专题记忆").click();
+                  btn("新建专题").click();
+                  input('input[placeholder="如 writing-style"]', "draft-a");
+                  input('input[placeholder="简洁清晰的标题"]', "A-title");
+                  input('input[placeholder^="帮助助手"]', "A-summary");
+                  input('textarea[rows="6"]', "private-A-topic");
+                } else if (sc === "group") {
+                  btn("专题记忆").click();
+                  btn("新建分组").click();
+                  const inputs = [...doc.querySelectorAll(".si-paper input[type='text']")];
+                  input(".si-paper input[type='text']", "grp-a");
+                  if (inputs[1]) { inputs[1].value = "Group A"; inputs[1].dispatchEvent(new frame.contentWindow.Event("input")); }
+                } else if (sc === "persona") {
+                  btn("人设卡").click();
+                  btn("新建人设卡").click();
+                  input('input[placeholder="请输入新的人设卡名称"]', "persona-a");
+                  input('textarea[rows="5"]', "private-A-persona");
+                } else if (sc === "spark") {
+                  btn("闪回图谱").click();
+                  btn("新建闪回").click();
+                  input('input[placeholder="例如：咖啡偏好"]', "spark-a");
+                  input('textarea[rows="4"]', "private-A-spark");
+                }
+                doc.querySelector('button[title="刷新数据"]').click();
+              } else {
+                const submitLabel = sc === "topic" ? "保存新专题" : (sc === "group" ? "创建分组" : (sc === "persona" ? "创建人设卡" : "保存卡片"));
+                const submitBtn = btn(submitLabel);
+                record({ afterRefresh: true, submitPresent: Boolean(submitBtn) });
+                submitBtn?.click();
+              }
+            } catch (e) {
+              record({ err: e.message });
+            }
+          }, 120);
+        });
+        frame.srcdoc = panelHtml;
+      }
+      await writeFile(
+        pageFile,
+        `<!doctype html><meta charset="utf-8"><pre></pre><iframe width="1280" height="900"></iframe><script>(${host.toString()})(${JSON.stringify(snapA)},${JSON.stringify(snapB)},${JSON.stringify(scenario)},decodeURIComponent(escape(atob("${Buffer.from(html).toString("base64")}"))))</script>`,
+        "utf8",
+      );
+      const dom = execFileSync(chrome, [
+        "--headless", "--no-first-run", "--no-default-browser-check",
+        "--disable-background-networking", "--disable-sync", "--disable-extensions",
+        "--disable-component-update",
+        `--user-data-dir=${path.join(base, `profile-${scenario}`)}`,
+        "--virtual-time-budget=4500",
+        "--dump-dom",
+        pathToFileURL(pageFile).href,
+      ], { encoding: "utf8", windowsHide: true, timeout: 25000, maxBuffer: 4000000, stdio: ["ignore", "pipe", "ignore"] });
+      const log = JSON.parse(dom.match(/<pre>(.*?)<\/pre>/s)[1]);
+      assert.equal(log[0].action, "getSnapshot");
+      assert.ok(!log.some((x) => x.err), JSON.stringify(log));
+      const after = log.find((x) => x.afterRefresh);
+      assert.ok(after, JSON.stringify(log));
+      assert.equal(after.submitPresent, false, `跨库刷新后 ${scenario} 创建表单必须已关闭并隔离`);
+      assert.equal(
+        log.some((x) => ["createTopic", "createGroup", "createPersona", "saveSpark"].includes(x.action)),
+        false,
+        `跨库刷新后 ${scenario} 不得向 B 库发起写请求`,
+      );
+    }
+
+    for (const sc of ["topic", "group", "persona", "spark"]) {
+      await runCrossLibScenario(sc);
+    }
+  }
 });

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { createHookRuntimeFromEnv } from "../../antigravity/hook.mjs";
+import { createAppBackend } from "../../antigravity/app-backend.mjs";
 import { createServerAdapterFromEnv, createMcpHandler } from "../../antigravity/server.mjs";
 import { computeLibraryId } from "../../src/host/dsh-access.mjs";
 import { createBindingStore } from "../../src/storage/binding-store.mjs";
@@ -206,4 +207,68 @@ test("0.7 四轮复审回归（F6a/F6b）：只读 hook.mjs Compact/Resume 回�
     turnId: "turn-resume-2",
   });
   assert.equal(resume.decision, "injected");
+});
+
+test("0.7 五轮复审回归（G2 原生 Hook 实测）：DSH 撤销 AG 后旧 AG 面板关闭 DSH 不复活 AG，反向亦然", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-ag-r5-g2-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const dataRoot = path.join(base, "library");
+  const ws = path.join(base, "ws-g2");
+  await mkdir(ws, { recursive: true });
+  const env = {
+    PLUGIN_DATA: path.join(base, "pd"),
+    SHIORI_AG_CONFIG: path.join(base, "ag.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "ag-state"),
+  };
+
+  const backend = createAppBackend({ env });
+  const init = await backend.handleAction("initLibrary", {
+    dataRoot,
+    defaultPersona: "alpha",
+    writeMode: "controlled",
+    workspacePaths: [ws],
+  });
+  const libraryId = init.snapshot.libraryId;
+  const store = createBindingStore({ dataRoot, libraryId });
+  const startSession = async (id) => (await createHookRuntimeFromEnv(env)).handleHook({
+    hookEventName: "SessionStart",
+    conversationId: id,
+    rootConversationId: id,
+    workspacePaths: [ws],
+  });
+
+  // 初始双端授权，AG 新会话绑定成功
+  assert.equal((await startSession("g2-init")).decision, "bound");
+
+  // DSH 撤销 antigravity 后，AG 新会话拒绝绑定
+  await store.revokeGrant({ personaId: "alpha", host: "antigravity", actorId: "dsh-admin" });
+  assert.deepEqual((await store.getGrant("alpha")).hosts, ["dsh"]);
+  assert.notEqual((await startSession("g2-after-dsh-revoke")).decision, "bound");
+
+  // 旧 AG 面板点击关闭 DSH（仅传 host:"dsh", granted:false），绝不得复活已撤销的 antigravity
+  await backend.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    host: "dsh",
+    granted: false,
+    expectedLibraryId: libraryId,
+  });
+  const afterCloseDsh = await store.getGrant("alpha");
+  assert.equal(afterCloseDsh.granted, false);
+  assert.deepEqual(afterCloseDsh.hosts, []);
+  assert.notEqual((await startSession("g2-after-ag-close-dsh")).decision, "bound");
+
+  // 反向：仅重新授权 antigravity 时，AG 新会话恢复 bound，但 DSH 仍保持关闭不被静默复活
+  await backend.handleAction("updateSharing", {
+    action: "toggle-grant",
+    personaId: "alpha",
+    host: "antigravity",
+    granted: true,
+    expectedLibraryId: libraryId,
+  });
+  const afterReopenAg = await store.getGrant("alpha");
+  assert.equal(afterReopenAg.granted, true);
+  assert.deepEqual(afterReopenAg.hosts, ["antigravity"]);
+  assert.equal((await startSession("g2-after-reopen-ag")).decision, "bound");
 });

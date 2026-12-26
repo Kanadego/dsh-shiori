@@ -1982,3 +1982,71 @@ test("0.7 四轮复审回归（F1/F3b/F4b）：公开专题属性保真、向导
     await ctrl.stop();
   }
 });
+
+test("0.7 五轮复审回归（G7）：目录与专题详情端到端透传 visibility，并与 indexVisibility 严格区分", async (t) => {
+  const roots = await mkdtemp(path.join(tmpdir(), "shiori07-r5-g7-"));
+  t.after(async () => rm(roots, { recursive: true, force: true }));
+  const dataRoot = path.join(roots, "data");
+  const stateRoot = path.join(roots, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const ownerCtx = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r5-g7", header: { origin: "main" } } };
+  const { createShioriService } = await import("../../src/service/index.mjs");
+  const registeredTools = [];
+  const bindingsWithCapture = () => ({
+    registerSystemSection() { return true; },
+    registerAssembleWaterfall() { return true; },
+    registerPreStep() { return true; },
+    subscribeSessionEvents() { return true; },
+    async registerTool(def) { registeredTools.push(def); return true; },
+    async loadCreateUserMessage() { return (x) => x; },
+    disposeAll() { return { disposed: true, errors: [] }; },
+    get diagnostics() { return { registeredSections: [], registeredTools, waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+
+  const ctrl = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+    forgetting: { enabled: false }, organize: { enabled: true },
+    semantic: { provider: "none" },
+  }, { bindings: bindingsWithCapture });
+  await ctrl.start();
+  try {
+    const svc = await createShioriService({ root: dataRoot, activeScopeId: "alpha" });
+    await svc.mutate({
+      operationId: "r5-g7-seed",
+      changes: [
+        {
+          kind: "topic", key: "pub-note", expectedRevision: null, text: "公开正文内容",
+          topic: { title: "公开笔记", summary: "公开说明", updated: "2026-12-26T00:00:00.000Z", visibility: "public", indexVisibility: "follow" },
+        },
+        {
+          kind: "topic", key: "priv-note", expectedRevision: null, text: "私密正文内容",
+          topic: { title: "私密笔记", summary: "私密说明", updated: "2026-12-26T00:00:00.000Z", visibility: "private", indexVisibility: "direct" },
+        },
+      ],
+    });
+
+    const dirView = await ctrl.management.getMemoryView(ownerCtx, { includeDirectory: true });
+    const pubRow = dirView.directory.topics.find((x) => x.key === "pub-note");
+    const privRow = dirView.directory.topics.find((x) => x.key === "priv-note");
+    assert.equal(pubRow.visibility, "public", "目录必须透传公开专题 visibility=public");
+    assert.equal(pubRow.indexVisibility, "follow", "visibility 与 indexVisibility 必须严格区分");
+    assert.equal(privRow.visibility, "private", "目录必须透传私人专题 visibility=private");
+    assert.equal(privRow.indexVisibility, "direct");
+
+    const pubDetail = await ctrl.management.getMemoryView(ownerCtx, { topicKey: "pub-note" });
+    const privDetail = await ctrl.management.getMemoryView(ownerCtx, { topicKey: "priv-note" });
+    assert.equal(pubDetail.topic.visibility, "public", "详情接口必须透传 visibility=public");
+    assert.equal(privDetail.topic.visibility, "private", "详情接口必须透传 visibility=private");
+
+    const memRead = registeredTools.find((x) => x.name === "memory_read");
+    const subExec = { agent: { session: { id: "sub-1", header: { origin: "subagent", delegationDepth: 1 } } } };
+    const subPub = await memRead.execute({ topic: "pub-note" }, subExec);
+    assert.ok(JSON.stringify(subPub).includes("公开正文内容"), "子代理应能读取公开专题");
+    await assert.rejects(() => memRead.execute({ topic: "priv-note" }, subExec), "子代理不得读取私人专题");
+  } finally {
+    await ctrl.stop();
+  }
+});
