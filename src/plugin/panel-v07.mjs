@@ -497,15 +497,157 @@ export function createPanelV07Service(options = {}) {
     };
   }
 
-  async function runLiveVerification(trusted, cachedAuthGen = null) {
+  async function runLiveVerification(trusted, cachedAuthGen = null, { payloadPersonaId = null, payloadWorkspacePath = null } = {}) {
     if (hasSubagentSignal(trusted)) return subagentForbidden();
     const bindingPolicy = getBindingPolicy();
     if (!bindingPolicy) {
+      const store = await resolveBindingStore();
+      if (!store || typeof store.listGrants !== "function") {
+        return {
+          allowed: false,
+          code: "POLICY_UNAVAILABLE",
+          message: "暂时无法实时确认当前访问权限，请重新打开 DSH 后再试。",
+          authGen: null, personaId: null, scopeId: null, verifiedAt: nowIso(),
+        };
+      }
+      const verifiedAt = nowIso();
+      let allGrants;
+      try {
+        allGrants = await store.listGrants();
+      } catch (error) {
+        return {
+          allowed: false,
+          code: "VERIFICATION_FAILED",
+          message: "核对当前访问权限时遇到问题，请重新打开 DSH 后再试。",
+          reason: error instanceof Error ? error.message : String(error),
+          authGen: null, personaId: null, scopeId: null, verifiedAt,
+        };
+      }
+      let targetPersonaId = typeof payloadPersonaId === "string" && payloadPersonaId.length > 0
+        ? payloadPersonaId
+        : (trusted.personaId ?? trusted.scopeId ?? null);
+      if (targetPersonaId === null) {
+        if (typeof deps.resolveLiveScopeId === "function") {
+          try { targetPersonaId = deps.resolveLiveScopeId(trusted.raw) ?? null; } catch { targetPersonaId = null; }
+        } else if (typeof deps.settings?.defaultPersona === "string" && deps.settings.defaultPersona.length > 0) {
+          targetPersonaId = deps.settings.defaultPersona;
+        }
+      }
+      if (!allGrants || typeof allGrants !== "object" || Object.keys(allGrants).length === 0) {
+        return {
+          allowed: true,
+          code: "VERIFIED",
+          message: "已按最新设置确认访问权限。",
+          authGen: 0,
+          personaId: targetPersonaId === "global" ? null : targetPersonaId,
+          scopeId: targetPersonaId,
+          reason: "legacy-unshared",
+          verifiedAt,
+        };
+      }
+      if (targetPersonaId === null || (targetPersonaId === "global" && !Object.prototype.hasOwnProperty.call(allGrants, "global"))) {
+        return {
+          allowed: true,
+          code: "VERIFIED",
+          message: "已按最新设置确认访问权限。",
+          authGen: null,
+          personaId: null,
+          scopeId: targetPersonaId,
+          reason: "global-fallback",
+          verifiedAt,
+        };
+      }
+      const grant = Object.prototype.hasOwnProperty.call(allGrants, targetPersonaId) ? allGrants[targetPersonaId] : null;
+      if (!grant) {
+        return {
+          allowed: false,
+          code: "ACCESS_REVOKED",
+          message: "当前会话或工作区已不再允许访问这位人设，旧页面立即失效。若需继续，请重新允许分享或重新打开页面。",
+          reason: "persona-not-granted",
+          authGen: null, personaId: null, scopeId: null, verifiedAt,
+        };
+      }
+      const wsPath = typeof payloadWorkspacePath === "string" && payloadWorkspacePath.length > 0
+        ? payloadWorkspacePath
+        : (typeof trusted.workspacePath === "string" && trusted.workspacePath.length > 0 ? trusted.workspacePath : null);
+      let wsObj = wsPath !== null ? { kind: "single", path: wsPath } : null;
+      if (wsObj === null && typeof deps.resolveLiveWorkspace === "function") {
+        try { wsObj = deps.resolveLiveWorkspace(trusted.raw) ?? null; } catch { wsObj = null; }
+      }
+      const wsKind = wsObj?.kind ?? "unknown";
+      let grantAllowed = false;
+      let grantReason = "denied";
+      if (wsKind === "unknown") {
+        if (grant.granted !== true) {
+          grantReason = "persona-revoked";
+        } else if (!Array.isArray(grant.hosts) || !grant.hosts.includes("dsh")) {
+          grantReason = "host-not-granted";
+        } else if (grant.workspaces === null && (!Array.isArray(grant.revokedWorkspaces) || grant.revokedWorkspaces.length === 0)) {
+          grantAllowed = true;
+          grantReason = "granted";
+        } else {
+          grantReason = "workspace-unknown";
+        }
+      } else {
+        let canonicalPaths = [];
+        let pathError = false;
+        if (wsKind === "single") {
+          try {
+            canonicalPaths = [normalizeWorkspacePath(wsObj.path, "workspace.path")];
+          } catch {
+            pathError = true;
+            grantReason = "workspace-invalid-path";
+          }
+        } else if (wsKind === "multi") {
+          if (!Array.isArray(wsObj.paths) || wsObj.paths.length === 0) {
+            pathError = true;
+            grantReason = "workspace-invalid-path";
+          } else {
+            try {
+              canonicalPaths = wsObj.paths.map((p, i) => normalizeWorkspacePath(p, `workspace.paths[${i}]`));
+            } catch {
+              pathError = true;
+              grantReason = "workspace-invalid-path";
+            }
+          }
+        }
+        if (!pathError) {
+          const verdict = evaluateGrantForContext(grant, {
+            host: "dsh",
+            canonicalPaths,
+            workspaceKind: wsKind,
+          });
+          grantAllowed = verdict.allowed === true;
+          grantReason = verdict.reason ?? (grantAllowed ? "granted" : "denied");
+        }
+      }
+      if (!grantAllowed) {
+        return {
+          allowed: false,
+          code: "ACCESS_REVOKED",
+          message: "当前会话或工作区已不再允许访问这位人设，旧页面立即失效。若需继续，请重新允许分享或重新打开页面。",
+          reason: grantReason,
+          authGen: null, personaId: null, scopeId: null, verifiedAt,
+        };
+      }
+      const grantEpoch = Number.isSafeInteger(grant.epoch) ? grant.epoch : null;
+      if (cachedAuthGen !== null && cachedAuthGen !== undefined && cachedAuthGen !== grantEpoch) {
+        return {
+          allowed: false,
+          code: "AUTH_STALE",
+          message: "页面上的授权状态已经过期，请刷新后再继续。",
+          authGen: grantEpoch, personaId: targetPersonaId, scopeId: targetPersonaId, verifiedAt,
+        };
+      }
       return {
-        allowed: false,
-        code: "POLICY_UNAVAILABLE",
-        message: "暂时无法实时确认当前访问权限，请重新打开 DSH 后再试。",
-        authGen: null, personaId: null, scopeId: null, verifiedAt: nowIso(),
+        allowed: true,
+        code: "VERIFIED",
+        message: "已按最新设置确认访问权限。",
+        authGen: grantEpoch,
+        personaId: targetPersonaId,
+        scopeId: targetPersonaId,
+        reason: grantReason,
+        verifiedAt,
       };
     }
     let accessContext = null;
@@ -532,15 +674,20 @@ export function createPanelV07Service(options = {}) {
     });
   }
 
-  async function requireAdmin(trusted) {
+  async function requireAdmin(trusted, { enforceLiveGrantWithoutPolicy = false, targetScopeId = null } = {}) {
     const authGenLive = await computeAuthGen();
     const entry = trusted.entry;
     const liveCapable = entry === "dsh-admin" && trusted.host === "dsh";
+    const hasPolicy = getBindingPolicy() !== null;
     let live = null;
     if (liveCapable) {
-      // 管理方法用全局授权代次做新鲜度校验（evaluatePanelTrust），
-      // 这里只做实时读权限复核：撤权立刻失效、代次由调用入口 expectedAuthGen 对照。
-      live = await runLiveVerification(trusted, null);
+      if (hasSubagentSignal(trusted)) {
+        live = subagentForbidden();
+      } else if (hasPolicy || enforceLiveGrantWithoutPolicy) {
+        // 管理方法用全局授权代次做新鲜度校验（evaluatePanelTrust），
+        // 这里只做实时读权限复核：撤权立刻失效、代次由调用入口 expectedAuthGen 对照。
+        live = await runLiveVerification(trusted, null, { payloadPersonaId: targetScopeId });
+      }
     }
     const revoked = trusted.revoked === true || (live !== null && live.code === "ACCESS_REVOKED");
     const trust = evaluatePanelTrust({
@@ -646,7 +793,10 @@ export function createPanelV07Service(options = {}) {
       };
     } else {
       if (entry === "dsh-admin" && host === "dsh") {
-        live = await runLiveVerification(trusted, null);
+        live = await runLiveVerification(trusted, null, {
+          payloadPersonaId: payload.personaId ?? null,
+          payloadWorkspacePath: payload.workspacePath ?? null,
+        });
         if (live.code === "ACCESS_REVOKED") revoked = true;
       }
       trust = evaluatePanelTrust({
@@ -1249,96 +1399,191 @@ export function createPanelV07Service(options = {}) {
     const actorId = ctx.actor;
     try {
       if (payload.action === "onboarding-share") {
-        const existingGrants = await store.listGrants();
-        const wasEmpty = !existingGrants || Object.keys(existingGrants).length === 0;
         const requestedHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0 ? [...new Set(payload.hosts)] : [...HOSTS];
-        const targetSet = new Set(payload.personaIds);
-        if (wasEmpty) {
-          const localIds = await listKnownPersonaIds([]);
-          for (const localId of localIds) {
-            if (localId === "global") continue;
-            if (targetSet.has(localId) && requestedHosts.includes("dsh")) continue;
-            await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
+        const localIds = await listKnownPersonaIds([]);
+        if (typeof store.mutateGrantsAtomic === "function") {
+          await store.mutateGrantsAtomic({
+            seedLocalPersonas: localIds,
+            seedHost: "dsh",
+            operations: [{
+              op: "onboarding-share",
+              personaIds: payload.personaIds,
+              hosts: requestedHosts,
+            }],
+            actorId,
+          });
+        } else {
+          const existingGrants = await store.listGrants();
+          const wasEmpty = !existingGrants || Object.keys(existingGrants).length === 0;
+          const targetSet = new Set(payload.personaIds);
+          if (wasEmpty) {
+            for (const localId of localIds) {
+              if (localId === "global") continue;
+              if (targetSet.has(localId) && requestedHosts.includes("dsh")) continue;
+              await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
+            }
           }
-        }
-        for (const personaId of payload.personaIds) {
-          const prev = typeof store.getGrant === "function"
-            ? await store.getGrant(personaId)
-            : (existingGrants && Object.prototype.hasOwnProperty.call(existingGrants, personaId) ? existingGrants[personaId] : null);
-          let addHosts = requestedHosts;
-          if (prev !== null && Array.isArray(prev.hosts) && !prev.hosts.includes("dsh") && requestedHosts.includes("antigravity")) {
-            addHosts = requestedHosts.filter((h) => h !== "dsh");
-          }
-          if (addHosts.length === 0) addHosts = requestedHosts;
-          if (typeof store.patchGrant === "function") {
-            await store.patchGrant({ personaId, addHosts, actorId });
-          } else {
-            await store.setGrant({ personaId, granted: true, hosts: addHosts, preserveWorkspaces: true, actorId });
+          for (const personaId of payload.personaIds) {
+            const prev = typeof store.getGrant === "function"
+              ? await store.getGrant(personaId)
+              : (existingGrants && Object.prototype.hasOwnProperty.call(existingGrants, personaId) ? existingGrants[personaId] : null);
+            let addHosts = requestedHosts;
+            if (prev !== null && Array.isArray(prev.hosts) && !prev.hosts.includes("dsh") && requestedHosts.includes("antigravity")) {
+              addHosts = requestedHosts.filter((h) => h !== "dsh");
+            }
+            if (addHosts.length === 0) addHosts = requestedHosts;
+            if (typeof store.patchGrant === "function") {
+              await store.patchGrant({ personaId, addHosts, actorId });
+            } else {
+              await store.setGrant({ personaId, granted: true, hosts: addHosts, preserveWorkspaces: true, actorId });
+            }
           }
         }
       } else if (payload.action === "toggle-grant") {
-        const existingGrants = await store.listGrants();
-        const wasEmpty = !existingGrants || Object.keys(existingGrants).length === 0;
-        if (wasEmpty) {
-          const localIds = await listKnownPersonaIds([]);
-          for (const localId of localIds) {
-            if (localId === "global") continue;
-            await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
+        const localIds = await listKnownPersonaIds([]);
+        if (typeof store.mutateGrantsAtomic === "function") {
+          const operations = [];
+          if (payload.granted === true) {
+            const hasHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0;
+            const hasWorkspaces = Array.isArray(payload.workspaces) && payload.workspaces.length > 0;
+            if (payload.workspaces === undefined) {
+              if (hasHosts) {
+                operations.push({
+                  op: "patch",
+                  personaId: payload.personaId,
+                  addHosts: payload.hosts,
+                });
+              } else {
+                operations.push({
+                  op: "set",
+                  personaId: payload.personaId,
+                  granted: true,
+                  preserveWorkspaces: true,
+                });
+              }
+            } else if (hasWorkspaces) {
+              operations.push({
+                op: "patch",
+                personaId: payload.personaId,
+                ...(hasHosts ? { addHosts: payload.hosts } : {}),
+                setWorkspaces: payload.workspaces,
+              });
+            } else if (payload.workspaces === null && hasHosts) {
+              operations.push({
+                op: "patch",
+                personaId: payload.personaId,
+                addHosts: payload.hosts,
+                clearWorkspaces: true,
+              });
+            } else {
+              operations.push({
+                op: "set",
+                personaId: payload.personaId,
+                granted: true,
+                ...(hasHosts ? { hosts: payload.hosts } : {}),
+                workspaces: payload.workspaces,
+              });
+            }
+          } else if (Array.isArray(payload.workspaces) && payload.workspaces.length > 0) {
+            for (const ws of payload.workspaces) {
+              operations.push({
+                op: "revoke",
+                personaId: payload.personaId,
+                workspacePath: ws,
+              });
+            }
+          } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
+            const seedLocal = payload.hosts.length === 1 && payload.hosts[0] === "antigravity" ? "dsh" : null;
+            for (const host of payload.hosts) {
+              operations.push({
+                op: "revoke",
+                personaId: payload.personaId,
+                host,
+                ...(seedLocal ? { seedLocalHostIfAbsent: seedLocal } : {}),
+              });
+            }
+          } else {
+            operations.push({
+              op: "revoke",
+              personaId: payload.personaId,
+            });
           }
-        }
-        if (payload.granted === true) {
-          const hasHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0;
-          const hasWorkspaces = Array.isArray(payload.workspaces) && payload.workspaces.length > 0;
-          if (payload.workspaces === undefined) {
-            if (hasHosts && typeof store.patchGrant === "function") {
+          await store.mutateGrantsAtomic({
+            seedLocalPersonas: localIds,
+            seedHost: "dsh",
+            operations,
+            actorId,
+          });
+        } else {
+          const existingGrants = await store.listGrants();
+          const wasEmpty = !existingGrants || Object.keys(existingGrants).length === 0;
+          if (wasEmpty) {
+            for (const localId of localIds) {
+              if (localId === "global") continue;
+              await store.setGrant({ personaId: localId, granted: true, hosts: ["dsh"], workspaces: null, actorId });
+            }
+          }
+          if (payload.granted === true) {
+            const hasHosts = Array.isArray(payload.hosts) && payload.hosts.length > 0;
+            const hasWorkspaces = Array.isArray(payload.workspaces) && payload.workspaces.length > 0;
+            if (payload.workspaces === undefined) {
+              if (hasHosts && typeof store.patchGrant === "function") {
+                await store.patchGrant({
+                  personaId: payload.personaId,
+                  addHosts: payload.hosts,
+                  actorId,
+                });
+              } else {
+                const grantPatch = {
+                  personaId: payload.personaId,
+                  granted: true,
+                  preserveWorkspaces: true,
+                  actorId,
+                };
+                if (hasHosts) grantPatch.hosts = payload.hosts;
+                await store.setGrant(grantPatch);
+              }
+            } else if (hasWorkspaces && typeof store.patchGrant === "function") {
+              await store.patchGrant({
+                personaId: payload.personaId,
+                ...(hasHosts ? { addHosts: payload.hosts } : {}),
+                setWorkspaces: payload.workspaces,
+                actorId,
+              });
+            } else if (payload.workspaces === null && hasHosts && typeof store.patchGrant === "function") {
               await store.patchGrant({
                 personaId: payload.personaId,
                 addHosts: payload.hosts,
+                clearWorkspaces: true,
                 actorId,
               });
             } else {
               const grantPatch = {
                 personaId: payload.personaId,
                 granted: true,
-                preserveWorkspaces: true,
+                workspaces: payload.workspaces,
                 actorId,
               };
               if (hasHosts) grantPatch.hosts = payload.hosts;
               await store.setGrant(grantPatch);
             }
-          } else if (hasWorkspaces && typeof store.patchGrant === "function") {
-            await store.patchGrant({
-              personaId: payload.personaId,
-              ...(hasHosts ? { addHosts: payload.hosts } : {}),
-              restoreWorkspaces: payload.workspaces,
-              actorId,
-            });
+          } else if (Array.isArray(payload.workspaces) && payload.workspaces.length > 0) {
+            for (const ws of payload.workspaces) {
+              await store.revokeGrant({ personaId: payload.personaId, workspacePath: ws, actorId });
+            }
+          } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
+            const seedLocal = payload.hosts.length === 1 && payload.hosts[0] === "antigravity" ? "dsh" : null;
+            for (const host of payload.hosts) {
+              await store.revokeGrant({
+                personaId: payload.personaId,
+                host,
+                ...(seedLocal ? { seedLocalHostIfAbsent: seedLocal } : {}),
+                actorId,
+              });
+            }
           } else {
-            const grantPatch = {
-              personaId: payload.personaId,
-              granted: true,
-              workspaces: payload.workspaces,
-              actorId,
-            };
-            if (hasHosts) grantPatch.hosts = payload.hosts;
-            await store.setGrant(grantPatch);
+            await store.revokeGrant({ personaId: payload.personaId, actorId });
           }
-        } else if (Array.isArray(payload.workspaces) && payload.workspaces.length > 0) {
-          for (const ws of payload.workspaces) {
-            await store.revokeGrant({ personaId: payload.personaId, workspacePath: ws, actorId });
-          }
-        } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
-          const seedLocal = payload.hosts.length === 1 && payload.hosts[0] === "antigravity" ? "dsh" : null;
-          for (const host of payload.hosts) {
-            await store.revokeGrant({
-              personaId: payload.personaId,
-              host,
-              ...(seedLocal ? { seedLocalHostIfAbsent: seedLocal } : {}),
-              actorId,
-            });
-          }
-        } else {
-          await store.revokeGrant({ personaId: payload.personaId, actorId });
         }
       } else if (payload.action === "set-default") {
         const workspacePath = payload.workspacePath;
@@ -1393,7 +1638,10 @@ export function createPanelV07Service(options = {}) {
   async function mutateSparkLink(trustedContext, payload) {
     validatePanelV07Payload("mutateSparkLink", payload);
     const trusted = readTrustedEnvelope(trustedContext);
-    const ctx = await requireAdmin(trusted);
+    const ctx = await requireAdmin(trusted, {
+      enforceLiveGrantWithoutPolicy: true,
+      targetScopeId: payload.scopeId ?? null,
+    });
     const scopeId = resolveScopeId(payload, ctx);
     const store = await getSparkStore(scopeId);
     if (!store) throw panelError("UNAVAILABLE", "卡片资料暂时打不开，请稍后再试。");
@@ -1537,7 +1785,10 @@ export function createPanelV07Service(options = {}) {
   async function getRecallDiagnostics(trustedContext, payload) {
     validatePanelV07Payload("getRecallDiagnostics", payload);
     const trusted = readTrustedEnvelope(trustedContext);
-    const ctx = await requireAdmin(trusted);
+    const ctx = await requireAdmin(trusted, {
+      enforceLiveGrantWithoutPolicy: true,
+      targetScopeId: payload.scopeId ?? null,
+    });
     const scopeId = resolveScopeId(payload, ctx);
     const days = payload.days ?? 7;
     const page = payload.page ?? 1;

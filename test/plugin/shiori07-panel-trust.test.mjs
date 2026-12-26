@@ -1819,6 +1819,13 @@ test("0.7 三轮复审回归（Q2/Q3/Q4）：首次共享三态保留本地卡�
       }
       return bStore.setGrant(opts);
     },
+    mutateGrantsAtomic: async (opts) => {
+      if (failOnce && Array.isArray(opts?.operations) && opts.operations.some((op) => op.personaId === "newcard")) {
+        failOnce = false;
+        throw new Error("simulated grant failure");
+      }
+      return bStore.mutateGrantsAtomic(opts);
+    },
   };
   const createPayload = {
     name: "soul_update",
@@ -2168,5 +2175,434 @@ test("0.7 六轮复审回归（H4）：纯本地库共享概览真实权限投�
     assert.deepEqual(b2.hosts, ["dsh"], "关闭单卡 DSH 时兄弟本地卡必须保留 DSH 权限");
   } finally {
     await ctrl2.stop();
+  }
+});
+
+test("0.7 七轮复审回归（J2/J3 · DSH 与 AG 双向并发及写入中断重试）：单锁原子授权不覆盖撤权、故障零半成品", async (t) => {
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const ownerCtx = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r7-j23", header: { origin: "main" } } };
+
+  async function makeLocalPair(tag) {
+    const base = await mkdtemp(path.join(tmpdir(), `shiori07-r7-${tag}-`));
+    t.after(async () => rm(base, RM_OPTS));
+    const dataRoot = path.join(base, "local");
+    const stateRoot = path.join(base, "dsh-state");
+    await mkdir(dataRoot, { recursive: true });
+    await mkdir(stateRoot, { recursive: true });
+    const seedCtrl = await createShioriPluginController(controllerCtx(), {
+      mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+      ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+      forgetting: { enabled: false }, organize: { enabled: false },
+      semantic: { provider: "none" },
+    }, { bindings: controllerBindings() });
+    await seedCtrl.start();
+    try {
+      await seedCtrl.management.executeTool(ownerCtx, { name: "soul_update", args: { content: "local-A", expectedRevision: null } });
+      await seedCtrl.management.executeTool(ownerCtx, { name: "soul_update", args: { content: "local-B", expectedRevision: null }, createCard: "beta" });
+    } finally {
+      await seedCtrl.stop();
+    }
+    const libraryId = await computeLibraryId(dataRoot);
+    const bs = createBindingStore({ dataRoot, libraryId });
+    assert.deepEqual(Object.keys(await bs.listGrants()), []);
+    return { base, dataRoot, libraryId, bs };
+  }
+
+  async function readBetaViaFreshDsh(pair) {
+    const tools = [];
+    const bindings = () => ({
+      registerSystemSection() { return true; },
+      registerAssembleWaterfall() { return true; },
+      registerPreStep() { return true; },
+      subscribeSessionEvents() { return true; },
+      async registerTool(def) { tools.push(def); return true; },
+      async loadCreateUserMessage() { return (x) => x; },
+      disposeAll() { return { disposed: true, errors: [] }; },
+      get diagnostics() { return { registeredSections: [], registeredTools: tools, waterfall: true, preStep: true, sessionEvents: true }; },
+    });
+    const stateRoot = path.join(pair.base, `read-state-${Math.random().toString(36).slice(2, 7)}`);
+    await mkdir(stateRoot, { recursive: true });
+    const ctrl = await createShioriPluginController(controllerCtx(), {
+      mode: "active", allowActive: true, toolMode: "full", dataRoot: pair.dataRoot, stateRoot,
+      ownerId: "local", defaultPersona: "beta", l2: { enabled: false },
+      forgetting: { enabled: false }, organize: { enabled: false },
+      semantic: { provider: "none" },
+    }, { bindings });
+    await ctrl.start();
+    try {
+      const soulRead = tools.find((x) => x.name === "soul_read");
+      return await soulRead.execute({}, { agent: { session: { id: "fresh-read", header: { origin: "main" } } } })
+        .catch((err) => ({ code: err.code, reason: err.details?.reason }));
+    } finally {
+      await ctrl.stop();
+    }
+  }
+
+  // J2-a（单卡 toggle-grant）与 J2-b（批量 onboarding-share）：DSH 准备调用 mutateGrantsAtomic 前插入 AG 完成 beta 撤权
+  for (const mode of ["toggle-grant", "onboarding-share"]) {
+    const pair = await makeLocalPair(`j2-${mode}`);
+    const ag = createAppBackend({
+      env: {
+        PLUGIN_DATA: pair.base,
+        SHIORI_DATA_ROOT: pair.dataRoot,
+        SHIORI_WRITE_MODE: "controlled",
+        SHIORI_AG_CONFIG: path.join(pair.base, "ag.json"),
+        SHIORI_AG_STATE_DIR: path.join(pair.base, "ag-state"),
+      },
+    }).handleAction;
+    const snap = await ag("getSnapshot", {});
+    let intervened = false;
+    let betaAfterAg = null;
+    const hookedStore = {
+      ...pair.bs,
+      async mutateGrantsAtomic(opts) {
+        if (!intervened) {
+          intervened = true;
+          const r = await ag("updateSharing", {
+            action: "toggle-grant", personaId: "beta", host: "dsh", granted: false, expectedLibraryId: snap.libraryId,
+          });
+          assert.equal(r.ok, true);
+          betaAfterAg = await pair.bs.getGrant("beta");
+        }
+        return pair.bs.mutateGrantsAtomic(opts);
+      },
+    };
+    const ctrl = await createShioriPluginController(controllerCtx(), {
+      mode: "active", allowActive: true, toolMode: "full",
+      dataRoot: pair.dataRoot, stateRoot: path.join(pair.base, "dsh-j2"),
+      ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+      forgetting: { enabled: false }, organize: { enabled: false },
+      semantic: { provider: "none" },
+    }, { bindings: controllerBindings(), bindingStore: hookedStore });
+    await ctrl.start();
+    try {
+      if (mode === "toggle-grant") {
+        await ctrl.management.updateSharingAccess(ownerCtx, {
+          action: "toggle-grant", personaId: "alpha", hosts: ["antigravity"], granted: true,
+        });
+      } else {
+        await ctrl.management.updateSharingAccess(ownerCtx, {
+          action: "onboarding-share", personaIds: ["alpha"], hosts: ["dsh", "antigravity"],
+        });
+      }
+    } finally {
+      await ctrl.stop();
+    }
+
+    assert.equal(intervened, true, `${mode}: 必须命中 mutateGrantsAtomic 并发交错点`);
+    assert.equal(betaAfterAg.granted, false);
+    const betaAfterDsh = await pair.bs.getGrant("beta");
+    const alphaAfterDsh = await pair.bs.getGrant("alpha");
+    assert.equal(betaAfterDsh.granted, false, `${mode}: DSH 共享 alpha 不得覆盖 AG 对 beta 的撤权`);
+    assert.deepEqual(betaAfterDsh.hosts, []);
+    assert.equal(betaAfterDsh.epoch, betaAfterAg.epoch);
+    assert.deepEqual(alphaAfterDsh.hosts, ["antigravity", "dsh"]);
+    const freshBeta = await readBetaViaFreshDsh(pair);
+    assert.equal(freshBeta.code, "UNAUTHORIZED", `${mode}: 重启 DSH 后读 beta 必须被拒绝`);
+  }
+
+  // J2-c：反向顺序（DSH 先共享 alpha，AG 后撤销 beta）+ 真实无钩子双端 Promise.all 并发
+  {
+    const pair = await makeLocalPair("j2-parallel");
+    const ag = createAppBackend({
+      env: {
+        PLUGIN_DATA: pair.base,
+        SHIORI_DATA_ROOT: pair.dataRoot,
+        SHIORI_WRITE_MODE: "controlled",
+        SHIORI_AG_CONFIG: path.join(pair.base, "ag.json"),
+        SHIORI_AG_STATE_DIR: path.join(pair.base, "ag-state"),
+      },
+    }).handleAction;
+    const snap = await ag("getSnapshot", {});
+    const ctrl = await createShioriPluginController(controllerCtx(), {
+      mode: "active", allowActive: true, toolMode: "full",
+      dataRoot: pair.dataRoot, stateRoot: path.join(pair.base, "dsh-par"),
+      ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+      forgetting: { enabled: false }, organize: { enabled: false },
+      semantic: { provider: "none" },
+    }, { bindings: controllerBindings() });
+    await ctrl.start();
+    try {
+      await Promise.all([
+        ctrl.management.updateSharingAccess(ownerCtx, {
+          action: "toggle-grant", personaId: "alpha", hosts: ["antigravity"], granted: true,
+        }),
+        ag("updateSharing", {
+          action: "toggle-grant", personaId: "beta", host: "dsh", granted: false, expectedLibraryId: snap.libraryId,
+        }),
+      ]);
+    } finally {
+      await ctrl.stop();
+    }
+    assert.deepEqual((await pair.bs.getGrant("alpha")).hosts, ["antigravity", "dsh"]);
+    assert.equal((await pair.bs.getGrant("beta")).granted, false);
+    assert.deepEqual((await pair.bs.getGrant("beta")).hosts, []);
+    assert.equal((await readBetaViaFreshDsh(pair)).code, "UNAUTHORIZED");
+  }
+
+  // J3：DSH 首次共享（单卡 toggle-grant 与批量 onboarding-share）写入失败 -> 零半成品 -> 重试成功且 beta 仍可读 local-B
+  for (const mode of ["toggle-grant", "onboarding-share"]) {
+    const pair = await makeLocalPair(`j3-${mode}`);
+    assert.equal((await readBetaViaFreshDsh(pair)).content, "local-B");
+    let failedOnce = false;
+    const flakyStore = {
+      ...pair.bs,
+      async mutateGrantsAtomic(opts) {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw new Error("simulated atomic disk failure");
+        }
+        return pair.bs.mutateGrantsAtomic(opts);
+      },
+    };
+    const ctrl = await createShioriPluginController(controllerCtx(), {
+      mode: "active", allowActive: true, toolMode: "full",
+      dataRoot: pair.dataRoot, stateRoot: path.join(pair.base, "dsh-j3"),
+      ownerId: "local", defaultPersona: "alpha", l2: { enabled: false },
+      forgetting: { enabled: false }, organize: { enabled: false },
+      semantic: { provider: "none" },
+    }, { bindings: controllerBindings(), bindingStore: flakyStore });
+    await ctrl.start();
+    try {
+      const payload = mode === "toggle-grant"
+        ? { action: "toggle-grant", personaId: "alpha", hosts: ["antigravity"], granted: true }
+        : { action: "onboarding-share", personaIds: ["alpha"], hosts: ["dsh", "antigravity"] };
+      await assert.rejects(() => ctrl.management.updateSharingAccess(ownerCtx, payload));
+      assert.equal(failedOnce, true);
+      assert.deepEqual(Object.keys(await pair.bs.listGrants()), [], `${mode}: 写入失败后 grants.json 必须保持空表（零半成品）`);
+
+      // 重试必须完整写入 alpha 与 beta
+      const retried = await ctrl.management.updateSharingAccess(ownerCtx, payload);
+      assert.equal(retried.ok, true);
+    } finally {
+      await ctrl.stop();
+    }
+
+    assert.deepEqual((await pair.bs.getGrant("alpha")).hosts, ["antigravity", "dsh"]);
+    assert.deepEqual((await pair.bs.getGrant("beta")).hosts, ["dsh"]);
+    assert.equal((await readBetaViaFreshDsh(pair)).content, "local-B", `${mode}: 重试后重启 DSH 读 beta 必须返回 local-B`);
+  }
+});
+
+test("Track B 回归（A-BUG-3 / A4.4a/b/c）：默认生产 DSH 模式撤权阻断管理面 RPC、resolveCard 跨卡鉴权与 getPanelContext 实时复核", async (t) => {
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-abug3-"));
+  t.after(() => rm(base, RM_OPTS));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const ctrl = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha",
+    organize: { enabled: true }, forgetting: { enabled: true }, l2: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await ctrl.start();
+  const owner = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-a44", header: { origin: "main" } } };
+
+  try {
+    // 准备两张带私密正文的人设卡 alpha / beta 与一篇专题
+    await ctrl.management.executeTool(owner, { name: "soul_update", args: { content: "ALPHA-PRIVATE-SECRET", expectedRevision: null } });
+    await ctrl.management.executeTool(owner, { name: "topic_create", args: { topic: "alpha-t1", title: "甲专题", summary: "甲摘要" } });
+    await ctrl.management.executeTool(owner, { name: "soul_update", args: { content: "BETA-PRIVATE-SECRET", expectedRevision: null }, createCard: "beta" });
+
+    // A-BUG-8：directoryForPanel 返回的 topics 每项包含 version: t.revision（且不暴露 raw revision/body）
+    const viewWithDir = await ctrl.management.getMemoryView(owner, { includeDirectory: true });
+    assert.equal(viewWithDir.directory.topics.length, 1);
+    assert.equal(typeof viewWithDir.directory.topics[0].version, "string");
+    assert.ok(viewWithDir.directory.topics[0].version.length > 0);
+    assert.equal("revision" in viewWithDir.directory.topics[0], false);
+    assert.equal("body" in viewWithDir.directory.topics[0], false);
+
+    // 启用共享（alpha 与 beta 均授权 dsh + antigravity）
+    const libId = await computeLibraryId(dataRoot);
+    const bStore = createBindingStore({ libraryId: libId, dataRoot });
+    await bStore.setGrant({ personaId: "alpha", granted: true, hosts: ["dsh", "antigravity"], workspaces: null, actorId: "admin" });
+    await bStore.setGrant({ personaId: "beta", granted: true, hosts: ["dsh", "antigravity"], workspaces: null, actorId: "admin" });
+
+    // 撤权前获取 betaRef 与一个待执行的 group-adjustment 计划
+    const stBefore = await ctrl.management.getStatus(owner, {});
+    const betaRef = stBefore.diagnostics.cards.find((c) => c.name === "beta")?.ref;
+    assert.ok(betaRef, "应能获取 beta 的 cardRef");
+    const betaViewBefore = await ctrl.management.getMemoryView(owner, { cardRef: betaRef });
+    assert.equal(betaViewBefore.l0.text, "BETA-PRIVATE-SECRET");
+    const prePlan = await ctrl.management.previewPlan(owner, {
+      kind: "group-adjustment", action: "create-group", title: "测试组", summary: "测试简介",
+    });
+    assert.equal(prePlan.executable, true);
+
+    // 1) A4.4c：仅撤销 beta（alpha 仍有效），跨卡 cardRef 访问 beta 必须立即拒绝 UNAUTHORIZED
+    await bStore.revokeGrant({ personaId: "beta", host: "dsh", actorId: "admin" });
+    await assert.rejects(
+      () => ctrl.management.getMemoryView(owner, { cardRef: betaRef }),
+      (e) => e.code === "UNAUTHORIZED",
+      "已撤权 beta 不得经 getMemoryView(cardRef) 泄露私密正文",
+    );
+    await assert.rejects(
+      () => ctrl.management.getGraph(owner, { cardRef: betaRef }),
+      (e) => e.code === "UNAUTHORIZED",
+      "已撤权 beta 不得经 getGraph(cardRef) 读取",
+    );
+    await assert.rejects(
+      () => ctrl.management.executeTool(owner, {
+        name: "soul_update",
+        args: { content: "tamper-beta", expectedRevision: betaViewBefore.l0.revision },
+        cardRef: betaRef,
+      }),
+      (e) => e.code === "UNAUTHORIZED",
+      "已撤权 beta 不得经 executeTool(cardRef) 写入",
+    );
+    const betaPanelCtx = await ctrl.management.getPanelContext(owner, { entry: "dsh-admin", personaId: "beta" });
+    assert.equal(betaPanelCtx.allowed, false);
+    assert.equal(betaPanelCtx.code, "ACCESS_REVOKED");
+    assert.equal(betaPanelCtx.trustedAdmin, false);
+    assert.equal(betaPanelCtx.publicOnly, true);
+
+    // 2) A4.4a/b/c：撤销当前会话绑定卡 alpha 的 DSH 授权 → 全部数据管理面 RPC 与 getPanelContext 立即阻断
+    await bStore.revokeGrant({ personaId: "alpha", actorId: "admin" });
+    const alphaPanelCtx = await ctrl.management.getPanelContext(owner, { entry: "dsh-admin" });
+    assert.equal(alphaPanelCtx.allowed, false);
+    assert.equal(alphaPanelCtx.code, "ACCESS_REVOKED");
+    assert.equal(alphaPanelCtx.trustedAdmin, false);
+    assert.equal(alphaPanelCtx.publicOnly, true);
+    assert.equal(alphaPanelCtx.authGen, null);
+
+    await assert.rejects(() => ctrl.management.getStatus(owner, {}), (e) => e.code === "UNAUTHORIZED");
+    await assert.rejects(() => ctrl.management.getMemoryView(owner, {}), (e) => e.code === "UNAUTHORIZED");
+    await assert.rejects(() => ctrl.management.getGraph(owner, {}), (e) => e.code === "UNAUTHORIZED");
+    await assert.rejects(() => ctrl.management.getTimeline(owner, {}), (e) => e.code === "UNAUTHORIZED");
+    await assert.rejects(
+      () => ctrl.management.previewPlan(owner, {
+        kind: "group-adjustment", action: "create-group", title: "撤权后建组", summary: "应拒绝",
+      }),
+      (e) => e.code === "UNAUTHORIZED",
+      "A4.4b：撤权后 previewPlan 必须拒绝 UNAUTHORIZED",
+    );
+    await assert.rejects(
+      () => ctrl.management.executePlan(owner, {
+        planId: prePlan.planId, planDigest: prePlan.planDigest, operationId: "op-after-revoke", confirmed: true,
+      }),
+      (e) => e.code === "UNAUTHORIZED",
+      "A4.4b：撤权后 executePlan（含撤权前已预览计划）必须拒绝 UNAUTHORIZED",
+    );
+    await expectRejectCode(ctrl.management.getRecallDiagnostics(owner, {}), "ACCESS_REVOKED");
+
+    // 本机 DSH owner 仍可通过管理面重新恢复 alpha 授权，恢复后读写立即可达
+    await ctrl.management.updateSharingAccess(owner, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["dsh"],
+    });
+    const recoveredCtx = await ctrl.management.getPanelContext(owner, { entry: "dsh-admin" });
+    assert.equal(recoveredCtx.allowed, true);
+    assert.equal(recoveredCtx.trustedAdmin, true);
+    assert.equal(recoveredCtx.publicOnly, false);
+    const recoveredView = await ctrl.management.getMemoryView(owner, {});
+    assert.equal(recoveredView.l0.text, "ALPHA-PRIVATE-SECRET");
+  } finally {
+    await ctrl.stop();
+  }
+});
+
+test("Track B 回归（C-BUG-02/03/05/10 · C1.1c / C1.2a / C1.2b / 只读零落盘）：局部工作区白名单、清工作区保 DSH、建卡 TOCTOU 与恢复挂起零写租约", async (t) => {
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const { stat } = await import("node:fs/promises");
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-trackb-c-"));
+  t.after(() => rm(base, RM_OPTS));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  const wsA = path.join(base, "ws-a");
+  const wsASub = path.join(wsA, "sub");
+  const wsB = path.join(base, "ws-b");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+  await mkdir(wsASub, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+
+  const owner = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-trackb-c", header: { origin: "main" } } };
+
+  // 1) C1.1c (C-BUG-05)：纯本地库 createCard 写盘期间 AG 首次共享写入 grants.json，锁内重读必须给新卡补写仅 DSH 授权
+  const ctrlRace = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha",
+    forgetting: { enabled: true, autoMode: "suggest" }, l2: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings() });
+  await ctrlRace.start();
+  await ctrlRace.management.executeTool(owner, { name: "soul_update", args: { content: "alpha-body", expectedRevision: null } });
+  await ctrlRace.stop();
+
+  const libId = await computeLibraryId(dataRoot);
+  const bStore = createBindingStore({ libraryId: libId, dataRoot });
+  assert.deepEqual(await bStore.listGrants(), {});
+
+  // 拦截 mutateGrantsAtomic：在 createCard 写完 persona/gamma.md 后、进入原子授权前模拟 AG 抢先完成首次共享
+  let agIntervened = false;
+  const raceStore = {
+    ...bStore,
+    async mutateGrantsAtomic(opts) {
+      if (!agIntervened && Array.isArray(opts?.operations) && opts.operations.some((op) => op.personaId === "gamma")) {
+        agIntervened = true;
+        await bStore.setGrant({ personaId: "alpha", granted: true, hosts: ["antigravity", "dsh"], workspaces: null, actorId: "ag-first-share" });
+      }
+      return bStore.mutateGrantsAtomic(opts);
+    },
+  };
+
+  const ctrl = await createShioriPluginController(controllerCtx(), {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha",
+    forgetting: { enabled: true, autoMode: "suggest" }, l2: { enabled: false },
+    semantic: { provider: "none" },
+  }, { bindings: controllerBindings(), bindingStore: raceStore });
+  await ctrl.start();
+  try {
+    await ctrl.management.executeTool(owner, {
+      name: "soul_update", args: { content: "gamma-body", expectedRevision: null }, createCard: "gamma",
+    });
+    assert.equal(agIntervened, true, "必须命中 createCard 写盘后的并发窗口");
+    const gammaGrant = await bStore.getGrant("gamma");
+    assert.ok(gammaGrant, "C1.1c：竞态发生后新卡 gamma 必须获得授权条目");
+    assert.equal(gammaGrant.granted, true);
+    assert.deepEqual(gammaGrant.hosts, ["dsh"], "新卡默认仅授权 DSH，不自动暴露给 AG");
+    assert.equal(gammaGrant.workspaces, null);
+
+    // 2) C1.2a (C-BUG-02)：alpha 当前 workspaces===null，通过 toggle-grant 传入显式工作区白名单必须收窄且保留 dsh
+    await ctrl.management.updateSharingAccess(owner, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"], workspaces: [wsA],
+    });
+    const afterC12a = await bStore.getGrant("alpha");
+    assert.deepEqual(afterC12a.hosts, ["antigravity", "dsh"]);
+    assert.deepEqual(afterC12a.workspaces, [normalizeWorkspacePath(wsA)], "C1.2a：workspaces 必须收窄为 [wsA]，不得被吞掉成 null");
+
+    // 3) C1.2b (C-BUG-03)：通过 toggle-grant 传入 workspaces:null + hosts:["antigravity"] 清除工作区限制，绝不误删 dsh
+    await bStore.revokeGrant({ personaId: "alpha", workspacePath: wsASub, actorId: "admin" });
+    await ctrl.management.updateSharingAccess(owner, {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"], workspaces: null,
+    });
+    const afterC12b = await bStore.getGrant("alpha");
+    assert.equal(afterC12b.workspaces, null, "C1.2b：workspaces 应清除为 null");
+    assert.deepEqual(afterC12b.revokedWorkspaces, [], "C1.2b：清除工作区限制后 revokedWorkspaces 应清空");
+    assert.deepEqual(afterC12b.hosts, ["antigravity", "dsh"], "C1.2b：清除工作区限制时严禁误删原有 dsh 宿主");
+
+    // 4) C-BUG-10：恢复挂起态（.shiori-tx/recovery-pending）下 auto 评估/执行绝不向 dataRoot 写 .shiori-bg-leases/state.json
+    const leaseStatePath = path.join(dataRoot, ".shiori-bg-leases", "state.json");
+    await rm(path.join(dataRoot, ".shiori-bg-leases"), RM_OPTS);
+    await writeFile(path.join(dataRoot, ".shiori-tx", "recovery-pending"), "pending\n", "utf8");
+
+    const evalRes = await ctrl.management.runAutoEvaluation(owner, {});
+    assert.equal(evalRes.scope, "alpha");
+    await assert.rejects(
+      () => ctrl.management.applyAutoChanges(owner, { operationId: "op-readonly-auto" }),
+      (e) => e.code === "WRITE_COORDINATION_UNAVAILABLE",
+    );
+    await assert.rejects(
+      () => stat(leaseStatePath),
+      (e) => e.code === "ENOENT",
+      "C-BUG-10：恢复挂起态严禁在 dataRoot 写入 .shiori-bg-leases/state.json",
+    );
+  } finally {
+    await ctrl.stop();
   }
 });

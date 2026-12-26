@@ -747,3 +747,259 @@ test("R3 回归：bindings.json 条目损坏 fail-closed（INVALID_STATE）且�
     );
   }
 });
+
+test("0.7 七轮复审回归（J2/J3）：mutateGrantsAtomic 单锁单写、双向并发不复活撤权、真实落盘失败零半成品与工作区限制保真", async (t) => {
+  const { mkdirSync } = await import("node:fs");
+  const env = await seedSyntheticSandbox(t);
+
+  // 1) 空表过滤保留字/global/空串去重、expectedEpoch 校验失败零触盘、单次原子落盘
+  const root1 = path.join(env.base, "atomic-1");
+  const store1 = createBindingStore({ libraryId: "lib-atomic-1", bindingRoot: root1 });
+
+  // 空表时 expectedEpoch > 0 报 REVISION_CONFLICT 且磁盘不留下任何半成品
+  await assert.rejects(
+    () => store1.mutateGrantsAtomic({
+      seedLocalPersonas: ["beta", "alpha", "global", "GLOBAL", "__proto__", "constructor", "", "  ", "alpha"],
+      seedHost: "dsh",
+      operations: [{ op: "patch", personaId: "alpha", addHosts: ["antigravity"], expectedEpoch: 1 }],
+      actorId: "admin-1",
+    }),
+    (err) => err.code === "REVISION_CONFLICT",
+  );
+  assert.deepEqual(await store1.listGrants(), {}, "校验失败时不得向磁盘写入半成品");
+
+  // 多条操作中后一条失败（如第二条 expectedEpoch 冲突），前一条修改也不得落盘
+  await assert.rejects(
+    () => store1.mutateGrantsAtomic({
+      seedLocalPersonas: ["alpha", "beta"],
+      seedHost: "dsh",
+      operations: [
+        { op: "patch", personaId: "alpha", addHosts: ["antigravity"], expectedEpoch: 0 },
+        { op: "revoke", personaId: "beta", host: "dsh", expectedEpoch: 9 },
+      ],
+      actorId: "admin-1",
+    }),
+    (err) => err.code === "REVISION_CONFLICT",
+  );
+  assert.deepEqual(await store1.listGrants(), {}, "中途操作失败时整批必须零触盘");
+
+  // 空表时 expectedEpoch: 0 放行，seed 与操作合并单次落盘
+  const initRes = await store1.mutateGrantsAtomic({
+    seedLocalPersonas: ["beta", "alpha", "global", "GLOBAL", "__proto__", "prototype", "", "beta"],
+    seedHost: "dsh",
+    operations: [{ op: "patch", personaId: "alpha", addHosts: ["antigravity"], expectedEpoch: 0 }],
+    actorId: "admin-1",
+  });
+  assert.equal(initRes.wasEmpty, true);
+  assert.deepEqual(initRes.seeded, ["alpha", "beta"]);
+  assert.deepEqual(initRes.personas.alpha.hosts, ["antigravity", "dsh"]);
+  assert.equal(initRes.personas.alpha.epoch, 1);
+  assert.deepEqual(initRes.personas.beta.hosts, ["dsh"]);
+  assert.equal(initRes.personas.beta.epoch, 1);
+
+  // 既有非空授权表绝不自动为未在 operations 中的缺失卡（gamma）补授权
+  const nonEmptyRes = await store1.mutateGrantsAtomic({
+    seedLocalPersonas: ["alpha", "beta", "gamma"],
+    seedHost: "dsh",
+    operations: [{ op: "revoke", personaId: "beta", host: "dsh", expectedEpoch: 1 }],
+    actorId: "admin-1",
+  });
+  assert.equal(nonEmptyRes.wasEmpty, false);
+  assert.deepEqual(nonEmptyRes.seeded, []);
+  assert.equal(await store1.getGrant("gamma"), null, "非空表不得为未操作缺失卡自动补授权");
+  assert.equal((await store1.getGrant("beta")).granted, false);
+  assert.deepEqual((await store1.getGrant("beta")).hosts, []);
+  assert.equal((await store1.getGrant("beta")).epoch, 2);
+
+  // 2) F3b + R1：既有表下 onboarding-share 绝不复活已禁 DSH，且完整保留 workspaces / revokedWorkspaces
+  const wsSub = path.join(env.projA, "packages", "core");
+  await store1.setGrant({ personaId: "alpha", granted: true, hosts: ["antigravity"], workspaces: [env.projA], actorId: "admin-1" });
+  await store1.revokeGrant({ personaId: "alpha", workspacePath: wsSub, actorId: "admin-1" });
+  await store1.mutateGrantsAtomic({
+    seedLocalPersonas: ["alpha", "beta", "gamma"],
+    seedHost: "dsh",
+    operations: [{ op: "onboarding-share", personaIds: ["alpha"], hosts: ["dsh", "antigravity"] }],
+    actorId: "dsh-admin",
+  });
+  const alphaAfterOnboard = await store1.getGrant("alpha");
+  assert.deepEqual(alphaAfterOnboard.hosts, ["antigravity"], "F3b：向导不得复活已禁的 DSH");
+  assert.equal(alphaAfterOnboard.workspaces.length, 1, "R1：向导必须保留 workspaces 白名单");
+  assert.equal(alphaAfterOnboard.revokedWorkspaces.length, 1, "R1：向导必须保留 revokedWorkspaces");
+  assert.equal(await store1.getGrant("gamma"), null);
+
+  // 3) J2 真实并发争抢：两个独立 store 实例同时竞争首次初始化（一端共享 alpha，一端撤权 beta）
+  for (const round of [1, 2, 3, 4]) {
+    const raceRoot = path.join(env.base, `atomic-race-${round}`);
+    const sDsh = createBindingStore({ libraryId: `lib-race-${round}`, bindingRoot: raceRoot });
+    const sAg = createBindingStore({ libraryId: `lib-race-${round}`, bindingRoot: raceRoot });
+    const opDsh = () => sDsh.mutateGrantsAtomic({
+      seedLocalPersonas: ["alpha", "beta"],
+      seedHost: "dsh",
+      operations: [{ op: "patch", personaId: "alpha", addHosts: ["antigravity"] }],
+      actorId: "dsh",
+    });
+    const opAg = () => sAg.mutateGrantsAtomic({
+      seedLocalPersonas: ["alpha", "beta"],
+      seedHost: "dsh",
+      operations: [{ op: "revoke", personaId: "beta", host: "dsh" }],
+      actorId: "ag",
+    });
+    const [r1, r2] = round % 2 === 1
+      ? await Promise.all([opDsh(), opAg()])
+      : await Promise.all([opAg(), opDsh()]);
+    assert.equal([r1.wasEmpty, r2.wasEmpty].filter(Boolean).length, 1, "并发初始化只能有一方看到 wasEmpty=true");
+    const finalAlpha = await sDsh.getGrant("alpha");
+    const finalBeta = await sDsh.getGrant("beta");
+    assert.equal(finalAlpha.granted, true);
+    assert.deepEqual(finalAlpha.hosts, ["antigravity", "dsh"]);
+    assert.equal(finalBeta.granted, false, "并发下 beta 撤权绝不能被另一端覆盖复活");
+    assert.deepEqual(finalBeta.hosts, []);
+  }
+
+  // 4) J3 真实底层落盘故障注入 + 重试：在 readGrantsDoc 后、atomicReplace 前制造磁盘写失败，确保零半成品且重试完整落盘
+  const faultRoot = path.join(env.base, "atomic-fault");
+  let injectFault = true;
+  let grantsFilePath = null;
+  const faultyStore = createBindingStore({
+    libraryId: "lib-fault",
+    bindingRoot: faultRoot,
+    nowIso: () => {
+      if (injectFault && grantsFilePath) {
+        injectFault = false;
+        // 用同名目录占住 grants.json，迫使 atomicReplace 真实触发系统级写入错误
+        mkdirSync(grantsFilePath, { recursive: true });
+      }
+      return "2026-12-26T00:00:00.000Z";
+    },
+  });
+  grantsFilePath = path.join(faultyStore.sharedDir, "grants.json");
+
+  await assert.rejects(
+    () => faultyStore.mutateGrantsAtomic({
+      seedLocalPersonas: ["alpha", "beta"],
+      seedHost: "dsh",
+      operations: [{ op: "patch", personaId: "alpha", addHosts: ["antigravity"] }],
+      actorId: "dsh",
+    }),
+  );
+  // 移除故障占位目录，确认磁盘没有任何半成品 grants.json
+  await rm(grantsFilePath, RM_OPTS);
+  assert.deepEqual(await faultyStore.listGrants(), {}, "底层落盘失败后必须保持空表（零半成品）");
+
+  // 正常重试必须一次性把 alpha 与 beta 完整落盘
+  const recovered = await faultyStore.mutateGrantsAtomic({
+    seedLocalPersonas: ["alpha", "beta"],
+    seedHost: "dsh",
+    operations: [{ op: "patch", personaId: "alpha", addHosts: ["antigravity"] }],
+    actorId: "dsh",
+  });
+  assert.equal(recovered.wasEmpty, true);
+  assert.deepEqual(recovered.seeded, ["alpha", "beta"]);
+  assert.deepEqual((await faultyStore.getGrant("alpha")).hosts, ["antigravity", "dsh"]);
+  assert.deepEqual((await faultyStore.getGrant("beta")).hosts, ["dsh"]);
+});
+
+test("Track B 回归（C-BUG-02/03/05 & revoke 二维约束）：setWorkspaces/clearWorkspaces/onlyIfNonEmptyAndAbsent 与 revoke(host+workspace) 拦截", async (t) => {
+  const env = await seedSyntheticSandbox(t);
+  const store = createBindingStore({
+    libraryId: "lib-track-b",
+    bindingRoot: path.join(env.base, "track-b-binding"),
+  });
+
+  // C-BUG-05 原语：空表下 onlyIfNonEmptyAndAbsent 不落盘、保持纯本地空表
+  const emptyEnsure = await store.mutateGrantsAtomic({
+    operations: [{
+      op: "set",
+      personaId: "gamma",
+      granted: true,
+      hosts: ["dsh"],
+      workspaces: null,
+      onlyIfNonEmptyAndAbsent: true,
+    }],
+    actorId: "dsh-owner",
+  });
+  assert.equal(emptyEnsure.wasEmpty, true);
+  assert.deepEqual(await store.listGrants(), {}, "空表时 onlyIfNonEmptyAndAbsent 不得提前写入 grants.json");
+
+  // 建立非空共享表：alpha 不限工作区（workspaces: null）且双宿主
+  await store.setGrant({
+    personaId: "alpha",
+    granted: true,
+    hosts: ["dsh", "antigravity"],
+    workspaces: null,
+    actorId: "dsh-owner",
+  });
+  await store.revokeGrant({ personaId: "alpha", workspacePath: env.projB, actorId: "dsh-owner" });
+
+  // 非空表下 onlyIfNonEmptyAndAbsent 自动为缺失新卡建立仅 DSH 授权，且不覆写已有卡
+  await store.mutateGrantsAtomic({
+    operations: [
+      { op: "set", personaId: "gamma", granted: true, hosts: ["dsh"], workspaces: null, onlyIfNonEmptyAndAbsent: true },
+      { op: "set", personaId: "alpha", granted: true, hosts: ["dsh"], workspaces: null, onlyIfNonEmptyAndAbsent: true },
+    ],
+    actorId: "dsh-owner",
+  });
+  assert.deepEqual((await store.getGrant("gamma")).hosts, ["dsh"]);
+  assert.deepEqual((await store.getGrant("alpha")).hosts, ["antigravity", "dsh"], "已有条目不得被 onlyIfNonEmptyAndAbsent 覆盖");
+
+  // C-BUG-02：base.workspaces === null 时 patch setWorkspaces 收窄白名单，绝不吞掉，并移除恢复项的 revokedWorkspaces
+  const epochBeforeNarrow = (await store.getGrant("alpha")).epoch;
+  const narrowed = await store.patchGrant({
+    personaId: "alpha",
+    addHosts: ["antigravity"],
+    setWorkspaces: [env.projB],
+    actorId: "dsh-owner",
+  });
+  assert.equal(narrowed.granted, true);
+  assert.deepEqual(narrowed.hosts, ["antigravity", "dsh"], "setWorkspaces 必须保留原有 dsh 宿主");
+  assert.equal(Array.isArray(narrowed.workspaces), true);
+  assert.equal(narrowed.workspaces.length, 1);
+  assert.deepEqual(narrowed.revokedWorkspaces, [], "恢复进入白名单的目录应从 revokedWorkspaces 移除");
+  assert.ok(narrowed.epoch > epochBeforeNarrow, "从 null 收窄为白名单必须推进 epoch");
+
+  // C-BUG-03：clearWorkspaces=true + addHosts:["antigravity"] 清除工作区限制且保留 dsh 宿主
+  await store.revokeGrant({ personaId: "alpha", workspacePath: env.projSub, actorId: "dsh-owner" });
+  const cleared = await store.mutateGrantsAtomic({
+    operations: [{
+      op: "patch",
+      personaId: "alpha",
+      addHosts: ["antigravity"],
+      clearWorkspaces: true,
+    }],
+    actorId: "dsh-owner",
+  });
+  assert.deepEqual(cleared.personas.alpha.hosts, ["antigravity", "dsh"], "clearWorkspaces 不得误删 dsh 宿主");
+  assert.equal(cleared.personas.alpha.workspaces, null);
+  assert.deepEqual(cleared.personas.alpha.revokedWorkspaces, []);
+
+  // 已显式关闭 dsh 的卡使用 clearWorkspaces + addHosts:["antigravity"] 时绝不复活 dsh
+  await store.revokeGrant({ personaId: "alpha", host: "dsh", actorId: "dsh-owner" });
+  await store.patchGrant({ personaId: "alpha", setWorkspaces: [env.projA], actorId: "dsh-owner" });
+  const clearedAgOnly = await store.patchGrant({
+    personaId: "alpha",
+    addHosts: ["antigravity"],
+    clearWorkspaces: true,
+    actorId: "dsh-owner",
+  });
+  assert.deepEqual(clearedAgOnly.hosts, ["antigravity"], "已显式禁用 dsh 时不得复活 dsh");
+  assert.equal(clearedAgOnly.workspaces, null);
+
+  // 互斥参数校验：clearWorkspaces 与 setWorkspaces 不能同时传入
+  await assert.rejects(
+    () => store.patchGrant({ personaId: "alpha", setWorkspaces: [env.projA], clearWorkspaces: true, actorId: "dsh-owner" }),
+    (err) => err.code === "INVALID_INPUT",
+  );
+
+  // revokeGrant 与 mutateGrantsAtomic(op:"revoke") 不支持 host + workspacePath 二维组合，必须 fail-closed 拒绝
+  await assert.rejects(
+    () => store.revokeGrant({ personaId: "alpha", host: "antigravity", workspacePath: env.projA, actorId: "dsh-owner" }),
+    (err) => err.code === "INVALID_INPUT",
+  );
+  await assert.rejects(
+    () => store.mutateGrantsAtomic({
+      operations: [{ op: "revoke", personaId: "alpha", host: "antigravity", workspacePath: env.projA }],
+      actorId: "dsh-owner",
+    }),
+    (err) => err.code === "INVALID_INPUT",
+  );
+});

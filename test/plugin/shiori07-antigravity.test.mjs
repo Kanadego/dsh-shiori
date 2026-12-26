@@ -1215,3 +1215,101 @@ test("R1/R2/QA02-F4 跨库/跨store会话状态隔离、混合大小写libraryId
     await fsp.rm(base, RM_OPTS);
   }
 });
+
+test("AG-Bug-5 契约回归：controlled 模式下压缩注入保持 adoptedPersona 锁存，soul_read 与 DSH 一致读盘捕获编辑基线", async () => {
+  const base = await fsp.mkdtemp(path.join(tmpdir(), "ag-bug5-ctrl-soul-"));
+  let writeCoord = null;
+  try {
+    const dataRoot = path.join(base, "data");
+    const agStateDir = path.join(base, "ag-state");
+    const projA = await fsp.realpath(await fsp.mkdir(path.join(base, "proj-a"), { recursive: true }).then(() => path.join(base, "proj-a")));
+    await fsp.mkdir(path.join(dataRoot, "persona"), { recursive: true });
+    await fsp.mkdir(path.join(dataRoot, "scopes", "alpha", "topics"), { recursive: true });
+    await fsp.writeFile(path.join(dataRoot, ".shiori-library.json"), JSON.stringify({
+      schema: "shiori-library",
+      productVersion: "0.7",
+      formatVersion: 2,
+      state: "ready",
+      origin: "fresh",
+      createdAt: "2026-12-26T00:00:00.000Z",
+      updatedAt: "2026-12-26T00:00:00.000Z",
+    }, null, 2), "utf8");
+    await fsp.writeFile(path.join(dataRoot, "persona", "alpha.md"), "# Alpha V1\nLATCHED-V1-BODY\n", "utf8");
+    await fsp.writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "# Core V1\n", "utf8");
+
+    const { createWriteCoordinator } = await import("../../src/host/write-coordinator.mjs");
+    writeCoord = await createWriteCoordinator({ dataRoot });
+    const policy = createMemoryBindingPolicy({ defaultByWorkspace: new Map([[projA, "alpha"]]) });
+    const dualPolicy = {
+      ...policy,
+      async authorize(ctx, req) {
+        if (req?.action === "write") {
+          const rec = policy.bindings.get(ctx.sessionId);
+          return rec ? { allowed: true, reason: "authorized", binding: { ...rec.binding } } : { allowed: false, reason: "unbound", binding: null };
+        }
+        return policy.authorize(ctx, req);
+      },
+    };
+    const adapter = createAntigravityAdapter({
+      bindingPolicy: dualPolicy,
+      reader: createAntigravityReader({ dataRoot }),
+      toolMode: "full",
+      stateDir: agStateDir,
+      writeCoordinator: writeCoord,
+      writeMode: "controlled",
+    });
+
+    const start1 = await adapter.handleSessionStart({
+      hookEventName: "SessionStart",
+      conversationId: "s-ctrl-1",
+      rootConversationId: "s-ctrl-1",
+      workspacePaths: [projA],
+    });
+    assert.equal(start1.decision, "bound");
+    assert.match(start1.hookResult.injectSteps[0].systemMessage.systemMessage, /LATCHED-V1-BODY/);
+
+    // 会话中途外部改写磁盘人设为 V2
+    await fsp.writeFile(path.join(dataRoot, "persona", "alpha.md"), "# Alpha V2\nMID-SESSION-V2-DISK\n", "utf8");
+
+    // 1) 同会话压缩恢复注入仍保持锁存的 V1（new-session-only），绝不中途漂移人设注入
+    const compact1 = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      lifecycle: "compact",
+      conversationId: "s-ctrl-1",
+      rootConversationId: "s-ctrl-1",
+      workspacePaths: [projA],
+      invocationNum: 0,
+      initialNumSteps: 3,
+      turnId: "turn-compact-1",
+    });
+    assert.equal(compact1.decision, "injected");
+    assert.match(compact1.hookResult.injectSteps[0].systemMessage.systemMessage, /LATCHED-V1-BODY/);
+    assert.doesNotMatch(compact1.hookResult.injectSteps[0].systemMessage.systemMessage, /MID-SESSION-V2-DISK/);
+
+    // 2) 受控写模式工具 soul_read 与 DSH 一致读取最新磁盘正文（捕获编辑基线以便解锁/同步后续写，符合 T29-B）
+    const soulOld = await adapter.executeTool("soul_read", {}, {
+      "antigravity.google/conversation_id": "s-ctrl-1",
+      "antigravity.google/root_conversation_id": "s-ctrl-1",
+    });
+    assert.equal(soulOld.exists, true);
+    assert.equal(soulOld.persona, "alpha");
+    assert.match(soulOld.content, /MID-SESSION-V2-DISK/);
+
+    // 3) 新会话则正常采用新版 V2 注入
+    const start2 = await adapter.handleSessionStart({
+      hookEventName: "SessionStart",
+      conversationId: "s-ctrl-2",
+      rootConversationId: "s-ctrl-2",
+      workspacePaths: [projA],
+    });
+    assert.match(start2.hookResult.injectSteps[0].systemMessage.systemMessage, /MID-SESSION-V2-DISK/);
+    const soulNew = await adapter.executeTool("soul_read", {}, {
+      "antigravity.google/conversation_id": "s-ctrl-2",
+      "antigravity.google/root_conversation_id": "s-ctrl-2",
+    });
+    assert.match(soulNew.content, /MID-SESSION-V2-DISK/);
+  } finally {
+    if (writeCoord) await writeCoord.stop();
+    await fsp.rm(base, RM_OPTS);
+  }
+});

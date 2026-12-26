@@ -455,13 +455,611 @@ export function createBindingStore({
     return structuredClone(doc.personas);
   }
 
-function validateExpectedEpoch(expectedEpoch) {
-  if (expectedEpoch === undefined || expectedEpoch === null) return null;
-  if (!Number.isInteger(expectedEpoch) || expectedEpoch < 0) {
-    throw invalidInput("expectedEpoch must be a non-negative integer", { expectedEpoch });
+  function validateExpectedEpoch(expectedEpoch) {
+    if (expectedEpoch === undefined || expectedEpoch === null) return null;
+    if (!Number.isInteger(expectedEpoch) || expectedEpoch < 0) {
+      throw invalidInput("expectedEpoch must be a non-negative integer", { expectedEpoch });
+    }
+    return expectedEpoch;
   }
-  return expectedEpoch;
-}
+
+  async function writeGrantsDoc(doc) {
+    await writeJsonAtomic(grantsFile, doc);
+  }
+
+  function applyRevokeGrantEntry(personas, {
+    personaId,
+    host = null,
+    canonicalWs = null,
+    seedLocalHostIfAbsent = null,
+    expectedEpochNum = null,
+    wasEmpty = false,
+    opTouched = new Set(),
+    ts,
+    actor,
+  }) {
+    const hadEntry = hasOwnKey(personas, personaId);
+    const prev = hadEntry ? personas[personaId] : {
+      granted: false,
+      epoch: 0,
+      hosts: [],
+      workspaces: null,
+      revokedWorkspaces: [],
+      updatedAt: null,
+      updatedBy: null,
+    };
+    const actualEpoch = (wasEmpty && !opTouched.has(personaId)) ? 0 : (hadEntry ? prev.epoch : 0);
+    if (expectedEpochNum !== null && actualEpoch !== expectedEpochNum) {
+      throw revisionConflict("grant epoch mismatch", {
+        personaId,
+        expectedEpoch: expectedEpochNum,
+        actualEpoch,
+      });
+    }
+
+    const nextEpoch = prev.epoch + 1;
+    let nextHosts = [...prev.hosts];
+    let nextWorkspaces = prev.workspaces === null ? null : [...prev.workspaces];
+    const revokedWsSet = new Set(prev.revokedWorkspaces);
+    let nextGranted = prev.granted;
+
+    if (!hadEntry && seedLocalHostIfAbsent !== null && host !== null && host !== seedLocalHostIfAbsent && canonicalWs === null) {
+      // 首次启用共享时，原本地可用且尚无授权记录的卡仅关闭另一宿主（如 antigravity），
+      // 明确建立本地宿主（如 dsh）授权，避免把未勾选本地卡误判为两端全停。
+      nextGranted = true;
+      nextHosts = [seedLocalHostIfAbsent];
+    } else if (host === null && canonicalWs === null) {
+      nextGranted = false;
+    } else {
+      if (host !== null && host !== undefined) {
+        nextHosts = nextHosts.filter((h) => h !== host);
+        if (nextHosts.length === 0) nextGranted = false;
+      }
+      if (canonicalWs !== null) {
+        revokedWsSet.add(canonicalWs);
+        if (nextWorkspaces !== null) {
+          nextWorkspaces = nextWorkspaces.filter((w) => !isPathWithinBoundary(canonicalWs, w));
+          if (nextWorkspaces.length === 0) nextGranted = false;
+        }
+      }
+    }
+
+    const nextEntry = {
+      granted: nextGranted,
+      epoch: nextEpoch,
+      hosts: nextHosts.sort(),
+      workspaces: nextWorkspaces ? nextWorkspaces.sort() : null,
+      revokedWorkspaces: [...revokedWsSet].sort(),
+      updatedAt: ts,
+      updatedBy: actor,
+    };
+    setOwnKey(personas, personaId, nextEntry);
+    opTouched.add(personaId);
+    return { changed: true, entry: nextEntry };
+  }
+
+  function applySetGrantEntry(personas, {
+    personaId,
+    granted = true,
+    nextHosts,
+    normalizedInputWorkspaces = null,
+    preserveWorkspaces = false,
+    preserveSeedHostWhenWasEmpty = false,
+    expectedEpochNum = null,
+    wasEmpty = false,
+    seededSet = new Set(),
+    seedHost = "dsh",
+    opTouched = new Set(),
+    ts,
+    actor,
+  }) {
+    if (!granted) {
+      return applyRevokeGrantEntry(personas, {
+        personaId,
+        host: null,
+        canonicalWs: null,
+        seedLocalHostIfAbsent: null,
+        expectedEpochNum,
+        wasEmpty,
+        opTouched,
+        ts,
+        actor,
+      });
+    }
+
+    const prev = hasOwnKey(personas, personaId) ? personas[personaId] : null;
+    const actualEpoch = (wasEmpty && !opTouched.has(personaId)) ? 0 : (prev ? prev.epoch : 0);
+    if (expectedEpochNum !== null && actualEpoch !== expectedEpochNum) {
+      throw revisionConflict("grant epoch mismatch", {
+        personaId,
+        expectedEpoch: expectedEpochNum,
+        actualEpoch,
+      });
+    }
+
+    let effectiveHosts = [...nextHosts];
+    if (preserveSeedHostWhenWasEmpty && wasEmpty && seededSet.has(personaId) && !effectiveHosts.includes(seedHost)) {
+      effectiveHosts = [...effectiveHosts, seedHost].sort();
+    }
+
+    const prevEpoch = prev ? prev.epoch : 0;
+
+    // preserveWorkspaces=true 且已有记录时，在存储锁内保留既有 workspaces 白名单与 revokedWorkspaces，
+    // 避免仅切换宿主权限时误清空工作区限制或恢复被撤权目录。
+    const keepExistingWorkspaces = preserveWorkspaces && prev !== null;
+    const nextWorkspaces = keepExistingWorkspaces
+      ? (prev.workspaces === null ? null : [...prev.workspaces])
+      : (normalizedInputWorkspaces === null ? null : [...normalizedInputWorkspaces]);
+
+    // 只要从非授权转为授权（首次授权或撤权后重授），必须推进代次，保证旧代次无法复活。
+    // 若权限范围收缩（去掉宿主或限制工作区）或恢复被撤权工作区，同样推进代次。
+    let bumpEpoch = prev === null || prev.granted === false;
+    let nextRevokedWorkspaces = prev ? [...prev.revokedWorkspaces] : [];
+    if (!keepExistingWorkspaces) {
+      if (nextWorkspaces === null) {
+        // 不限定工作区的重授：即使此前仍因其他工作区保持 granted:true，也清除全部工作区级撤权标记。
+        nextRevokedWorkspaces = [];
+      } else {
+        nextRevokedWorkspaces = nextRevokedWorkspaces.filter(
+          (w) => !nextWorkspaces.some((allowedBase) => isPathWithinBoundary(allowedBase, w)),
+        );
+      }
+    }
+
+    if (prev && prev.granted === true) {
+      const removedHost = prev.hosts.some((h) => !effectiveHosts.includes(h));
+      const narrowedWs = (prev.workspaces === null && nextWorkspaces !== null)
+        || (Array.isArray(prev.workspaces) && nextWorkspaces !== null
+          && prev.workspaces.some((w) => !nextWorkspaces.includes(w)));
+      const restoredWorkspace = nextRevokedWorkspaces.length < prev.revokedWorkspaces.length;
+      if (removedHost || narrowedWs || restoredWorkspace) bumpEpoch = true;
+    }
+
+    const nextEpoch = bumpEpoch ? prevEpoch + 1 : prevEpoch;
+    const sortedRevoked = nextRevokedWorkspaces.sort();
+    const unchanged = prev !== null
+      && prev.granted === true
+      && prev.epoch === nextEpoch
+      && arraysEqual(prev.hosts, effectiveHosts)
+      && ((prev.workspaces === null && nextWorkspaces === null) || arraysEqual(prev.workspaces, nextWorkspaces))
+      && arraysEqual(prev.revokedWorkspaces, sortedRevoked);
+
+    opTouched.add(personaId);
+    if (unchanged) {
+      return { changed: false, entry: prev };
+    }
+
+    const nextEntry = {
+      granted: true,
+      epoch: nextEpoch,
+      hosts: effectiveHosts,
+      workspaces: nextWorkspaces,
+      revokedWorkspaces: sortedRevoked,
+      updatedAt: ts,
+      updatedBy: actor,
+    };
+    setOwnKey(personas, personaId, nextEntry);
+    return { changed: true, entry: nextEntry };
+  }
+
+  function applyPatchGrantEntry(personas, {
+    personaId,
+    normAddHosts = [],
+    normRemoveHosts = [],
+    normSetHosts = null,
+    normAddWorkspaces = [],
+    normRevokeWorkspaces = [],
+    normRestoreWorkspaces = [],
+    normSetWorkspaces = null,
+    clearWorkspaces = false,
+    expectedEpochNum = null,
+    wasEmpty = false,
+    opTouched = new Set(),
+    ts,
+    actor,
+  }) {
+    const prev = hasOwnKey(personas, personaId) ? personas[personaId] : null;
+    const actualEpoch = (wasEmpty && !opTouched.has(personaId)) ? 0 : (prev ? prev.epoch : 0);
+    if (expectedEpochNum !== null && actualEpoch !== expectedEpochNum) {
+      throw revisionConflict("grant epoch mismatch", {
+        personaId,
+        expectedEpoch: expectedEpochNum,
+        actualEpoch,
+      });
+    }
+    const base = prev ?? {
+      granted: false,
+      epoch: 0,
+      hosts: [],
+      workspaces: null,
+      revokedWorkspaces: [],
+    };
+
+    let nextHosts;
+    if (normSetHosts !== null) {
+      nextHosts = [...normSetHosts];
+    } else {
+      // 若此前被整卡撤销（granted=false 且并非仅因白名单工作区清空），不得复活旧 hosts 中未操作的宿主。
+      const effectivePrevHosts = (base.granted || (Array.isArray(base.workspaces) && base.workspaces.length === 0))
+        ? base.hosts
+        : [];
+      const hostSet = new Set(effectivePrevHosts);
+      for (const h of normAddHosts) hostSet.add(h);
+      for (const h of normRemoveHosts) hostSet.delete(h);
+      nextHosts = [...hostSet].sort();
+    }
+
+    let nextWorkspaces = base.workspaces === null ? null : [...base.workspaces];
+    const revokedSet = new Set(base.revokedWorkspaces);
+
+    if (clearWorkspaces === true) {
+      nextWorkspaces = null;
+      revokedSet.clear();
+    } else if (normSetWorkspaces !== null) {
+      nextWorkspaces = [...normSetWorkspaces];
+      for (const ws of normSetWorkspaces) {
+        for (const existingRevoked of [...revokedSet]) {
+          if (isPathWithinBoundary(ws, existingRevoked) || existingRevoked === ws) {
+            revokedSet.delete(existingRevoked);
+          }
+        }
+      }
+    }
+
+    for (const ws of [...normAddWorkspaces, ...normRestoreWorkspaces]) {
+      for (const existingRevoked of [...revokedSet]) {
+        if (isPathWithinBoundary(ws, existingRevoked) || existingRevoked === ws) {
+          revokedSet.delete(existingRevoked);
+        }
+      }
+      if (nextWorkspaces !== null) {
+        if (!nextWorkspaces.includes(ws)) nextWorkspaces.push(ws);
+      }
+    }
+
+    for (const ws of normRevokeWorkspaces) {
+      revokedSet.add(ws);
+      if (nextWorkspaces !== null) {
+        nextWorkspaces = nextWorkspaces.filter((w) => !isPathWithinBoundary(ws, w));
+      }
+    }
+
+    if (nextWorkspaces !== null) nextWorkspaces.sort();
+    const nextRevokedWorkspaces = [...revokedSet].sort();
+
+    const hasEnablingChange = normSetHosts !== null
+      || normAddHosts.length > 0
+      || normAddWorkspaces.length > 0
+      || normRestoreWorkspaces.length > 0
+      || (Array.isArray(normSetWorkspaces) && normSetWorkspaces.length > 0)
+      || clearWorkspaces === true;
+    let nextGranted = hasEnablingChange ? true : base.granted;
+    if (nextHosts.length === 0) nextGranted = false;
+    if (Array.isArray(nextWorkspaces) && nextWorkspaces.length === 0) nextGranted = false;
+
+    let bumpEpoch = prev === null || prev.granted !== nextGranted;
+    if (prev !== null) {
+      const removedHost = prev.hosts.some((h) => !nextHosts.includes(h));
+      const narrowedWs = (prev.workspaces === null && nextWorkspaces !== null)
+        || (Array.isArray(prev.workspaces) && nextWorkspaces !== null
+          && prev.workspaces.some((w) => !nextWorkspaces.includes(w)));
+      const revokedChanged = !arraysEqual(prev.revokedWorkspaces, nextRevokedWorkspaces);
+      if (removedHost || narrowedWs || revokedChanged) bumpEpoch = true;
+    }
+
+    const nextEpoch = bumpEpoch ? base.epoch + 1 : base.epoch;
+    const unchanged = prev !== null
+      && prev.granted === nextGranted
+      && prev.epoch === nextEpoch
+      && arraysEqual(prev.hosts, nextHosts)
+      && ((prev.workspaces === null && nextWorkspaces === null) || arraysEqual(prev.workspaces, nextWorkspaces))
+      && arraysEqual(prev.revokedWorkspaces, nextRevokedWorkspaces);
+
+    opTouched.add(personaId);
+    if (unchanged) {
+      return { changed: false, entry: prev };
+    }
+
+    const nextEntry = {
+      granted: nextGranted,
+      epoch: nextEpoch,
+      hosts: nextHosts,
+      workspaces: nextWorkspaces,
+      revokedWorkspaces: nextRevokedWorkspaces,
+      updatedAt: ts,
+      updatedBy: actor,
+    };
+    setOwnKey(personas, personaId, nextEntry);
+    return { changed: true, entry: nextEntry };
+  }
+
+  function prepareAtomicOperation(rawOp, defaultActor) {
+    if (!isPlainObject(rawOp) || typeof rawOp.op !== "string") {
+      throw invalidInput("Each operation in mutateGrantsAtomic must be an object with an op string", {});
+    }
+    const opActor = rawOp.actorId !== undefined && rawOp.actorId !== null
+      ? requireNonEmptyString(rawOp.actorId, "operation.actorId")
+      : defaultActor;
+
+    if (rawOp.op === "patch") {
+      validatePersonaId(rawOp.personaId);
+      if (RESERVED_PROTO_KEYS.has(rawOp.personaId)) {
+        throw invalidInput(`personaId "${rawOp.personaId}" is a reserved property name`, { personaId: rawOp.personaId });
+      }
+      const clearWorkspaces = rawOp.clearWorkspaces === undefined ? false : rawOp.clearWorkspaces;
+      if (typeof clearWorkspaces !== "boolean") {
+        throw invalidInput("clearWorkspaces must be a boolean", { clearWorkspaces });
+      }
+      const normSetWorkspaces = rawOp.setWorkspaces !== null && rawOp.setWorkspaces !== undefined
+        ? normalizeWorkspacesFilter(rawOp.setWorkspaces)
+        : null;
+      if (clearWorkspaces && normSetWorkspaces !== null) {
+        throw invalidInput("clearWorkspaces and setWorkspaces cannot be combined", {});
+      }
+      return {
+        op: "patch",
+        personaId: rawOp.personaId,
+        normAddHosts: rawOp.addHosts !== null && rawOp.addHosts !== undefined ? normalizeHostsList(rawOp.addHosts) : [],
+        normRemoveHosts: rawOp.removeHosts !== null && rawOp.removeHosts !== undefined ? normalizeHostsList(rawOp.removeHosts) : [],
+        normSetHosts: rawOp.setHosts !== null && rawOp.setHosts !== undefined ? normalizeHostsList(rawOp.setHosts) : null,
+        normAddWorkspaces: rawOp.addWorkspaces !== null && rawOp.addWorkspaces !== undefined
+          ? normalizeWorkspacesFilter(rawOp.addWorkspaces)
+          : [],
+        normRevokeWorkspaces: rawOp.revokeWorkspaces !== null && rawOp.revokeWorkspaces !== undefined
+          ? normalizeWorkspacesFilter(rawOp.revokeWorkspaces)
+          : [],
+        normRestoreWorkspaces: rawOp.restoreWorkspaces !== null && rawOp.restoreWorkspaces !== undefined
+          ? normalizeWorkspacesFilter(rawOp.restoreWorkspaces)
+          : [],
+        normSetWorkspaces,
+        clearWorkspaces,
+        expectedEpochNum: validateExpectedEpoch(rawOp.expectedEpoch),
+        actor: opActor,
+      };
+    }
+
+    if (rawOp.op === "revoke") {
+      validatePersonaId(rawOp.personaId);
+      if (RESERVED_PROTO_KEYS.has(rawOp.personaId)) {
+        throw invalidInput(`personaId "${rawOp.personaId}" is a reserved property name`, { personaId: rawOp.personaId });
+      }
+      const host = rawOp.host !== null && rawOp.host !== undefined ? validateHostName(rawOp.host) : null;
+      const seedLocalHostIfAbsent = rawOp.seedLocalHostIfAbsent !== null && rawOp.seedLocalHostIfAbsent !== undefined
+        ? validateHostName(rawOp.seedLocalHostIfAbsent)
+        : null;
+      const canonicalWs = rawOp.workspacePath !== null && rawOp.workspacePath !== undefined
+        ? normalizeWorkspacePath(rawOp.workspacePath, "workspacePath")
+        : null;
+      if (host !== null && canonicalWs !== null) {
+        throw invalidInput("revokeGrant does not support combining host and workspacePath; revoke host or workspacePath separately", {
+          personaId: rawOp.personaId,
+          host,
+        });
+      }
+      return {
+        op: "revoke",
+        personaId: rawOp.personaId,
+        host,
+        canonicalWs,
+        seedLocalHostIfAbsent,
+        expectedEpochNum: validateExpectedEpoch(rawOp.expectedEpoch),
+        actor: opActor,
+      };
+    }
+
+    if (rawOp.op === "set") {
+      validatePersonaId(rawOp.personaId);
+      if (RESERVED_PROTO_KEYS.has(rawOp.personaId)) {
+        throw invalidInput(`personaId "${rawOp.personaId}" is a reserved property name`, { personaId: rawOp.personaId });
+      }
+      const granted = rawOp.granted === undefined ? true : rawOp.granted;
+      if (typeof granted !== "boolean") {
+        throw invalidInput("granted must be a boolean", { granted });
+      }
+      const preserveWorkspaces = rawOp.preserveWorkspaces === undefined ? false : rawOp.preserveWorkspaces;
+      if (typeof preserveWorkspaces !== "boolean") {
+        throw invalidInput("preserveWorkspaces must be a boolean", { preserveWorkspaces });
+      }
+      const preserveSeedHostWhenWasEmpty = rawOp.preserveSeedHostWhenWasEmpty === undefined
+        ? false
+        : rawOp.preserveSeedHostWhenWasEmpty;
+      if (typeof preserveSeedHostWhenWasEmpty !== "boolean") {
+        throw invalidInput("preserveSeedHostWhenWasEmpty must be a boolean", { preserveSeedHostWhenWasEmpty });
+      }
+      const onlyIfNonEmptyAndAbsent = rawOp.onlyIfNonEmptyAndAbsent === undefined
+        ? false
+        : rawOp.onlyIfNonEmptyAndAbsent;
+      if (typeof onlyIfNonEmptyAndAbsent !== "boolean") {
+        throw invalidInput("onlyIfNonEmptyAndAbsent must be a boolean", { onlyIfNonEmptyAndAbsent });
+      }
+      const expectedEpochNum = validateExpectedEpoch(rawOp.expectedEpoch);
+      const nextHosts = granted ? normalizeHostsList(rawOp.hosts) : [];
+      const normalizedInputWorkspaces = granted && !preserveWorkspaces
+        ? normalizeWorkspacesFilter(rawOp.workspaces)
+        : null;
+      return {
+        op: "set",
+        personaId: rawOp.personaId,
+        granted,
+        nextHosts,
+        normalizedInputWorkspaces,
+        preserveWorkspaces,
+        preserveSeedHostWhenWasEmpty,
+        onlyIfNonEmptyAndAbsent,
+        expectedEpochNum,
+        actor: opActor,
+      };
+    }
+
+    if (rawOp.op === "onboarding-share") {
+      if (!Array.isArray(rawOp.personaIds) || rawOp.personaIds.length === 0) {
+        throw invalidInput("onboarding-share requires a non-empty personaIds array", {});
+      }
+      const seen = new Set();
+      const personaIds = [];
+      for (const pid of rawOp.personaIds) {
+        validatePersonaId(pid);
+        if (RESERVED_PROTO_KEYS.has(pid)) {
+          throw invalidInput(`personaId "${pid}" is a reserved property name`, { personaId: pid });
+        }
+        if (!seen.has(pid)) {
+          seen.add(pid);
+          personaIds.push(pid);
+        }
+      }
+      const requestedHosts = Array.isArray(rawOp.hosts) && rawOp.hosts.length > 0
+        ? normalizeHostsList(rawOp.hosts)
+        : [...VALID_HOSTS].sort();
+      return {
+        op: "onboarding-share",
+        personaIds,
+        requestedHosts,
+        actor: opActor,
+      };
+    }
+
+    throw invalidInput(`Unsupported atomic grant operation "${rawOp.op}"`, { op: rawOp.op });
+  }
+
+  /**
+   * 统一单锁单写原子授权更新：
+   * 在同一把 shared lock 内重读最新 grants.json，按最新空表状态决定是否预置本地基线，
+   * 在内存深拷贝上完成全部校验与合并计算，最后通过单次 atomicReplace 落盘。
+   */
+  async function mutateGrantsAtomic({
+    seedLocalPersonas = null,
+    seedHost = "dsh",
+    operations = [],
+    actorId = "trusted-admin",
+  } = {}) {
+    const actor = requireNonEmptyString(actorId, "actorId");
+    const effectiveSeedHost = seedHost === undefined || seedHost === null ? "dsh" : validateHostName(seedHost);
+
+    if (seedLocalPersonas !== null && seedLocalPersonas !== undefined && !Array.isArray(seedLocalPersonas)) {
+      throw invalidInput("seedLocalPersonas must be an array when provided", {});
+    }
+    const seedCandidates = [];
+    if (Array.isArray(seedLocalPersonas)) {
+      const seenSeed = new Set();
+      for (const rawId of seedLocalPersonas) {
+        if (typeof rawId !== "string" || rawId.trim().length === 0) continue;
+        if (rawId.toLowerCase() === "global" || RESERVED_PROTO_KEYS.has(rawId)) continue;
+        validatePersonaId(rawId);
+        if (!seenSeed.has(rawId)) {
+          seenSeed.add(rawId);
+          seedCandidates.push(rawId);
+        }
+      }
+      seedCandidates.sort();
+    }
+
+    if (operations !== null && operations !== undefined && !Array.isArray(operations)) {
+      throw invalidInput("operations must be an array", {});
+    }
+    const preparedOps = (operations ?? []).map((rawOp) => prepareAtomicOperation(rawOp, actor));
+
+    return withSharedLock(async () => {
+      const doc = await readGrantsDoc();
+      const wasEmpty = Object.keys(doc.personas).length === 0;
+      const nextPersonas = structuredClone(doc.personas);
+      const ts = nowIso();
+      const seeded = [];
+      const seededSet = new Set();
+      const opTouched = new Set();
+      let dirty = false;
+
+      if (wasEmpty && seedCandidates.length > 0) {
+        for (const pid of seedCandidates) {
+          if (!hasOwnKey(nextPersonas, pid)) {
+            setOwnKey(nextPersonas, pid, {
+              granted: true,
+              epoch: 1,
+              hosts: [effectiveSeedHost],
+              workspaces: null,
+              revokedWorkspaces: [],
+              updatedAt: ts,
+              updatedBy: actor,
+            });
+            seeded.push(pid);
+            seededSet.add(pid);
+            dirty = true;
+          }
+        }
+      }
+
+      for (const op of preparedOps) {
+        if (op.op === "patch") {
+          const res = applyPatchGrantEntry(nextPersonas, {
+            ...op,
+            wasEmpty,
+            opTouched,
+            ts,
+          });
+          if (res.changed) dirty = true;
+        } else if (op.op === "revoke") {
+          const res = applyRevokeGrantEntry(nextPersonas, {
+            ...op,
+            wasEmpty,
+            opTouched,
+            ts,
+          });
+          if (res.changed) dirty = true;
+        } else if (op.op === "set") {
+          if (op.onlyIfNonEmptyAndAbsent && (wasEmpty || hasOwnKey(nextPersonas, op.personaId))) {
+            continue;
+          }
+          const res = applySetGrantEntry(nextPersonas, {
+            ...op,
+            wasEmpty,
+            seededSet,
+            seedHost: effectiveSeedHost,
+            opTouched,
+            ts,
+          });
+          if (res.changed) dirty = true;
+        } else if (op.op === "onboarding-share") {
+          for (const personaId of op.personaIds) {
+            const prev = hasOwnKey(nextPersonas, personaId) ? nextPersonas[personaId] : null;
+            let addHosts = op.requestedHosts;
+            if (!wasEmpty && prev !== null && Array.isArray(prev.hosts)
+              && !prev.hosts.includes("dsh") && op.requestedHosts.includes("antigravity")) {
+              addHosts = op.requestedHosts.filter((h) => h !== "dsh");
+            }
+            if (addHosts.length === 0) addHosts = op.requestedHosts;
+            const res = applyPatchGrantEntry(nextPersonas, {
+              personaId,
+              normAddHosts: addHosts,
+              normRemoveHosts: [],
+              normSetHosts: null,
+              normAddWorkspaces: [],
+              normRevokeWorkspaces: [],
+              normRestoreWorkspaces: [],
+              expectedEpochNum: null,
+              wasEmpty,
+              opTouched,
+              ts,
+              actor: op.actor,
+            });
+            if (res.changed) dirty = true;
+          }
+        }
+      }
+
+      if (dirty) {
+        const nextDoc = {
+          ...doc,
+          personas: nextPersonas,
+        };
+        await writeGrantsDoc(nextDoc);
+      }
+
+      return {
+        wasEmpty,
+        seeded,
+        personas: structuredClone(nextPersonas),
+      };
+    });
+  }
 
   async function setGrant({
     personaId,
@@ -492,71 +1090,21 @@ function validateExpectedEpoch(expectedEpoch) {
 
     return withSharedLock(async () => {
       const doc = await readGrantsDoc();
-      const prev = hasOwnKey(doc.personas, personaId) ? doc.personas[personaId] : null;
-      const prevEpoch = prev ? prev.epoch : 0;
-      if (expectedEpochNum !== null && prevEpoch !== expectedEpochNum) {
-        throw revisionConflict("grant epoch mismatch", {
-          personaId,
-          expectedEpoch: expectedEpochNum,
-          actualEpoch: prevEpoch,
-        });
-      }
-
-      // preserveWorkspaces=true 且已有记录时，在存储锁内保留既有 workspaces 白名单与 revokedWorkspaces，
-      // 避免仅切换宿主权限时误清空工作区限制或恢复被撤权目录。
-      const keepExistingWorkspaces = preserveWorkspaces && prev !== null;
-      const nextWorkspaces = keepExistingWorkspaces
-        ? (prev.workspaces === null ? null : [...prev.workspaces])
-        : normalizedInputWorkspaces;
-
-      // 只要从非授权转为授权（首次授权或撤权后重授），必须推进代次，保证旧代次无法复活。
-      // 若权限范围收缩（去掉宿主或限制工作区）或恢复被撤权工作区，同样推进代次。
-      let bumpEpoch = prev === null || prev.granted === false;
-      let nextRevokedWorkspaces = prev ? [...prev.revokedWorkspaces] : [];
-      if (!keepExistingWorkspaces) {
-        if (nextWorkspaces === null) {
-          // 不限定工作区的重授：即使此前仍因其他工作区保持 granted:true，也清除全部工作区级撤权标记。
-          nextRevokedWorkspaces = [];
-        } else {
-          nextRevokedWorkspaces = nextRevokedWorkspaces.filter(
-            (w) => !nextWorkspaces.some((allowedBase) => isPathWithinBoundary(allowedBase, w)),
-          );
-        }
-      }
-
-      if (prev && prev.granted === true) {
-        const removedHost = prev.hosts.some((h) => !nextHosts.includes(h));
-        const narrowedWs = (prev.workspaces === null && nextWorkspaces !== null)
-          || (Array.isArray(prev.workspaces) && nextWorkspaces !== null
-            && prev.workspaces.some((w) => !nextWorkspaces.includes(w)));
-        const restoredWorkspace = nextRevokedWorkspaces.length < prev.revokedWorkspaces.length;
-        if (removedHost || narrowedWs || restoredWorkspace) bumpEpoch = true;
-      }
-
-      const nextEpoch = bumpEpoch ? prevEpoch + 1 : prevEpoch;
-      const unchanged = prev !== null
-        && prev.granted === true
-        && prev.epoch === nextEpoch
-        && arraysEqual(prev.hosts, nextHosts)
-        && ((prev.workspaces === null && nextWorkspaces === null) || arraysEqual(prev.workspaces, nextWorkspaces))
-        && arraysEqual(prev.revokedWorkspaces, nextRevokedWorkspaces);
-
-      if (unchanged) {
-        return structuredClone(prev);
-      }
-
-      const nextEntry = {
+      const nextPersonas = structuredClone(doc.personas);
+      const res = applySetGrantEntry(nextPersonas, {
+        personaId,
         granted: true,
-        epoch: nextEpoch,
-        hosts: nextHosts,
-        workspaces: nextWorkspaces,
-        revokedWorkspaces: nextRevokedWorkspaces.sort(),
-        updatedAt: nowIso(),
-        updatedBy: actor,
-      };
-      setOwnKey(doc.personas, personaId, nextEntry);
-      await writeJsonAtomic(grantsFile, doc);
-      return structuredClone(nextEntry);
+        nextHosts,
+        normalizedInputWorkspaces,
+        preserveWorkspaces,
+        expectedEpochNum,
+        ts: nowIso(),
+        actor,
+      });
+      if (res.changed) {
+        await writeGrantsDoc({ ...doc, personas: nextPersonas });
+      }
+      return structuredClone(res.entry);
     });
   }
 
@@ -571,12 +1119,17 @@ function validateExpectedEpoch(expectedEpoch) {
     addWorkspaces = null,
     revokeWorkspaces = null,
     restoreWorkspaces = null,
+    setWorkspaces = null,
+    clearWorkspaces = false,
     expectedEpoch = null,
     actorId = "trusted-admin",
   } = {}) {
     validatePersonaId(personaId);
     if (RESERVED_PROTO_KEYS.has(personaId)) {
       throw invalidInput(`personaId "${personaId}" is a reserved property name`, { personaId });
+    }
+    if (typeof clearWorkspaces !== "boolean") {
+      throw invalidInput("clearWorkspaces must be a boolean", { clearWorkspaces });
     }
     const expectedEpochNum = validateExpectedEpoch(expectedEpoch);
     const actor = requireNonEmptyString(actorId, "actorId");
@@ -592,106 +1145,34 @@ function validateExpectedEpoch(expectedEpoch) {
     const normRestoreWorkspaces = restoreWorkspaces !== null && restoreWorkspaces !== undefined
       ? normalizeWorkspacesFilter(restoreWorkspaces)
       : [];
+    const normSetWorkspaces = setWorkspaces !== null && setWorkspaces !== undefined
+      ? normalizeWorkspacesFilter(setWorkspaces)
+      : null;
+    if (clearWorkspaces && normSetWorkspaces !== null) {
+      throw invalidInput("clearWorkspaces and setWorkspaces cannot be combined", {});
+    }
 
     return withSharedLock(async () => {
       const doc = await readGrantsDoc();
-      const prev = hasOwnKey(doc.personas, personaId) ? doc.personas[personaId] : null;
-      const prevEpoch = prev ? prev.epoch : 0;
-      if (expectedEpochNum !== null && prevEpoch !== expectedEpochNum) {
-        throw revisionConflict("grant epoch mismatch", {
-          personaId,
-          expectedEpoch: expectedEpochNum,
-          actualEpoch: prevEpoch,
-        });
+      const nextPersonas = structuredClone(doc.personas);
+      const res = applyPatchGrantEntry(nextPersonas, {
+        personaId,
+        normAddHosts,
+        normRemoveHosts,
+        normSetHosts,
+        normAddWorkspaces,
+        normRevokeWorkspaces,
+        normRestoreWorkspaces,
+        normSetWorkspaces,
+        clearWorkspaces,
+        expectedEpochNum,
+        ts: nowIso(),
+        actor,
+      });
+      if (res.changed) {
+        await writeGrantsDoc({ ...doc, personas: nextPersonas });
       }
-      const base = prev ?? {
-        granted: false,
-        epoch: 0,
-        hosts: [],
-        workspaces: null,
-        revokedWorkspaces: [],
-      };
-
-      let nextHosts;
-      if (normSetHosts !== null) {
-        nextHosts = [...normSetHosts];
-      } else {
-        // 若此前被整卡撤销（granted=false 且并非仅因白名单工作区清空），不得复活旧 hosts 中未操作的宿主。
-        const effectivePrevHosts = (base.granted || (Array.isArray(base.workspaces) && base.workspaces.length === 0))
-          ? base.hosts
-          : [];
-        const hostSet = new Set(effectivePrevHosts);
-        for (const h of normAddHosts) hostSet.add(h);
-        for (const h of normRemoveHosts) hostSet.delete(h);
-        nextHosts = [...hostSet].sort();
-      }
-
-      let nextWorkspaces = base.workspaces === null ? null : [...base.workspaces];
-      const revokedSet = new Set(base.revokedWorkspaces);
-
-      for (const ws of [...normAddWorkspaces, ...normRestoreWorkspaces]) {
-        for (const existingRevoked of [...revokedSet]) {
-          if (isPathWithinBoundary(ws, existingRevoked) || existingRevoked === ws) {
-            revokedSet.delete(existingRevoked);
-          }
-        }
-        if (nextWorkspaces !== null) {
-          if (!nextWorkspaces.includes(ws)) nextWorkspaces.push(ws);
-        }
-      }
-
-      for (const ws of normRevokeWorkspaces) {
-        revokedSet.add(ws);
-        if (nextWorkspaces !== null) {
-          nextWorkspaces = nextWorkspaces.filter((w) => !isPathWithinBoundary(ws, w));
-        }
-      }
-
-      if (nextWorkspaces !== null) nextWorkspaces.sort();
-      const nextRevokedWorkspaces = [...revokedSet].sort();
-
-      const hasEnablingChange = normSetHosts !== null
-        || normAddHosts.length > 0
-        || normAddWorkspaces.length > 0
-        || normRestoreWorkspaces.length > 0;
-      let nextGranted = hasEnablingChange ? true : base.granted;
-      if (nextHosts.length === 0) nextGranted = false;
-      if (Array.isArray(nextWorkspaces) && nextWorkspaces.length === 0) nextGranted = false;
-
-      let bumpEpoch = prev === null || prev.granted !== nextGranted;
-      if (prev !== null) {
-        const removedHost = prev.hosts.some((h) => !nextHosts.includes(h));
-        const narrowedWs = (prev.workspaces === null && nextWorkspaces !== null)
-          || (Array.isArray(prev.workspaces) && nextWorkspaces !== null
-            && prev.workspaces.some((w) => !nextWorkspaces.includes(w)));
-        const revokedChanged = !arraysEqual(prev.revokedWorkspaces, nextRevokedWorkspaces);
-        if (removedHost || narrowedWs || revokedChanged) bumpEpoch = true;
-      }
-
-      const nextEpoch = bumpEpoch ? base.epoch + 1 : base.epoch;
-      const unchanged = prev !== null
-        && prev.granted === nextGranted
-        && prev.epoch === nextEpoch
-        && arraysEqual(prev.hosts, nextHosts)
-        && ((prev.workspaces === null && nextWorkspaces === null) || arraysEqual(prev.workspaces, nextWorkspaces))
-        && arraysEqual(prev.revokedWorkspaces, nextRevokedWorkspaces);
-
-      if (unchanged) {
-        return structuredClone(prev);
-      }
-
-      const nextEntry = {
-        granted: nextGranted,
-        epoch: nextEpoch,
-        hosts: nextHosts,
-        workspaces: nextWorkspaces,
-        revokedWorkspaces: nextRevokedWorkspaces,
-        updatedAt: nowIso(),
-        updatedBy: actor,
-      };
-      setOwnKey(doc.personas, personaId, nextEntry);
-      await writeJsonAtomic(grantsFile, doc);
-      return structuredClone(nextEntry);
+      return structuredClone(res.entry);
     });
   }
 
@@ -715,68 +1196,30 @@ function validateExpectedEpoch(expectedEpoch) {
     const canonicalWs = workspacePath !== null && workspacePath !== undefined
       ? normalizeWorkspacePath(workspacePath, "workspacePath")
       : null;
+    if (host !== null && host !== undefined && canonicalWs !== null) {
+      throw invalidInput("revokeGrant does not support combining host and workspacePath; revoke host or workspacePath separately", {
+        personaId,
+        host,
+      });
+    }
     const actor = requireNonEmptyString(actorId, "actorId");
 
     return withSharedLock(async () => {
       const doc = await readGrantsDoc();
-      const hadEntry = hasOwnKey(doc.personas, personaId);
-      const prev = hadEntry ? doc.personas[personaId] : {
-        granted: false,
-        epoch: 0,
-        hosts: [],
-        workspaces: null,
-        revokedWorkspaces: [],
-        updatedAt: null,
-        updatedBy: null,
-      };
-      const actualEpoch = hadEntry ? prev.epoch : 0;
-      if (expectedEpochNum !== null && actualEpoch !== expectedEpochNum) {
-        throw revisionConflict("grant epoch mismatch", {
-          personaId,
-          expectedEpoch: expectedEpochNum,
-          actualEpoch,
-        });
+      const nextPersonas = structuredClone(doc.personas);
+      const res = applyRevokeGrantEntry(nextPersonas, {
+        personaId,
+        host,
+        canonicalWs,
+        seedLocalHostIfAbsent,
+        expectedEpochNum,
+        ts: nowIso(),
+        actor,
+      });
+      if (res.changed) {
+        await writeGrantsDoc({ ...doc, personas: nextPersonas });
       }
-
-      const nextEpoch = prev.epoch + 1;
-      let nextHosts = [...prev.hosts];
-      let nextWorkspaces = prev.workspaces === null ? null : [...prev.workspaces];
-      const revokedWsSet = new Set(prev.revokedWorkspaces);
-      let nextGranted = prev.granted;
-
-      if (!hadEntry && seedLocalHostIfAbsent !== null && host !== null && host !== seedLocalHostIfAbsent && canonicalWs === null) {
-        // 首次启用共享时，原本地可用且尚无授权记录的卡仅关闭另一宿主（如 antigravity），
-        // 明确建立本地宿主（如 dsh）授权，避免把未勾选本地卡误判为两端全停。
-        nextGranted = true;
-        nextHosts = [seedLocalHostIfAbsent];
-      } else if (host === null && canonicalWs === null) {
-        nextGranted = false;
-      } else {
-        if (host !== null && host !== undefined) {
-          nextHosts = nextHosts.filter((h) => h !== host);
-          if (nextHosts.length === 0) nextGranted = false;
-        }
-        if (canonicalWs !== null) {
-          revokedWsSet.add(canonicalWs);
-          if (nextWorkspaces !== null) {
-            nextWorkspaces = nextWorkspaces.filter((w) => !isPathWithinBoundary(canonicalWs, w));
-            if (nextWorkspaces.length === 0) nextGranted = false;
-          }
-        }
-      }
-
-      const nextEntry = {
-        granted: nextGranted,
-        epoch: nextEpoch,
-        hosts: nextHosts.sort(),
-        workspaces: nextWorkspaces ? nextWorkspaces.sort() : null,
-        revokedWorkspaces: [...revokedWsSet].sort(),
-        updatedAt: nowIso(),
-        updatedBy: actor,
-      };
-      setOwnKey(doc.personas, personaId, nextEntry);
-      await writeJsonAtomic(grantsFile, doc);
-      return structuredClone(nextEntry);
+      return structuredClone(res.entry);
     });
   }
 
@@ -1093,6 +1536,7 @@ function validateExpectedEpoch(expectedEpoch) {
     setGrant,
     patchGrant,
     revokeGrant,
+    mutateGrantsAtomic,
     getDefaults,
     setGlobalDefault,
     setWorkspaceDefault,

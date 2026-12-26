@@ -21,7 +21,7 @@ import { randomBytes } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 
-import { invalidInput, invalidState, notFound, revisionConflict, wrapIoError } from './errors.mjs';
+import { StorageError, invalidInput, invalidState, notFound, revisionConflict, wrapIoError } from './errors.mjs';
 import { groupsFilePath, assertNoEscapeViaSymlink } from './paths.mjs';
 import { withLock } from './lockfile.mjs';
 import { atomicReplace, readFileOrNull, sha256Buffer, sleep } from './fsutil.mjs';
@@ -53,6 +53,198 @@ async function toRootReal(dataRoot) {
 }
 
 const TRANSIENT_IO = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const TX_COORD_DIR_NAME = '.shiori-tx';
+const TX_COORD_STATE_FILE = 'state.json';
+const TX_COORD_SCHEMA = 'shiori-write-coordination';
+const TX_COORD_STATUSES = new Set(['idle', 'committing', 'recovering', 'recovery-incomplete']);
+const GROUPS_RECOVERY_MARKERS = new Set([
+  'recovery-incomplete.json',
+  'recovery-pending',
+  'recovery-required',
+  'recovering',
+  'migration-pending',
+]);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function readFileOrNullWithRetry(file, attempts = 8, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await readFileOrNull(file);
+    } catch (err) {
+      last = err;
+      const code = err?.cause?.code ?? err?.details?.ioCode ?? err?.code;
+      if (!TRANSIENT_IO.has(code) || i + 1 >= attempts) throw err;
+      await sleep(delayMs * (i + 1));
+    }
+  }
+  throw last;
+}
+
+async function readTxStateTextWithRetry(statePath, attempts = 20, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fsp.readFile(statePath, 'utf8');
+    } catch (err) {
+      last = err;
+      if (!TRANSIENT_IO.has(err?.code) || i + 1 >= attempts) throw err;
+      await sleep(delayMs);
+    }
+  }
+  throw last;
+}
+
+/**
+ * 写路径持 .shiori-lock 内的 .shiori-tx 协调状态校验（fail-closed）：
+ * 若 dataRoot/.shiori-tx 存在，则必须无恢复标记，且 state.json 存在、合法 JSON 并处于
+ * idle（tx-coordinator）或 ready（write-coordinator）；异常一律拒绝写盘。
+ */
+async function assertTxCoordWritableForGroups(rootReal, action) {
+  const txDir = path.join(rootReal, TX_COORD_DIR_NAME);
+  let dirStat;
+  try {
+    dirStat = await fsp.lstat(txDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：无法检查 .shiori-tx（${err?.message ?? err}）`,
+      { root: rootReal, txDir, action, reason: 'coord-unreadable', ioCode: err?.code ?? null },
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：.shiori-tx 不是普通目录`,
+      { root: rootReal, txDir, action, reason: 'coord-not-directory' },
+    );
+  }
+
+  let entries;
+  try {
+    entries = await fsp.readdir(txDir);
+  } catch (err) {
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：无法读取 .shiori-tx（${err?.message ?? err}）`,
+      { root: rootReal, txDir, action, reason: 'coord-unreadable', ioCode: err?.code ?? null },
+    );
+  }
+  const markers = entries.filter((name) => GROUPS_RECOVERY_MARKERS.has(name)).sort();
+  if (markers.length > 0) {
+    throw new StorageError(
+      'RECOVERY_INCOMPLETE',
+      `groups 写路径(${action}) 拒绝写入：.shiori-tx 存在恢复未完成标记 [${markers.join(', ')}]`,
+      { root: rootReal, txDir, action, markers },
+    );
+  }
+
+  const statePath = path.join(txDir, TX_COORD_STATE_FILE);
+  let stateStat;
+  try {
+    stateStat = await fsp.lstat(statePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new StorageError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `groups 写路径(${action}) 拒绝写入：.shiori-tx/state.json 缺失（fail-closed）`,
+        { root: rootReal, txDir, statePath, action, reason: 'state-missing' },
+      );
+    }
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：无法检查 .shiori-tx/state.json（${err?.message ?? err}）`,
+      { root: rootReal, txDir, statePath, action, reason: 'state-unreadable', ioCode: err?.code ?? null },
+    );
+  }
+  if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：.shiori-tx/state.json 不是普通文件`,
+      { root: rootReal, txDir, statePath, action, reason: 'state-invalid' },
+    );
+  }
+
+  let raw;
+  try {
+    raw = await readTxStateTextWithRetry(statePath);
+  } catch (err) {
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：无法读取 .shiori-tx/state.json（${err?.message ?? err}）`,
+      { root: rootReal, txDir, statePath, action, reason: 'state-unreadable', ioCode: err?.code ?? null },
+    );
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch (err) {
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：.shiori-tx/state.json 不是合法 JSON（${err?.message ?? err}）`,
+      { root: rootReal, txDir, statePath, action, reason: 'state-invalid' },
+    );
+  }
+  if (!isPlainObject(payload)) {
+    throw new StorageError(
+      'TX_COORDINATOR_UNAVAILABLE',
+      `groups 写路径(${action}) 拒绝写入：.shiori-tx/state.json 不是对象`,
+      { root: rootReal, txDir, statePath, action, reason: 'state-invalid' },
+    );
+  }
+
+  if (payload.schema === TX_COORD_SCHEMA) {
+    if (payload.formatVersion !== 1 || payload.writeMode !== 'transaction'
+      || !Number.isInteger(payload.generation) || payload.generation < 1
+      || typeof payload.updatedAt !== 'string' || payload.updatedAt.length === 0) {
+      throw new StorageError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `groups 写路径(${action}) 拒绝写入：write-coordinator state.json 字段非法`,
+        { root: rootReal, txDir, statePath, action, reason: 'state-invalid' },
+      );
+    }
+    if (payload.state !== 'ready') {
+      throw new StorageError(
+        'RECOVERY_INCOMPLETE',
+        `groups 写路径(${action}) 拒绝写入：协调状态为 ${JSON.stringify(payload.state)}（期望 "ready"）`,
+        { root: rootReal, txDir, statePath, action, reason: 'state-not-ready', status: payload.state ?? null },
+      );
+    }
+    return;
+  }
+
+  if (payload.schema === undefined && payload.version === 1) {
+    if (!Number.isInteger(payload.seq) || payload.seq < 0
+      || typeof payload.status !== 'string' || !TX_COORD_STATUSES.has(payload.status)
+      || typeof payload.updatedAt !== 'string' || payload.updatedAt.length === 0
+      || (payload.operationId !== null && payload.operationId !== undefined && typeof payload.operationId !== 'string')) {
+      throw new StorageError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `groups 写路径(${action}) 拒绝写入：tx-coordinator state.json 字段非法`,
+        { root: rootReal, txDir, statePath, action, reason: 'state-invalid' },
+      );
+    }
+    if (payload.status !== 'idle') {
+      throw new StorageError(
+        'RECOVERY_INCOMPLETE',
+        `groups 写路径(${action}) 拒绝写入：协调状态为 ${JSON.stringify(payload.status)}（期望 "idle"）`,
+        { root: rootReal, txDir, statePath, action, reason: payload.status === 'recovery-incomplete' ? 'recovery-incomplete' : 'state-not-ready', status: payload.status },
+      );
+    }
+    return;
+  }
+
+  throw new StorageError(
+    'TX_COORDINATOR_UNAVAILABLE',
+    `groups 写路径(${action}) 拒绝写入：未知 .shiori-tx/state.json schema/version`,
+    { root: rootReal, txDir, statePath, action, reason: 'state-schema-unknown' },
+  );
+}
 
 async function atomicReplaceWithRetry(file, buffer, attempts = 8, delayMs = 5) {
   let last;
@@ -123,23 +315,21 @@ function lockOpts(options = {}) {
 }
 
 /**
- * 读取组清单（锁内；缺失抛 NOT_FOUND，读路径绝不写盘）。
+ * 读取组清单（无锁原子快照读，不创建 .shiori-lock；缺失抛 NOT_FOUND，读路径绝不写盘）。
  * @returns {Promise<{revision: string, data: {version: number, groups: Array}}>}
  */
-export async function readGroups({ dataRoot, scopeId, lockTimeoutMs, retryMs } = {}) {
+export async function readGroups({ dataRoot, scopeId } = {}) {
   const rootReal = await toRootReal(dataRoot);
   const file = groupsFilePath(rootReal, scopeId);
-  return withLock(rootReal, lockOpts({ lockTimeoutMs, retryMs }), async () => {
-    await assertNoEscapeViaSymlink(rootReal, file);
-    const raw = await readFileOrNull(file);
-    if (raw === null) {
-      throw notFound(
-        `组清单不存在: ${file}（首次使用请先调用 ensureGroupsFile 初始化默认模板）`,
-        { file, scopeId },
-      );
-    }
-    return { revision: sha256Buffer(raw), data: parseGroupsFile(raw, `groups.json(${scopeId})`) };
-  });
+  await assertNoEscapeViaSymlink(rootReal, file);
+  const raw = await readFileOrNullWithRetry(file);
+  if (raw === null) {
+    throw notFound(
+      `组清单不存在: ${file}（首次使用请先调用 ensureGroupsFile 初始化默认模板）`,
+      { file, scopeId },
+    );
+  }
+  return { revision: sha256Buffer(raw), data: parseGroupsFile(raw, `groups.json(${scopeId})`) };
 }
 
 /**
@@ -151,6 +341,7 @@ export async function ensureGroupsFile({ dataRoot, scopeId, lockTimeoutMs, retry
   const rootReal = await toRootReal(dataRoot);
   const file = groupsFilePath(rootReal, scopeId);
   return withLock(rootReal, lockOpts({ lockTimeoutMs, retryMs }), async () => {
+    await assertTxCoordWritableForGroups(rootReal, 'ensureGroupsFile');
     await assertNoEscapeViaSymlink(rootReal, file);
     // scopes/<scopeId>/ 可能尚不存在（如 global scope 初始化）
     await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -201,6 +392,7 @@ export async function writeGroups({
   const rootReal = await toRootReal(dataRoot);
   const file = groupsFilePath(rootReal, scopeId);
   return withLock(rootReal, lockOpts({ lockTimeoutMs, retryMs }), async () => {
+    await assertTxCoordWritableForGroups(rootReal, 'writeGroups');
     await assertNoEscapeViaSymlink(rootReal, file);
     await fsp.mkdir(path.dirname(file), { recursive: true });
     const raw = await readFileOrNull(file);
@@ -246,6 +438,7 @@ export async function deleteGroup({
   const rootReal = await toRootReal(dataRoot);
   const file = groupsFilePath(rootReal, scopeId);
   return withLock(rootReal, lockOpts({ lockTimeoutMs, retryMs }), async () => {
+    await assertTxCoordWritableForGroups(rootReal, 'deleteGroup');
     await assertNoEscapeViaSymlink(rootReal, file);
     const raw = await readFileOrNull(file);
     if (raw === null) {

@@ -355,7 +355,7 @@ export function createManagement(deps) {
 
   /** 可信 scope 解析（P 自己重新固定；不信任何预计算 scopeId）。
    *  workspace 来自宿主 workingDirectory 服务（只读 get），供 workspacePersonas 选卡。 */
-  async function scopeFromTrustedContext(trustedContext, { action = "manage", resource = { kind: "topic" } } = {}) {
+  async function scopeFromTrustedContext(trustedContext, { action = "manage", resource = { kind: "topic" }, skipLiveGrant = false } = {}) {
     requireStarted();
     const evidence = sessionEvidenceFromRpc(trustedContext);
     if (typeof deps.authorizeManagementAccess === "function" && deps.bindingPolicyPresent) {
@@ -373,13 +373,29 @@ export function createManagement(deps) {
       }
       return auth.scope;
     }
-    return pinScope({
+    const pinned = pinScope({
       settings,
       sessionId: evidence.sessionId,
       workspace: deps.workspaceForAgent?.(evidence.agent) ?? null,
       generation: generation(),
       source: "panel-rpc",
     });
+    if (!skipLiveGrant && typeof deps.checkLiveDshGrant === "function") {
+      const liveGrant = await deps.checkLiveDshGrant({
+        scopeId: pinned.scopeId,
+        trustedContext,
+      });
+      if (!liveGrant?.allowed) {
+        fail("UNAUTHORIZED", `management access denied: ${liveGrant?.reason ?? "grant-revoked"}`, {
+          reason: liveGrant?.reason ?? "grant-revoked",
+          action,
+        });
+      }
+      if (liveGrant.active && Number.isInteger(liveGrant.epoch)) {
+        return Object.freeze({ ...pinned, epoch: liveGrant.epoch });
+      }
+    }
+    return pinned;
   }
 
   // Only owner panels receive card references. A changed session, live binding or
@@ -396,7 +412,7 @@ export function createManagement(deps) {
     }));
   }
 
-  async function resolveCard(scope, trusted, ref, create) {
+  async function resolveCard(scope, trusted, ref, create, { action = "read" } = {}) {
     if (ref === undefined && create === undefined) return scope;
     const list = await listPersonaNames(settings.dataRoot);
     const cards = panelCards(scope, trusted, list.names);
@@ -407,12 +423,47 @@ export function createManagement(deps) {
       name = validateScopeId(create);
       if (name.startsWith(".") || cards.some(c => c.name.toLowerCase() === name.toLowerCase()))
         fail("INVALID_INPUT", "卡名已占用或不可用");
-    } else {
-      name = cards.find(c => c.ref === ref)?.name;
-      if (!name) fail("REVISION_CONFLICT", "人设或会话已变化，请刷新后重试");
-      validateScopeId(name);
+      return Object.freeze({ ...scope, persona: name === "global" ? null : name, scopeId: name });
     }
-    return Object.freeze({ ...scope, persona: name === "global" ? null : name, scopeId: name });
+    name = cards.find(c => c.ref === ref)?.name;
+    if (!name) fail("REVISION_CONFLICT", "人设或会话已变化，请刷新后重试");
+    validateScopeId(name);
+    let nextEpoch = scope.epoch;
+    if (deps.bindingPolicyPresent && typeof deps.authorizeManagementAccess === "function") {
+      const auth = await deps.authorizeManagementAccess({
+        trustedContext: trusted,
+        action,
+        resource: { kind: "persona", key: name === "global" ? null : name, visibility: null },
+        requireOwnerPrincipal: true,
+      });
+      if (!auth?.allowed) {
+        fail("UNAUTHORIZED", `card access denied: ${auth?.reason ?? "policy-denied"}`, {
+          reason: auth?.reason ?? "policy-denied",
+          scopeId: name,
+          action,
+        });
+      }
+      if (Number.isInteger(auth.binding?.epoch)) nextEpoch = auth.binding.epoch;
+    } else if (typeof deps.checkLiveDshGrant === "function") {
+      const liveGrant = await deps.checkLiveDshGrant({
+        scopeId: name,
+        trustedContext: trusted,
+      });
+      if (!liveGrant?.allowed) {
+        fail("UNAUTHORIZED", `card access denied: ${liveGrant?.reason ?? "grant-revoked"}`, {
+          reason: liveGrant?.reason ?? "grant-revoked",
+          scopeId: name,
+          action,
+        });
+      }
+      if (liveGrant.active && Number.isInteger(liveGrant.epoch)) nextEpoch = liveGrant.epoch;
+    }
+    return Object.freeze({
+      ...scope,
+      persona: name === "global" ? null : name,
+      scopeId: name,
+      ...(Number.isInteger(nextEpoch) ? { epoch: nextEpoch } : {}),
+    });
   }
 
   function requireModule(kind) {
@@ -771,6 +822,17 @@ export function createManagement(deps) {
           generation: generation(),
           source: "panel-rpc",
         });
+        if (settings.mode === "active" && typeof deps.checkLiveDshGrant === "function") {
+          const liveGrant = await deps.checkLiveDshGrant({
+            scopeId: scope.scopeId,
+            trustedContext,
+          });
+          if (!liveGrant?.allowed) {
+            fail("UNAUTHORIZED", `getStatus denied: ${liveGrant?.reason ?? "grant-revoked"}`, {
+              reason: liveGrant?.reason ?? "grant-revoked",
+            });
+          }
+        }
       }
       status.scope = scope.scopeId;
       if (settings.mode !== "active") return status;
@@ -811,9 +873,30 @@ export function createManagement(deps) {
       const resources = await resourcesFor(scope.scopeId, sessionEvidenceFromRpc(trustedContext).agent);
       const includeDirectory = payload?.includeDirectory === true || !!payload?.review;
       const inspect = includeDirectory || !!payload?.lookup || payload?.topicKey !== undefined || payload?.searchText !== undefined;
+      const needIndexPreview = Boolean(payload?.cardRef);
       const binding = inspect ? adjustmentBinding(scope, trustedContext) : null;
       const persona = await resources.service.readPersona();
-      const view = await resources.service.readCoreView({ includeDirectory: inspect });
+      const view = await resources.service.readCoreView({ includeDirectory: inspect || needIndexPreview });
+      let cardIndexPreview = null;
+      if (needIndexPreview && view?.directorySnapshot) {
+        const snap = view.directorySnapshot;
+        const active = (Array.isArray(snap.topics) ? snap.topics : []).filter(t => !t.archivedAt);
+        const groups = Array.isArray(snap.groups) ? snap.groups : [];
+        const groupKeys = new Set(groups.map(g => g.key));
+        const groupOf = t => {
+          const raw = t.scopeId === snap.activeScopeId && Array.isArray(t.group) ? t.group : [];
+          return raw.find(k => groupKeys.has(k)) || null;
+        };
+        const lines = [];
+        for (const t of active) {
+          if (!groupOf(t)) lines.push(`- ${t.title || t.key}（独立专题）：${t.summary || ""}`);
+        }
+        for (const g of groups) {
+          const members = active.filter(t => groupOf(t) === g.key);
+          if (members.length > 0) lines.push(`- [分组] ${g.title || g.key}（收纳 ${members.length} 篇）：${g.summary || ""}`);
+        }
+        cardIndexPreview = lines.length ? lines.join("\n") : "当前没有可见专题";
+      }
       const extra = {};
       if (payload?.archivedSparks || payload?.lookup) {
         const archived = await resources.sparkStore.listArchived();
@@ -898,6 +981,7 @@ export function createManagement(deps) {
           chars: (view?.text ?? "").length,
           budget: settings.budgets.core.targetChars,
           hardCap: settings.budgets.core.hardCapChars,
+          ...(cardIndexPreview !== null ? { indexPreview: cardIndexPreview } : {}),
           ...(deps.indexAssembly ? { lastAssembly: deps.indexAssembly(sessionEvidenceFromRpc(trustedContext).sessionId, scope.scopeId) } : {}),
           ...(view?.indexDiagnostics ? { indexDiagnostics: view.indexDiagnostics } : {}),
         },
@@ -1128,7 +1212,10 @@ export function createManagement(deps) {
               resource: { kind: c.resourceKind, key: c.key ?? null, visibility: null },
             };
           })();
-      const live = await scopeFromTrustedContext(trustedContext, execToolAccess);
+      const live = await scopeFromTrustedContext(trustedContext, {
+        ...execToolAccess,
+        skipLiveGrant: payload.createCard !== undefined || payload.name === "semantic_download",
+      });
       if (payload.createCard !== undefined) {
         if (trustedContext?.source !== "panel-rpc" || trustedContext?.principal?.kind !== "owner" || trustedContext?.principal?.verified === false) {
           fail("UNAUTHORIZED", "新建人设卡仅允许可信管理员面板操作");
@@ -1145,7 +1232,9 @@ export function createManagement(deps) {
         fail("INVALID_INPUT", "此操作不能指定预览卡");
       if (payload.cardRef && payload.name === "soul_update" && !Object.hasOwn(payload.args ?? {}, "expectedRevision"))
         fail("INVALID_INPUT", "保存人设需要原版本");
-      const scope = await resolveCard(live, trustedContext, payload.cardRef, payload.createCard);
+      const scope = await resolveCard(live, trustedContext, payload.cardRef, payload.createCard, {
+        action: execToolAccess.action,
+      });
       if (graphWrite && scope.scopeId !== live.scopeId) fail("UNAUTHORIZED","预览人设的闪回只读");
       if (payload.createCard !== undefined) {
         const actorId = typeof trustedContext?.principal?.id === "string" && trustedContext.principal.id.length > 0
@@ -1614,6 +1703,13 @@ export function createManagement(deps) {
             requireOwnerPrincipal: true,
           });
           if (!policyCheck?.allowed) return false;
+        } else if (typeof deps.checkLiveDshGrant === "function") {
+          const liveCheck = await deps.checkLiveDshGrant({
+            scopeId: scope.scopeId,
+            trustedContext,
+            expectedEpoch,
+          });
+          if (!liveCheck?.allowed) return false;
         }
         return true;
       };
@@ -1851,6 +1947,24 @@ export function createManagement(deps) {
         });
         if (!auth?.allowed) {
           fail("UNAUTHORIZED", `destroyData denied: ${auth?.reason ?? "policy-denied"}`, {});
+        }
+      } else if (typeof deps.checkLiveDshGrant === "function") {
+        const evidence = sessionEvidenceFromRpc(trustedContext);
+        const pinned = pinScope({
+          settings,
+          sessionId: evidence.sessionId,
+          workspace: deps.workspaceForAgent?.(evidence.agent) ?? null,
+          generation: generation(),
+          source: "panel-rpc",
+        });
+        const liveGrant = await deps.checkLiveDshGrant({
+          scopeId: pinned.scopeId,
+          trustedContext,
+        });
+        if (!liveGrant?.allowed) {
+          fail("UNAUTHORIZED", `destroyData denied: ${liveGrant?.reason ?? "grant-revoked"}`, {
+            reason: liveGrant?.reason ?? "grant-revoked",
+          });
         }
       }
       const expectedRoot = settings.dataRoot;
@@ -2468,6 +2582,26 @@ export function createManagement(deps) {
     getNotificationSupport: deps.getNotificationSupport ?? null,
     maxCharsFor: deps.maxCharsFor ?? null,
     applyResolvedContent: deps.applyResolvedContent ?? null,
+    resolveLiveWorkspace: deps.resolveLiveWorkspace ?? null,
+    resolveLiveScopeId: (rawCtx) => {
+      if (isInert) return null;
+      if (isStarted()) {
+        try {
+          const evidence = sessionEvidenceFromRpc(rawCtx);
+          const pinned = pinScope({
+            settings,
+            sessionId: evidence.sessionId,
+            workspace: deps.workspaceForAgent?.(evidence.agent) ?? null,
+            generation: generation(),
+            source: "panel-rpc",
+          });
+          return pinned?.scopeId ?? null;
+        } catch {
+          return settings.defaultPersona ?? "global";
+        }
+      }
+      return settings.defaultPersona ?? "global";
+    },
   });
 
   // 当调用来自 DSH Gateway 认证的 owner panel-rpc 且调用方未显式覆写 panel 信封时，

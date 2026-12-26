@@ -3462,9 +3462,24 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     }
   }
 
+  function isHostCurrentlyWritable() {
+    if (!ctrl.started) return false;
+    const guard = ctrl.readonlyGuard;
+    if (guard === null || guard === undefined) return true;
+    if (typeof guard.assertWritable === "function") {
+      try {
+        guard.assertWritable();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return (guard.status?.().writable ?? true) === true;
+  }
+
   async function withAutoTaskLease(scopeId, fn) {
     if (!taskLeaseStore || typeof scopeId !== "string" || scopeId.length === 0) return fn();
-    if (!ctrl.started || (ctrl.readonlyGuard?.status?.().writable ?? true) !== true) return fn();
+    if (!isHostCurrentlyWritable()) return fn();
     if (autoLeaseContext.getStore()) return fn();
     const taskId = buildTaskKey({
       dataRoot: settings.dataRoot,
@@ -3506,6 +3521,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
 
   const autoLeaseGuard = taskLeaseStore
     ? async (_kind, info) => {
+        if (!isHostCurrentlyWritable()) return false;
         const held = autoLeaseContext.getStore();
         if (held) {
           const check = await taskLeaseStore.assertTermActive({
@@ -3915,35 +3931,49 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
     executeToolForScope: (scope, name, args, internalOptions = null) => trackInFlight((async () => {
       if (internalOptions?.createCard === true && name === "soul_update" && args?.expectedRevision === null) {
         // 0.7 共享库可信管理员新建/复制人设卡：
-        // 1) 先确认目标卡尚不存在，且共享授权存储可读（若已启用共享）；
+        // 1) 先确认目标卡尚不存在；
         // 2) 通过正式 soul_update 校验并落盘；
-        // 3) 若共享库已存在授权条目，自动为新卡建立「仅限 DSH」默认授权（绝不默认向 Antigravity 开放）；
-        //    授权写失败时回滚新卡文件，避免残留半张卡或孤立授权。
+        // 3) 落盘后在共享锁内原子读取最新 grants.json（消除与 AG 首次共享的 TOCTOU 竞态）：
+        //    仅当锁内最新 grants 非空且新卡尚无条目时，原子写入「仅限 DSH」默认授权
+        //    （绝不默认向 Antigravity 开放）；授权写失败时回滚新卡文件，避免残留半张卡或孤立授权。
         const store = await getPanelBindingStore();
-        let shouldCreateDshGrant = false;
-        if (store !== null) {
-          const existingGrants = await store.listGrants();
-          if (existingGrants && typeof existingGrants === "object" && Object.keys(existingGrants).length > 0) {
-            shouldCreateDshGrant = true;
-          }
-        }
         const resources = await resourcesFor(scope.scopeId);
         const existingPersona = await resources.personaAdapter.read();
         if (existingPersona && existingPersona.revision !== null) {
           fail("INVALID_INPUT", `人设卡「${scope.scopeId}」已存在，请直接编辑`);
         }
         const result = await dispatchTool(scope, name, args, null, scope?.authContext ?? null, { createCard: true });
-        if (shouldCreateDshGrant && store !== null) {
+        if (store !== null) {
+          const grantActorId = typeof internalOptions.actorId === "string" && internalOptions.actorId.length > 0
+            ? internalOptions.actorId
+            : "dsh-owner:local";
           try {
-            await store.setGrant({
-              personaId: scope.scopeId,
-              granted: true,
-              hosts: ["dsh"],
-              workspaces: null,
-              actorId: typeof internalOptions.actorId === "string" && internalOptions.actorId.length > 0
-                ? internalOptions.actorId
-                : "dsh-owner:local",
-            });
+            if (typeof store.mutateGrantsAtomic === "function") {
+              await store.mutateGrantsAtomic({
+                operations: [{
+                  op: "set",
+                  personaId: scope.scopeId,
+                  granted: true,
+                  hosts: ["dsh"],
+                  workspaces: null,
+                  onlyIfNonEmptyAndAbsent: true,
+                }],
+                actorId: grantActorId,
+              });
+            } else {
+              const existingGrants = await store.listGrants();
+              if (existingGrants && typeof existingGrants === "object"
+                && Object.keys(existingGrants).length > 0
+                && !Object.hasOwn(existingGrants, scope.scopeId)) {
+                await store.setGrant({
+                  personaId: scope.scopeId,
+                  granted: true,
+                  hosts: ["dsh"],
+                  workspaces: null,
+                  actorId: grantActorId,
+                });
+              }
+            }
           } catch (grantError) {
             try {
               const createdOpId = typeof result?.operationId === "string" ? result.operationId : null;
@@ -3977,6 +4007,45 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       return dispatchTool(scope, name, args, null, scope?.authContext ?? null);
     })()),
     bindingPolicyPresent: bindingPolicy !== null,
+    resolveLiveWorkspace: (trustedContext) => resolveDshWorkspace({
+      agent: trustedContext?.agent ?? null,
+      session: trustedContext?.session ?? trustedContext?.agent?.session ?? null,
+      projectWorkspace: (s) => {
+        const service = readOptionalCordisService(ctx, "workingDirectory");
+        if (service === null || typeof service !== "object" || typeof service.get !== "function") {
+          throw new Error("workingDirectory service unavailable");
+        }
+        return service.get(s);
+      },
+    }),
+    async checkLiveDshGrant({ scopeId, trustedContext, expectedEpoch = null } = {}) {
+      if (bindingPolicy !== null) {
+        return { active: false, allowed: true, reason: "policy-mode", epoch: null };
+      }
+      const workspace = resolveDshWorkspace({
+        agent: trustedContext?.agent ?? null,
+        session: trustedContext?.session ?? trustedContext?.agent?.session ?? null,
+        projectWorkspace: (s) => {
+          const service = readOptionalCordisService(ctx, "workingDirectory");
+          if (service === null || typeof service !== "object" || typeof service.get !== "function") {
+            throw new Error("workingDirectory service unavailable");
+          }
+          return service.get(s);
+        },
+      });
+      const liveGrant = await evaluateLiveDshGrant({ scopeId, workspace, expectedEpoch });
+      if (!liveGrant.allowed) {
+        const sessionId = trustedContext?.session?.id ?? trustedContext?.agent?.session?.id ?? null;
+        if (typeof sessionId === "string" && sessionId.length > 0) {
+          turnSnapshot.invalidateSession({ sessionId, storeId });
+          sessionSections.delete(sessionId);
+        }
+        if (typeof scopeId === "string" && scopeId.length > 0) {
+          ctrl.sectionCache.delete(scopeId);
+        }
+      }
+      return liveGrant;
+    },
     // 0.7 · T27：向 management 门面注入 panelV07 依赖（wire 21 → 28 同步接管）。
     bindingPolicy,
     getBindingStore: getPanelBindingStore,

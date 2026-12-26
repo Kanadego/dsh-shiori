@@ -386,6 +386,7 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
     sourceId: spk1Id,
     targetId: spk2Id,
     rel: "related",
+    expectedRevision: 2,
   });
   assert.equal(linkRes.isError, undefined);
   assert.deepEqual(
@@ -397,6 +398,7 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
     scopeId: "amber",
     sourceId: spk1Id,
     targetId: spk2Id,
+    expectedRevision: 3,
   });
   assert.equal(unlinkRes.isError, undefined);
   assert.deepEqual(unlinkRes.structuredContent.snapshot.sparks.find((s) => s.id === spk1Id).links, []);
@@ -1868,5 +1870,480 @@ test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单�
 
   for (const kind of ["createTopic", "createGroup", "saveSpark"]) {
     await runRoundTripScenario(kind);
+  }
+});
+
+test("0.7 七轮复审回归（J2/J3 · AG 端原子共享、createPersona 与 DSH 并发撤权及 expectedEpoch 校验）", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-round7-ag-j23-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const { createBindingStore } = await import("../../src/storage/binding-store.mjs");
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+
+  async function seedPureLocalLib(name) {
+    const root = path.join(base, name);
+    await mkdir(path.join(root, "persona"), { recursive: true });
+    await mkdir(path.join(root, "scopes", "alpha", "topics"), { recursive: true });
+    await mkdir(path.join(root, "scopes", "beta", "topics"), { recursive: true });
+    await writeFile(path.join(root, ".shiori-library.json"), JSON.stringify({
+      schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
+      state: "ready", origin: "fresh", createdAt: "2026-12-26T00:00:00.000Z", updatedAt: "2026-12-26T00:00:00.000Z",
+    }, null, 2), "utf8");
+    await writeFile(path.join(root, "persona", "alpha.md"), "local-A", "utf8");
+    await writeFile(path.join(root, "persona", "beta.md"), "local-B", "utf8");
+    await writeFile(path.join(root, "scopes", "alpha", "core.md"), "# alpha\n", "utf8");
+    await writeFile(path.join(root, "scopes", "beta", "core.md"), "# beta\n", "utf8");
+    const ag = createAppBackend({
+      env: {
+        PLUGIN_DATA: path.join(base, `pd-${name}`),
+        SHIORI_DATA_ROOT: root,
+        SHIORI_WRITE_MODE: "controlled",
+        SHIORI_AG_CONFIG: path.join(base, `ag-${name}.json`),
+        SHIORI_AG_STATE_DIR: path.join(base, `st-${name}`),
+      },
+    });
+    const snap = await ag.handleAction("getSnapshot", {});
+    const bs = createBindingStore({ dataRoot: root, libraryId: await computeLibraryId(root) });
+    assert.deepEqual(Object.keys(await bs.listGrants()), []);
+    return { root, ag, libraryId: snap.libraryId, bs };
+  }
+
+  // 1) AG updateSharing 首次空表 expectedEpoch 校验：传 1 报 REVISION_CONFLICT 且零触盘；传 0 原子落盘 alpha+beta
+  {
+    const f = await seedPureLocalLib("ag-epoch");
+    await assert.rejects(
+      f.ag.handleAction("updateSharing", {
+        action: "toggle-grant", personaId: "alpha", host: "antigravity", granted: true,
+        expectedEpoch: 1, expectedLibraryId: f.libraryId,
+      }),
+      { code: "REVISION_CONFLICT" },
+    );
+    assert.deepEqual(await f.bs.listGrants(), {}, "expectedEpoch 冲突不得触盘");
+
+    const ok = await f.ag.handleAction("updateSharing", {
+      action: "toggle-grant", personaId: "alpha", host: "antigravity", granted: true,
+      expectedEpoch: 0, expectedLibraryId: f.libraryId,
+    });
+    assert.equal(ok.ok, true);
+    assert.deepEqual((await f.bs.getGrant("alpha")).hosts, ["antigravity", "dsh"]);
+    assert.deepEqual((await f.bs.getGrant("beta")).hosts, ["dsh"]);
+  }
+
+  // 2) J2 反向：AG updateSharing（toggle-grant alpha）与 DSH 撤权 beta 真实并发（双顺序 + Promise.all）
+  for (const mode of ["dsh-first", "ag-first", "parallel"]) {
+    const f = await seedPureLocalLib(`ag-race-${mode}`);
+    const dshRevokeBeta = () => f.bs.mutateGrantsAtomic({
+      seedLocalPersonas: ["alpha", "beta"],
+      seedHost: "dsh",
+      operations: [{ op: "revoke", personaId: "beta", host: "dsh" }],
+      actorId: "dsh-owner",
+    });
+    const agShareAlpha = () => f.ag.handleAction("updateSharing", {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"], expectedLibraryId: f.libraryId,
+    });
+    if (mode === "dsh-first") {
+      await dshRevokeBeta();
+      await agShareAlpha();
+    } else if (mode === "ag-first") {
+      await agShareAlpha();
+      await dshRevokeBeta();
+    } else {
+      await Promise.all([dshRevokeBeta(), agShareAlpha()]);
+    }
+    const betaGrant = await f.bs.getGrant("beta");
+    const alphaGrant = await f.bs.getGrant("alpha");
+    assert.equal(betaGrant.granted, false, `${mode}: beta 撤权不得被 AG 首次共享复活`);
+    assert.deepEqual(betaGrant.hosts, []);
+    assert.equal(alphaGrant.granted, true);
+    assert.equal(alphaGrant.hosts.includes("antigravity"), true);
+  }
+
+  // 3) J2 + F3a：AG createPersona(gamma) 与 DSH 撤权 beta 并发/交错，均不复活 beta 且保留未撤权卡 DSH
+  for (const mode of ["dsh-first", "ag-first", "parallel"]) {
+    const f = await seedPureLocalLib(`ag-create-${mode}`);
+    const dshRevokeBeta = () => f.bs.mutateGrantsAtomic({
+      seedLocalPersonas: ["alpha", "beta"],
+      seedHost: "dsh",
+      operations: [{ op: "revoke", personaId: "beta", host: "dsh" }],
+      actorId: "dsh-owner",
+    });
+    const agCreateGamma = () => f.ag.handleAction("createPersona", {
+      personaId: "gamma", content: "# gamma\n", expectedLibraryId: f.libraryId,
+    });
+    if (mode === "dsh-first") {
+      await dshRevokeBeta();
+      await agCreateGamma();
+    } else if (mode === "ag-first") {
+      await agCreateGamma();
+      await dshRevokeBeta();
+    } else {
+      await Promise.all([dshRevokeBeta(), agCreateGamma()]);
+    }
+    const betaGrant = await f.bs.getGrant("beta");
+    const alphaGrant = await f.bs.getGrant("alpha");
+    const gammaGrant = await f.bs.getGrant("gamma");
+    assert.equal(betaGrant.granted, false, `${mode}: createPersona 不得覆盖 beta 撤权`);
+    assert.deepEqual(betaGrant.hosts, []);
+    assert.deepEqual(alphaGrant.hosts, ["dsh"]);
+    assert.deepEqual(gammaGrant.hosts, ["antigravity"]);
+  }
+
+  // 4) R1/G2：AG updateSharing 仅收缩宿主（无 workspaces 参数）保持 workspaces 白名单与 revokedWorkspaces
+  {
+    const f = await seedPureLocalLib("ag-ws-keep");
+    const wsAllow = path.join(base, "ws-allow");
+    const wsRevoked = path.join(wsAllow, "secret");
+    await mkdir(wsRevoked, { recursive: true });
+    await f.bs.setGrant({ personaId: "alpha", granted: true, hosts: ["antigravity", "dsh"], workspaces: [wsAllow], actorId: "admin" });
+    await f.bs.revokeGrant({ personaId: "alpha", workspacePath: wsRevoked, actorId: "admin" });
+    await f.ag.handleAction("updateSharing", {
+      action: "toggle-grant", personaId: "alpha", granted: true, hosts: ["antigravity"], expectedLibraryId: f.libraryId,
+    });
+    const g = await f.bs.getGrant("alpha");
+    assert.deepEqual(g.hosts, ["antigravity"]);
+    assert.equal(g.workspaces.length, 1);
+    assert.equal(g.revokedWorkspaces.length, 1);
+  }
+});
+
+test("0.7 Track C 对抗回归：initLibrary 锁与只读/已有库防覆写、getSnapshot 损坏显错、link/unlink CAS、saveSettings 边界与原子序、撤权/建卡回滚/崩溃恢复/升级预检", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-track-c-reg-"));
+  t.after(() => rm(base, RM_OPTS));
+
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const { withLock } = await import("../../src/storage/lockfile.mjs");
+  const { computeLibraryId } = await import("../../src/host/dsh-access.mjs");
+  const { createPersonaAdapter } = await import("../../src/plugin/persona.mjs");
+  const { createShioriService } = await import("../../src/service/index.mjs");
+
+  const wsA = path.join(base, "ws-a");
+  await mkdir(wsA, { recursive: true });
+
+  // 1) AG-Bug-2 & C-BUG-07: initLibrary 只读拦截（零落盘）、expectedLibraryId 校验、已有 v07 拒覆写授权
+  {
+    const freshRoRoot = path.join(base, "fresh-ro-denied");
+    const roFreshBackend = createAppBackend({
+      env: {
+        PLUGIN_DATA: path.join(base, "pd-ro-fresh"),
+        SHIORI_AG_CONFIG: path.join(base, "ag-ro-fresh.json"),
+        SHIORI_WRITE_MODE: "read-only",
+      },
+    });
+    await assert.rejects(
+      roFreshBackend.handleAction("initLibrary", { dataRoot: freshRoRoot, defaultPersona: "alpha" }),
+      { code: "READ_ONLY" },
+    );
+    assert.equal(await exists(freshRoRoot), false, "read-only 下 initLibrary 必须零落盘");
+
+    const libExisting = path.join(base, "lib-existing");
+    const envInit = {
+      PLUGIN_DATA: path.join(base, "pd-existing"),
+      SHIORI_AG_CONFIG: path.join(base, "ag-existing.json"),
+      SHIORI_AG_STATE_DIR: path.join(base, "st-existing"),
+    };
+    const b1 = createAppBackend({ env: envInit });
+    const init = await b1.handleAction("initLibrary", { dataRoot: libExisting, defaultPersona: "alpha", writeMode: "controlled" });
+    const libId = init.snapshot.libraryId;
+    const bs = createBindingStore({ dataRoot: libExisting, libraryId: libId });
+    await bs.setGrant({ personaId: "alpha", granted: true, hosts: ["dsh"], workspaces: [wsA], actorId: "owner" });
+
+    // read-only 下对已有 v07 调 initLibrary 报 READ_ONLY 且不动授权
+    const bRo = createAppBackend({ env: { ...envInit, SHIORI_WRITE_MODE: "read-only" } });
+    await assert.rejects(
+      bRo.handleAction("initLibrary", { dataRoot: libExisting, defaultPersona: "alpha", writeMode: "controlled" }),
+      { code: "READ_ONLY" },
+    );
+    // controlled 下携带错误 expectedLibraryId 报 LIBRARY_CHANGED
+    await assert.rejects(
+      b1.handleAction("initLibrary", { dataRoot: libExisting, defaultPersona: "alpha", expectedLibraryId: "wrong-lib-id" }),
+      { code: "LIBRARY_CHANGED" },
+    );
+    // controlled 下重复 initLibrary 已有 v07 库报 ALREADY_EXISTS 且不覆写 grants.json
+    await assert.rejects(
+      b1.handleAction("initLibrary", { dataRoot: libExisting, defaultPersona: "alpha", writeMode: "controlled" }),
+      { code: "ALREADY_EXISTS" },
+    );
+    const grantAfter = await bs.getGrant("alpha");
+    assert.deepEqual(grantAfter.hosts, ["dsh"]);
+    assert.equal(grantAfter.workspaces.length, 1);
+  }
+
+  // 2) AG-Bug-3 & C-BUG-06: initLibrary 持锁初始化，锁被占用时不提前写 manifest 或子目录
+  {
+    const lockedRoot = path.join(base, "locked-fresh");
+    await mkdir(lockedRoot, { recursive: true });
+    const bLock = createAppBackend({
+      env: {
+        PLUGIN_DATA: path.join(base, "pd-lock"),
+        SHIORI_AG_CONFIG: path.join(base, "ag-lock.json"),
+      },
+    });
+    let wroteWhileLocked = false;
+    const hold = withLock(lockedRoot, { timeoutMs: 5000, retryMs: 20 }, async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        if (await exists(path.join(lockedRoot, ".shiori-library.json")) || await exists(path.join(lockedRoot, "persona"))) {
+          wroteWhileLocked = true;
+        }
+      }
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const initP = bLock.handleAction("initLibrary", { dataRoot: lockedRoot, defaultPersona: "alpha", writeMode: "controlled" });
+    await Promise.all([hold, initP]);
+    assert.equal(wroteWhileLocked, false, "持锁期间 initLibrary 不得写入 manifest 或业务目录");
+    assert.equal(await exists(path.join(lockedRoot, ".shiori-library.json")), true);
+  }
+
+  // 3) AG-Bug-4: getSnapshot 区分 ENOENT 与文件损坏（sparks.json / persona / grants.json）
+  {
+    const libCorrupt = path.join(base, "lib-corrupt");
+    const b = createAppBackend({
+      env: {
+        PLUGIN_DATA: path.join(base, "pd-corrupt"),
+        SHIORI_AG_CONFIG: path.join(base, "ag-corrupt.json"),
+      },
+    });
+    const init = await b.handleAction("initLibrary", { dataRoot: libCorrupt, defaultPersona: "alpha", writeMode: "controlled" });
+    await b.handleAction("createPersona", { personaId: "beta", content: "# beta\n", expectedLibraryId: init.snapshot.libraryId });
+    // 健康库 ENOENT sparks 保持空列表无错误
+    const healthy = await b.handleAction("getSnapshot", { scopeId: "alpha" });
+    assert.equal(healthy.sparksError, undefined);
+    assert.equal(healthy.sharingError, undefined);
+    assert.deepEqual(healthy.dataErrors, []);
+
+    await mkdir(path.join(libCorrupt, "sparks", "scopes", "alpha"), { recursive: true });
+    await writeFile(path.join(libCorrupt, "sparks", "scopes", "alpha", "sparks.json"), "{bad-json", "utf8");
+    await writeFile(path.join(libCorrupt, "persona", "beta.md"), "", "utf8");
+    await rm(path.join(libCorrupt, "persona", ".state", "beta.lastvalid.json"), { force: true });
+    const bindingDir = path.join(libCorrupt, ".shiori-binding");
+    const subDirs = await readdir(bindingDir);
+    await writeFile(path.join(bindingDir, subDirs[0], "grants.json"), "{bad-grants", "utf8");
+
+    const broken = await b.handleAction("getSnapshot", { scopeId: "alpha" });
+    assert.ok(typeof broken.sparksError === "string" && broken.sparksError.length > 0);
+    assert.ok(typeof broken.sharingError === "string" && broken.sharingError.length > 0);
+    assert.equal(broken.sharing.corrupt, true);
+    assert.equal(broken.sharing.unsharedLocal, false);
+    assert.deepEqual(broken.sharing.personas, []);
+    const betaEntry = broken.personas.find((p) => p.id === "beta");
+    assert.equal(betaEntry.content, null);
+    assert.equal(betaEntry.loadState, "error");
+    assert.ok(typeof betaEntry.error === "string" && betaEntry.error.length > 0);
+    assert.equal(broken.dataErrors.some((e) => e.kind === "sparks"), true);
+    assert.equal(broken.dataErrors.some((e) => e.kind === "sharing"), true);
+    assert.equal(broken.dataErrors.some((e) => e.kind === "persona" && e.scopeId === "beta"), true);
+  }
+
+  // 4) AG-Bug-6 / AG-Bug-7 / AG-Bug-8 / C-BUG-04 / C-BUG-08 / C-BUG-09
+  {
+    const libMain = path.join(base, "lib-main");
+    const cfgMain = path.join(base, "ag-main.json");
+    const envMain = {
+      PLUGIN_DATA: path.join(base, "pd-main"),
+      SHIORI_AG_CONFIG: cfgMain,
+      SHIORI_AG_STATE_DIR: path.join(base, "st-main"),
+    };
+    const b = createAppBackend({ env: envMain });
+    const init = await b.handleAction("initLibrary", { dataRoot: libMain, defaultPersona: "alpha", writeMode: "controlled" });
+    const libId = init.snapshot.libraryId;
+
+    // AG-Bug-6: linkSpark / unlinkSpark 缺失 expectedRevision 报 INVALID_INPUT，过期报 REVISION_CONFLICT
+    const s1 = (await b.handleAction("saveSpark", { scopeId: "alpha", title: "S1", content: "c1", expectedLibraryId: libId })).spark;
+    const s2 = (await b.handleAction("saveSpark", { scopeId: "alpha", title: "S2", content: "c2", expectedLibraryId: libId })).spark;
+    await assert.rejects(
+      b.handleAction("linkSpark", { scopeId: "alpha", sourceId: s1.id, targetId: s2.id, expectedLibraryId: libId }),
+      { code: "INVALID_INPUT" },
+    );
+    await b.handleAction("updateSpark", { scopeId: "alpha", id: s1.id, patch: { content: "c1-v2" }, expectedRevision: 1, expectedLibraryId: libId });
+    await assert.rejects(
+      b.handleAction("linkSpark", { scopeId: "alpha", sourceId: s1.id, targetId: s2.id, expectedRevision: 1, expectedLibraryId: libId }),
+      { code: "REVISION_CONFLICT" },
+    );
+    await b.handleAction("linkSpark", { scopeId: "alpha", sourceId: s1.id, targetId: s2.id, expectedRevision: 2, expectedLibraryId: libId });
+    await assert.rejects(
+      b.handleAction("unlinkSpark", { scopeId: "alpha", sourceId: s1.id, targetId: s2.id, expectedRevision: 2, expectedLibraryId: libId }),
+      { code: "REVISION_CONFLICT" },
+    );
+    await b.handleAction("unlinkSpark", { scopeId: "alpha", sourceId: s1.id, targetId: s2.id, expectedRevision: 3, expectedLibraryId: libId });
+
+    // C-BUG-04: updateSharing 拒绝同时撤销 host 与 workspacePath
+    await assert.rejects(
+      b.handleAction("updateSharing", {
+        action: "toggle-grant",
+        personaId: "alpha",
+        host: "antigravity",
+        workspacePath: wsA,
+        granted: false,
+        expectedLibraryId: libId,
+      }),
+      { code: "INVALID_INPUT" },
+    );
+
+    // C-BUG-08: createPersona 预校验非法 workspaces 零落盘 + 授权失败彻底回滚不残留孤儿文件
+    await assert.rejects(
+      b.handleAction("createPersona", {
+        personaId: "orphan-rel",
+        content: "# orphan\n",
+        workspaces: ["relative/bad/path"],
+        expectedLibraryId: libId,
+      }),
+      { code: "INVALID_INPUT" },
+    );
+    assert.equal(await exists(path.join(libMain, "persona", "orphan-rel.md")), false);
+    assert.equal(await exists(path.join(libMain, "scopes", "orphan-rel")), false);
+
+    // 破坏 grants.json 触发授权阶段异常，验证回滚彻底，恢复后重试不再报 ALREADY_EXISTS
+    const bindingRoot = path.join(libMain, ".shiori-binding");
+    const bDirs = await readdir(bindingRoot);
+    const grantsFile = path.join(bindingRoot, bDirs[0], "grants.json");
+    const grantsBackup = await readFile(grantsFile, "utf8");
+    await writeFile(grantsFile, "{broken-grants", "utf8");
+    await assert.rejects(
+      b.handleAction("createPersona", { personaId: "rollback-card", content: "# rollback\n", expectedLibraryId: libId }),
+    );
+    assert.equal(await exists(path.join(libMain, "persona", "rollback-card.md")), false);
+    assert.equal(await exists(path.join(libMain, "persona", ".state", "rollback-card.lastvalid.json")), false);
+    assert.equal(await exists(path.join(libMain, "scopes", "rollback-card")), false);
+    await writeFile(grantsFile, grantsBackup, "utf8");
+    const retryCreate = await b.handleAction("createPersona", { personaId: "rollback-card", content: "# rollback\n", expectedLibraryId: libId });
+    assert.equal(retryCreate.ok, true);
+
+    // C-BUG-09: resolveConflict 崩溃恢复幂等（原 expectedRev 与刷新后 expectedRev 均幂等结案并解冻）
+    const allow = () => ({ allowed: true, trustedAdmin: true, admin: true, isAdmin: true });
+    const cs = createConflictStore({ dataRoot: libMain, authorize: allow, verifyAdmin: allow });
+    const snapP = await b.handleAction("getSnapshot", { scopeId: "rollback-card" });
+    const cardNow = snapP.personas.find((p) => p.id === "rollback-card");
+    const cfP = await cs.recordPersonaConflictAndFreeze({
+      scopeId: "rollback-card",
+      operationId: "cbug09-persona-cf",
+      actor: "dsh",
+      candidate: {
+        target: "rollback-card",
+        base: "# rollback\n",
+        current: cardNow.content,
+        proposed: "# rollback\nPROPOSED-B\n",
+        currentRevision: cardNow.revision,
+        reason: "crash recovery test",
+      },
+    });
+    // 模拟崩溃窗口：ag-conflict-apply-<opId> 已把合并正文落盘，但冲突账本仍 pending 且冻结
+    const opCrashP = "op-crash-persona-1";
+    const mergedPersonaBody = "# rollback\nMERGED-CRASH-RECOVERED\n";
+    const pAdapter = createPersonaAdapter({ dir: path.join(libMain, "persona"), scopeId: "rollback-card", maxChars: 12000 });
+    await pAdapter.commit({
+      operationId: `ag-conflict-apply-${opCrashP}`,
+      changes: [{ kind: "persona", text: mergedPersonaBody, expectedRevision: cardNow.revision }],
+    });
+    assert.equal(await cs.isPersonaFrozen("rollback-card"), true);
+    // 用原始 expectedRev 重试，应识别已落盘、跳过重复写盘并成功结案解冻
+    const recP = await b.handleAction("resolveConflict", {
+      scopeId: "rollback-card",
+      candidateId: cfP.candidateId,
+      resolution: "manual-merge",
+      expectedRev: cardNow.revision,
+      manualBody: mergedPersonaBody,
+      operationId: opCrashP,
+      expectedLibraryId: libId,
+    });
+    assert.equal(recP.ok, true);
+    assert.equal(recP.result.status, "resolved");
+    assert.equal(await cs.isPersonaFrozen("rollback-card"), false);
+
+    // 核心记忆同样测试“刷新后带新 expectedRev 重试”的崩溃恢复路径
+    const snapCore0 = await b.handleAction("getSnapshot", { scopeId: "alpha" });
+    const cfC = await cs.recordCandidate({
+      scopeId: "alpha",
+      operationId: "cbug09-core-cf",
+      actor: "dsh",
+      kind: "core",
+      target: "core",
+      base: "base",
+      current: snapCore0.core.body,
+      proposed: "# Core Proposed\n",
+      currentRevision: snapCore0.core.revision,
+      reason: "crash recovery core",
+    });
+    const opCrashC = "op-crash-core-1";
+    const mergedCoreBody = "# Core Merged Crash\n";
+    const svc = await createShioriService({ root: libMain, activeScopeId: "alpha" });
+    await svc.mutate({
+      operationId: `ag-conflict-apply-${opCrashC}`,
+      changes: [{ kind: "core", text: mergedCoreBody, expectedRevision: snapCore0.core.revision }],
+    });
+    const refreshedCore = (await b.handleAction("getSnapshot", { scopeId: "alpha" })).core;
+    const recC = await b.handleAction("resolveConflict", {
+      scopeId: "alpha",
+      candidateId: cfC.candidateId,
+      resolution: "manual-merge",
+      expectedRev: refreshedCore.revision,
+      manualBody: mergedCoreBody,
+      operationId: opCrashC,
+      expectedLibraryId: libId,
+    });
+    assert.equal(recC.ok, true);
+    assert.equal(recC.result.status, "resolved");
+    assert.equal(await readFile(path.join(libMain, "scopes", "alpha", "core.md"), "utf8"), mergedCoreBody);
+
+    // AG-Bug-8: saveSettings 先写库再写配置文件，库写入失败不脏写本地配置
+    const markerFile = path.join(libMain, ".shiori-tx", "recovery-incomplete.json");
+    await writeFile(markerFile, JSON.stringify({ incomplete: true }), "utf8");
+    await assert.rejects(
+      b.handleAction("saveSettings", { defaultPersona: "rollback-card", expectedLibraryId: libId }),
+    );
+    assert.equal(JSON.parse(await readFile(cfgMain, "utf8")).defaultPersona, "alpha");
+    await rm(markerFile, { force: true });
+
+    // AG-Bug-7: 当前配置目录切为空目录（非 v07）时 saveSettings 仍拦截过期 expectedLibraryId
+    const emptyDir = path.join(base, "switched-empty");
+    await mkdir(emptyDir, { recursive: true });
+    await writeFile(cfgMain, `${JSON.stringify({ dataRoot: emptyDir, writeMode: "controlled", toolMode: "standard" }, null, 2)}\n`, "utf8");
+    await assert.rejects(
+      b.handleAction("saveSettings", { writeMode: "read-only", expectedLibraryId: libId }),
+      { code: "LIBRARY_CHANGED" },
+    );
+    await assert.rejects(
+      b.handleAction("saveSettings", { writeMode: "read-only" }),
+      { code: "LIBRARY_CHANGED" },
+    );
+    assert.equal(await computeLibraryId(libMain), libId);
+  }
+
+  // 5) C-BUG-13: upgradeCopy 参数非法时不创建 targetRoot
+  {
+    const legacySrc = path.join(base, "legacy-precheck");
+    const badTarget1 = path.join(base, "upgrade-bad-1");
+    const badTarget2 = path.join(base, "upgrade-bad-2");
+    await mkdir(path.join(legacySrc, "persona"), { recursive: true });
+    await mkdir(path.join(legacySrc, "scopes", "amber", "topics"), { recursive: true });
+    await writeFile(path.join(legacySrc, "persona", "amber.md"), "# amber\n", "utf8");
+    await writeFile(path.join(legacySrc, "scopes", "amber", "core.md"), "# core\n", "utf8");
+
+    const bUp = createAppBackend({
+      env: {
+        PLUGIN_DATA: path.join(base, "pd-up"),
+        SHIORI_AG_CONFIG: path.join(base, "ag-up.json"),
+      },
+    });
+    await assert.rejects(
+      bUp.handleAction("upgradeCopy", {
+        sourceRoot: legacySrc,
+        targetRoot: badTarget1,
+        sharedPersonas: ["nonexistent"],
+      }),
+      { code: "INVALID_INPUT" },
+    );
+    assert.equal(await exists(badTarget1), false, "非法 sharedPersonas 不得创建 targetRoot");
+
+    await assert.rejects(
+      bUp.handleAction("upgradeCopy", {
+        sourceRoot: legacySrc,
+        targetRoot: badTarget2,
+        sharedPersonas: [],
+        defaultPersona: "amber",
+      }),
+      { code: "INVALID_INPUT" },
+    );
+    assert.equal(await exists(badTarget2), false, "未勾选共享的 defaultPersona 不得创建 targetRoot");
   }
 });

@@ -9,7 +9,7 @@
 //
 // transaction 模式是 fail-closed 的：写权只来自「协调目录状态可验证为 ready」这一事实。
 // 协调目录 <dataRoot>/.shiori-tx/ 异常（路径被文件/链接占用、不可写、探测失败）、
-// state.json 缺失且目录非空/损坏/未知 schema/未知状态、存在恢复未完成标记时，
+// 协调目录已存在但 state.json 缺失/损坏/未知 schema/未知状态、存在恢复未完成标记时，
 // assertWritable / runTransaction 一律抛出 WRITE_COORDINATION_UNAVAILABLE，
 // 回调不执行、原文不动。修复后（目录恢复、状态改回 ready、标记清除）下一次检查
 // 自动恢复可写，无需重启。
@@ -169,7 +169,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function readFileWithRetryAsync(io, file, attempts = 8, delayMs = 5) {
+async function readFileWithRetryAsync(io, file, attempts = 20, delayMs = 5) {
   let last;
   for (let i = 0; i < attempts; i += 1) {
     try {
@@ -177,7 +177,7 @@ async function readFileWithRetryAsync(io, file, attempts = 8, delayMs = 5) {
     } catch (error) {
       last = error;
       if (!TRANSIENT_READ_IO.has(error?.code)) throw error;
-      await sleep(delayMs);
+      if (i + 1 < attempts) await sleep(delayMs);
     }
   }
   throw last;
@@ -250,41 +250,6 @@ async function initCoordDirAsync({ io, txDir, payload }) {
   }
 }
 
-async function publishStateExclusiveAsync(io, txDir, stateFile, payload) {
-  // 情形 B：.shiori-tx 已存在但 state.json 缺失时，严禁 rename 覆盖目标；
-  // 优先写临时文件后 link(tmp, stateFile)（遇已存在必报 EEXIST 且原子可见），
-  // 缺 link 或跨设备/不支持时退回 writeFile(..., { flag: "wx" }) 排他创建。
-  const data = serializeState(payload);
-  if (typeof io.link === "function") {
-    const tmp = path.join(txDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
-    try {
-      await io.writeFile(tmp, data, { flag: "wx", mode: 0o600 });
-      try {
-        await io.link(tmp, stateFile);
-        return { published: true };
-      } catch (error) {
-        if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
-          return { published: false, raceError: error };
-        }
-        if (error?.code !== "EXDEV" && error?.code !== "ENOSYS" && error?.code !== "EOPNOTSUPP" && error?.code !== "ENOTSUP") {
-          throw error;
-        }
-      }
-    } finally {
-      try { await io.unlink(tmp); } catch { /* best effort */ }
-    }
-  }
-  try {
-    await io.writeFile(stateFile, data, { flag: "wx", mode: 0o600 });
-    return { published: true };
-  } catch (error) {
-    if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
-      return { published: false, raceError: error };
-    }
-    throw error;
-  }
-}
-
 async function readExistingStateAsync(io, stateFile) {
   try {
     const stateStat = await io.lstat(stateFile);
@@ -344,30 +309,12 @@ async function checkCoordinationAsync({ io, txDir, stateFile, now, runtime }) {
     throw wrapFailure(odd.reason, `unexpected entry ${JSON.stringify(odd.entry)} in coordination directory ${txDir}`);
   }
 
-  let raw = await readExistingStateAsync(io, stateFile);
+  const raw = await readExistingStateAsync(io, stateFile);
 
   if (raw === null) {
-    // 仅首次初始化允许建立初版 ready 状态；运行期状态文件消失属于状态丢失，
-    // 必须 fail-closed 拒绝，绝不能静默重置 generation。
-    if (runtime?.initialized) {
-      throw wrapFailure("state-missing", `coordination state file disappeared after initialization; refusing to reset generation: ${stateFile}`);
-    }
-    const payload = freshState(now());
-    let publishResult;
-    try {
-      publishResult = await publishStateExclusiveAsync(io, txDir, stateFile, payload);
-    } catch (error) {
-      throw wrapFailure("coord-not-writable", `cannot initialize coordination state: ${error?.message}`, error);
-    }
-    raw = await readExistingStateAsync(io, stateFile);
-    if (raw === null) {
-      const cause = publishResult?.raceError;
-      throw wrapFailure(
-        "coord-not-writable",
-        `cannot initialize coordination state: ${cause?.message ?? "state file missing after publish"}`,
-        cause,
-      );
-    }
+    // 与 tx-coordinator 统一口径：已有协调目录（含进程重启后的全新实例）绝不自动
+    // 重建缺失的 state.json，直接 fail-closed 拒写并完整保留现场，防止重置 seq/generation。
+    throw wrapFailure("state-missing", `coordination state file is missing; refusing to recreate or reset state: ${stateFile}`);
   }
 
   let payload;
@@ -465,47 +412,56 @@ function initCoordDirSync({ syncIo, txDir, payload }) {
   }
 }
 
-function publishStateExclusiveSync(syncIo, txDir, stateFile, payload) {
-  const data = serializeState(payload);
-  if (typeof syncIo.linkSync === "function") {
-    const tmp = path.join(txDir, `${STATE_TMP_PREFIX}${process.pid}-${randomUUID()}`);
-    let fd;
+const SLEEP_SYNC_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  if (SLEEP_SYNC_BUF !== null) {
+    Atomics.wait(SLEEP_SYNC_BUF, 0, 0, ms);
+    return;
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) { /* fallback */ }
+}
+
+function readFileWithRetrySync(syncIo, file, attempts = 20, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
     try {
-      fd = syncIo.openSync(tmp, "wx", 0o600);
-      syncIo.writeFileSync(fd, data);
-      syncIo.fsyncSync?.(fd);
-      syncIo.closeSync(fd);
-      fd = undefined;
-      try {
-        syncIo.linkSync(tmp, stateFile);
-        return { published: true };
-      } catch (error) {
-        if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
-          return { published: false, raceError: error };
-        }
-        if (error?.code !== "EXDEV" && error?.code !== "ENOSYS" && error?.code !== "EOPNOTSUPP" && error?.code !== "ENOTSUP") {
-          throw error;
-        }
-      }
-    } finally {
-      if (fd !== undefined) { try { syncIo.closeSync(fd); } catch { /* ignore */ } }
-      try { syncIo.unlinkSync(tmp); } catch { /* best effort */ }
+      return syncIo.readFileSync(file, "utf8");
+    } catch (error) {
+      last = error;
+      if (!TRANSIENT_READ_IO.has(error?.code)) throw error;
+      if (i + 1 < attempts) sleepSync(delayMs);
     }
   }
-  let fd;
+  throw last;
+}
+
+function isPidAlive(pid) {
   try {
-    fd = syncIo.openSync(stateFile, "wx", 0o600);
-    syncIo.writeFileSync(fd, data);
-    syncIo.fsyncSync?.(fd);
-    syncIo.closeSync(fd);
-    fd = undefined;
-    return { published: true };
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    if (fd !== undefined) { try { syncIo.closeSync(fd); } catch { /* ignore */ } }
-    if (error?.code === "EEXIST" || INIT_RACE_IO.has(error?.code)) {
-      return { published: false, raceError: error };
+    return error?.code !== "ESRCH";
+  }
+}
+
+function isOtherLiveProcessHoldingLockSync(syncIo, rootDir) {
+  const lockPath = path.join(rootDir, ".shiori-lock");
+  try {
+    const st = syncIo.lstatSync(lockPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    const raw = readFileWithRetrySync(syncIo, lockPath, 4, 5);
+    const payload = JSON.parse(raw);
+    if (!isPlainObject(payload) || !Number.isInteger(payload.pid) || payload.pid <= 0 || payload.pid > 2147483647) {
+      return false;
     }
-    throw error;
+    if (typeof payload.token !== "string" || payload.token.length === 0) return false;
+    if (payload.pid === process.pid) return false;
+    return isPidAlive(payload.pid);
+  } catch {
+    return false;
   }
 }
 
@@ -515,7 +471,7 @@ function readExistingStateSync(syncIo, stateFile) {
     if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
       throw wrapFailure("state-invalid", "coordination state path is not a regular file");
     }
-    return syncIo.readFileSync(stateFile, "utf8");
+    return readFileWithRetrySync(syncIo, stateFile);
   } catch (error) {
     if (error?.code === WRITE_COORD_UNAVAILABLE_CODE) throw error;
     if (error?.code === "ENOENT") return null;
@@ -523,7 +479,7 @@ function readExistingStateSync(syncIo, stateFile) {
   }
 }
 
-function checkCoordinationSync({ syncIo, txDir, stateFile, now, runtime }) {
+function checkCoordinationSync({ syncIo, txDir, stateFile, now, runtime, waitForLiveCommitMs = 0 }) {
   let stat;
   try {
     stat = syncIo.lstatSync(txDir);
@@ -546,50 +502,45 @@ function checkCoordinationSync({ syncIo, txDir, stateFile, now, runtime }) {
     throw wrapFailure("coord-not-directory", `coordination path ${txDir} exists but is not a real directory`);
   }
 
-  let entries;
-  try {
-    entries = syncIo.readdirSync(txDir);
-  } catch (error) {
-    throw wrapFailure("coord-unreadable", `cannot list coordination directory: ${error?.message}`, error);
-  }
-  const odd = unexpectedEntry(entries);
-  if (odd) {
-    throw wrapFailure(odd.reason, `unexpected entry ${JSON.stringify(odd.entry)} in coordination directory ${txDir}`);
-  }
-
-  let raw = readExistingStateSync(syncIo, stateFile);
-
-  if (raw === null) {
-    // 与异步检查一致：运行期 state.json 消失必须拒写，首次初始化只做排他发布。
-    if (runtime?.initialized) {
-      throw wrapFailure("state-missing", `coordination state file disappeared after initialization; refusing to reset generation: ${stateFile}`);
-    }
-    const payload = freshState(now());
-    let publishResult;
+  const deadline = waitForLiveCommitMs > 0 ? Date.now() + waitForLiveCommitMs : 0;
+  let verdict;
+  for (;;) {
+    let entries;
     try {
-      publishResult = publishStateExclusiveSync(syncIo, txDir, stateFile, payload);
+      entries = syncIo.readdirSync(txDir);
     } catch (error) {
-      throw wrapFailure("coord-not-writable", `cannot initialize coordination state: ${error?.message}`, error);
+      throw wrapFailure("coord-unreadable", `cannot list coordination directory: ${error?.message}`, error);
     }
-    raw = readExistingStateSync(syncIo, stateFile);
-    if (raw === null) {
-      const cause = publishResult?.raceError;
-      throw wrapFailure(
-        "coord-not-writable",
-        `cannot initialize coordination state: ${cause?.message ?? "state file missing after publish"}`,
-        cause,
-      );
+    const odd = unexpectedEntry(entries);
+    if (odd) {
+      throw wrapFailure(odd.reason, `unexpected entry ${JSON.stringify(odd.entry)} in coordination directory ${txDir}`);
     }
-  }
 
-  let payload;
-  try {
-    payload = JSON.parse(raw);
-  } catch (error) {
-    throw wrapFailure("state-invalid", `coordination state is not valid JSON: ${error?.message}`);
+    const raw = readExistingStateSync(syncIo, stateFile);
+
+    if (raw === null) {
+      // 与异步检查及 tx-coordinator 完全一致：已有协调目录但 state.json 缺失时一律
+      // fail-closed（无论 runtime.initialized 是否为 true），绝不重建 state.json。
+      throw wrapFailure("state-missing", `coordination state file is missing; refusing to recreate or reset state: ${stateFile}`);
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch (error) {
+      throw wrapFailure("state-invalid", `coordination state is not valid JSON: ${error?.message}`);
+    }
+    verdict = validateState(payload);
+    if (verdict.ok) break;
+    const isTransientCommit = verdict.reason === "state-not-ready"
+      && (verdict.state === "committing" || verdict.state === "recovering");
+    if (isTransientCommit && deadline > 0 && Date.now() < deadline
+      && isOtherLiveProcessHoldingLockSync(syncIo, path.dirname(txDir))) {
+      sleepSync(15);
+      continue;
+    }
+    throw wrapFailure(verdict.reason, verdict.message, undefined, verdict.state !== undefined ? { coordState: verdict.state } : {});
   }
-  const verdict = validateState(payload);
-  if (!verdict.ok) throw wrapFailure(verdict.reason, verdict.message, undefined, verdict.state !== undefined ? { coordState: verdict.state } : {});
   if (runtime) runtime.initialized = true;
 
   const probeFile = path.join(txDir, `${COORD_PROBE_PREFIX}${process.pid}-${randomUUID()}`);
@@ -712,7 +663,14 @@ async function createTransactionCoordinator({
 
   function assertWritable() {
     try {
-      applyOk(checkCoordinationSync({ syncIo: fs, txDir, stateFile, now, runtime }));
+      applyOk(checkCoordinationSync({
+        syncIo: fs,
+        txDir,
+        stateFile,
+        now,
+        runtime,
+        waitForLiveCommitMs: Math.min(lockTimeoutMs, 2000),
+      }));
       return status();
     } catch (error) {
       throw applyFailure(error);
@@ -725,7 +683,18 @@ async function createTransactionCoordinator({
     const retryMsOption = opts.retryMs ?? retryMs;
     if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new TypeError("Invalid transaction timeoutMs");
     if (!Number.isFinite(retryMsOption) || retryMsOption <= 0) throw new TypeError("Invalid transaction retryMs");
-    await verify();
+    try {
+      await verify();
+    } catch (error) {
+      // 并发进程正常提交/恢复期间会持 .shiori-lock 并将 state.json 置为 committing/recovering；
+      // 锁前遇此类在途事务态不得直接拒写，应进入 withLock 排队等待在途提交释放锁后再在锁内 verify()：
+      // - 正常提交结束后锁内 verify() 看到 idle 并放行；
+      // - 若为前任崩溃残留，持锁后锁内 verify() 仍看到 committing/recovering，立即 fail-closed 拒写。
+      const transientTxState = error?.code === WRITE_COORD_UNAVAILABLE_CODE
+        && error?.details?.reason === "state-not-ready"
+        && (error?.details?.coordState === "committing" || error?.details?.coordState === "recovering");
+      if (!transientTxState) throw error;
+    }
     try {
       return await withLock(realRoot, {
         timeoutMs,

@@ -850,6 +850,7 @@ describe('跨进程锁（LOCK_BUSY）', () => {
     const root = await makeTmpRoot(t);
     const store = await open(root, 'amber', { lockTimeoutMs: 300, retryMs: 25 });
     const lockRoot = path.join(root, 'sparks');
+    await fsp.mkdir(lockRoot, { recursive: true });
     const marker = path.join(root, 'holder-ready.marker');
 
     const code = [

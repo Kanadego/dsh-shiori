@@ -2576,7 +2576,1179 @@ test("0.7 六轮复审回归（H2/H3/H4 + 约束一/三/四）：保存中续编
   assert.equal(readAfterToggle.content, "first + later");
   assert.deepEqual(errors, []);
 });
+
+test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版本保护，以及非当前预览卡核心目录与闪回只读隔离", async t => {
+  const { mkdtemp, mkdir, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { createShioriPluginController } = await import("../../src/plugin/controller.mjs");
+  const { createShioriService } = await import("../../src/service/index.mjs");
+  const { openSparkStore } = await import("../../src/sparks/store.mjs");
+
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-ui-r7-"));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+  const dataRoot = path.join(base, "data");
+  const stateRoot = path.join(base, "state");
+  await mkdir(dataRoot, { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+
+  const registeredTools = [];
+  const bindings = () => ({
+    registerSystemSection: () => true,
+    registerAssembleWaterfall: () => true,
+    registerPreStep: () => true,
+    subscribeSessionEvents: () => true,
+    registerTool: async (def) => { registeredTools.push(def); return true; },
+    loadCreateUserMessage: async () => (x) => x,
+    disposeAll: () => ({ disposed: true, errors: [] }),
+    get diagnostics() { return { registeredSections: [], registeredTools, waterfall: true, preStep: true, sessionEvents: true }; },
+  });
+  const ctxHost = { systemPrompt: { section: () => () => {} }, tools: { register: () => () => {} }, on: () => () => {} };
+  const ctrl = await createShioriPluginController(ctxHost, {
+    mode: "active", allowActive: true, toolMode: "full", dataRoot, stateRoot,
+    ownerId: "local", defaultPersona: "alpha",
+    organize: { enabled: true }, forgetting: { enabled: true }, l2: { enabled: true }, semantic: { provider: "none" },
+  }, { bindings });
+  await ctrl.start();
+  t.after(() => ctrl.stop());
+
+  const api = ctrl.management;
+  const owner = { source: "panel-rpc", principal: { kind: "owner", id: "local" }, session: { id: "s-r7", header: { origin: "main" } } };
+  await api.executeTool(owner, { name: "soul_update", args: { content: "alpha-persona-init", expectedRevision: null } });
+  await api.executeTool(owner, { name: "soul_update", args: { content: "beta-persona-init", expectedRevision: null }, createCard: "beta" });
+  const initStatus = await api.getStatus(owner, {});
+  const betaRef = initStatus.diagnostics.cards.find((c) => c.name === "beta")?.ref;
+  assert.ok(betaRef, "beta 应具有稳定 cardRef");
+  await api.executeTool(owner, { name: "core_write", args: { content: "alpha-core-init", expectedRevision: null } });
+  await api.executeTool(owner, { name: "core_write", args: { content: "beta-core-init", expectedRevision: null }, cardRef: betaRef });
+
+  // 为 alpha 与 beta 各自写入独立专题与同名不同 ID 的闪回卡片
+  const sparkIds = { alpha: [], beta: [] };
+  for (const sid of ["alpha", "beta"]) {
+    const svc = await createShioriService({ root: dataRoot, activeScopeId: sid });
+    await svc.mutate({
+      operationId: `r7-seed-topic-${sid}`,
+      changes: [{
+        kind: "topic", key: `notes-${sid}`, expectedRevision: null, text: `body-${sid}`,
+        topic: { title: `topic-${sid}`, summary: `summary-${sid}`, updated: "2026-12-26T00:00:00.000Z", visibility: "private" },
+      }],
+    });
+    const db = await openSparkStore({ root: dataRoot, scopeId: sid });
+    try {
+      for (const n of ["one", "two"]) {
+        const saved = await db.save({
+          title: `spark-${n}`,
+          content: `only-${sid}-${n}`,
+          triggers: [n],
+          vitality: "ephemeral",
+        });
+        sparkIds[sid].push(saved.id);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  const readDiskLinks = async (sid) => {
+    const db = await openSparkStore({ root: dataRoot, scopeId: sid });
+    try {
+      return (await Promise.all(sparkIds[sid].map((id) => db.read(id)))).map((row) => row.links || []);
+    } finally {
+      db.close();
+    }
+  };
+
+  let holdToolName = null;
+  let holdStarted = null;
+  let holdRelease = null;
+  let failCardMemViewOnce = false;
+  let delayCardGraph = false;
+  let cardGraphStarted = null;
+  let cardGraphRelease = null;
+  let inflight = 0;
+  const errors = [];
+  const sparkReadPayloads = [];
+  const dsh = {
+    listSessions: async () => null,
+    listWorkspaces: () => [],
+    call: async (method, _sid, payload) => {
+      inflight += 1;
+      try {
+        if (method === "getMemoryView" && payload?.cardRef && failCardMemViewOnce) {
+          failCardMemViewOnce = false;
+          throw Object.assign(new Error("模拟跨卡核心目录加载失败"), { code: "IO_ERROR" });
+        }
+        if (method === "getGraph" && payload?.cardRef && delayCardGraph) {
+          delayCardGraph = false;
+          const started = cardGraphStarted;
+          const gate = cardGraphRelease;
+          if (started) started.resolve();
+          if (gate) await gate.promise;
+        }
+        if (method === "executeTool" && payload?.name === "spark_read") {
+          sparkReadPayloads.push(clone(payload));
+        }
+        const res = await api[method](owner, payload ?? {});
+        if (method === "executeTool" && holdToolName && payload?.name === holdToolName) {
+          const started = holdStarted;
+          const gate = holdRelease;
+          holdToolName = null;
+          started.resolve();
+          await gate.promise;
+        }
+        return res;
+      } catch (err) {
+        errors.push({ method, tool: payload?.name, code: err?.code, message: err?.message });
+        throw err;
+      } finally {
+        inflight -= 1;
+      }
+    },
+    sidebarEntry: { refresh: () => null, isRegistered: () => true },
+  };
+
+  const harness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+  const panel = await harness.mount({ tab: "persona", modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
+  t.after(() => { try { panel.unmount(); } catch {} });
+  const waitIdle = async (pred = () => true, label = "idle") => {
+    for (let i = 0; i < 200; i++) {
+      await panel.flush();
+      panel.rerender();
+      if (inflight === 0 && pred()) return;
+      await new Promise((r) => realSetTimeout(r, 15));
+    }
+    await panel.flush();
+    panel.rerender();
+    if (!(inflight === 0 && pred())) {
+      throw new Error(`waitIdle timeout (${label}): inflight=${inflight}, errors=${JSON.stringify(errors)}`);
+    }
+  };
+  const click = async (sel) => {
+    assert.ok(panel.find(sel), `missing ${sel}`);
+    panel.click(sel);
+    await waitIdle();
+  };
+  panel.render();
+  await waitIdle(() => Boolean(panel.find("#txtPersonaBody")), "mount");
+
+  // ── J1(1)：A/B 同时编辑人设与核心草稿，来回切换互不覆盖 ──────────────────
+  panel.change("#txtPersonaBody", "A persona unsaved");
+  await settle(panel, 2);
+  await click('[data-pick-persona="beta"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "beta-persona-init");
+  panel.change("#txtPersonaBody", "B persona unsaved");
+  await settle(panel, 2);
+  await click('[data-pick-persona="alpha"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "A persona unsaved");
+  await click('[data-pick-persona="beta"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "B persona unsaved");
+
+  await click('[data-goto="core"]');
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "beta-core-init");
+  panel.change("#txtCoreBody", "B core unsaved");
+  await settle(panel, 2);
+  await click('[data-goto="persona"]');
+  await click('[data-pick-persona="alpha"]');
+  await click('[data-goto="core"]');
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "alpha-core-init");
+  panel.change("#txtCoreBody", "A core unsaved");
+  await settle(panel, 2);
+  await click('[data-goto="persona"]');
+  await click('[data-pick-persona="beta"]');
+  await click('[data-goto="core"]');
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "B core unsaved");
+  await click('[data-goto="persona"]');
+  await click('[data-pick-persona="alpha"]');
+  await click('[data-goto="core"]');
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "A core unsaved");
+
+  // ── J1(2)：A 保存中切到 B 继续编辑，两卡互不干扰 ─────────────────────────
+  await click('[data-goto="persona"]');
+  holdStarted = Promise.withResolvers();
+  holdRelease = Promise.withResolvers();
+  holdToolName = "soul_update";
+  panel.click("#btnSavePersona");
+  await Promise.race([holdStarted.promise, new Promise((_, rej) => realSetTimeout(() => rej(new Error("timeout waiting for soul_update")), 4000))]);
+  await settle(panel, 2);
+  panel.click('[data-pick-persona="beta"]');
+  await settle(panel, 3);
+  panel.change("#txtPersonaBody", "B persona edited while A saving");
+  await settle(panel, 2);
+  holdRelease.resolve();
+  await waitIdle();
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "A persona unsaved");
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "B persona edited while A saving");
+  await click('[data-pick-persona="alpha"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "A persona unsaved", "alpha 保存完成后展示已保存正文");
+  await click('[data-pick-persona="beta"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "B persona edited while A saving", "beta 草稿未被 alpha 保存清理");
+
+  // ── J1(3)：单卡「还原」仅清理当前卡，绝不影响另一张卡 ────────────────────
+  await click('[data-pick-persona="alpha"]');
+  panel.change("#txtPersonaBody", "A persona temp draft");
+  await settle(panel, 2);
+  await click("#btnRestorePersona");
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "A persona unsaved");
+  await click('[data-pick-persona="beta"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "B persona edited while A saving", "还原 alpha 人设不得影响 beta 人设草稿");
+  await click("#btnRestorePersona");
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "beta-persona-init");
+
+  await click('[data-goto="core"]');
+  await click("#btnRestoreCore");
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "beta-core-init");
+  await click('[data-goto="persona"]');
+  await click('[data-pick-persona="alpha"]');
+  await click('[data-goto="core"]');
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "A core unsaved", "还原 beta 核心不得影响 alpha 核心草稿");
+
+  // ── J1(4)：外部更新 alpha 后切回旧草稿 -> 陈旧提示 + 保存触发版本保护不覆盖 ──
+  await click('[data-goto="persona"]');
+  panel.change("#txtPersonaBody", "A persona stale draft");
+  await settle(panel, 2);
+  await click('[data-pick-persona="beta"]');
+  const alphaViewBefore = await api.getMemoryView(owner, {});
+  await api.executeTool(owner, { name: "soul_update", args: { content: "alpha-remote-persona-v2", expectedRevision: alphaViewBefore.l0.revision } });
+  await api.executeTool(owner, { name: "core_write", args: { content: "alpha-remote-core-v2", expectedRevision: alphaViewBefore.l1.revision } });
+
+  await click('[data-pick-persona="alpha"]');
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "A persona stale draft", "切回后仍保留用户本地草稿");
+  assert.ok(panel.find("#bannerPersonaDraftStale"), "检测到另一端更新应显示人设旧版本草稿提示");
+  assert.match(panel.textOf("#bannerPersonaDraftStale"), /该卡在另一端已有更新/);
+  const errorsBeforeStalePersona = errors.length;
+  await click("#btnSavePersona");
+  assert.ok(errors.length > errorsBeforeStalePersona, "提交旧版本草稿必须触发版本保护拒绝");
+  assert.equal((await api.getMemoryView(owner, {})).l0.text, "alpha-remote-persona-v2", "不得覆盖另一端更新的人设正文");
+  await click("#btnRestorePersona");
+  assert.equal(panel.find("#txtPersonaBody").getAttribute("value"), "alpha-remote-persona-v2");
+  assert.ok(!panel.find("#bannerPersonaDraftStale"));
+
+  await click('[data-goto="core"]');
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "A core unsaved");
+  assert.ok(panel.find("#bannerCoreDraftStale"), "检测到另一端更新应显示核心旧版本草稿提示");
+  const errorsBeforeStaleCore = errors.length;
+  await click("#btnSaveCore");
+  assert.ok(errors.length > errorsBeforeStaleCore, "提交旧版本核心草稿必须触发版本保护拒绝");
+  assert.equal((await api.getMemoryView(owner, {})).l1.body, "alpha-remote-core-v2", "不得覆盖另一端更新的核心正文");
+  await click("#btnRestoreCore");
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "alpha-remote-core-v2");
+  assert.ok(!panel.find("#bannerCoreDraftStale"));
+
+  // ── J4(1)：切卡时清空进行中连线状态 + 丢弃迟到的旧图谱响应 ────────────────
+  await click('[data-goto="sparks"]');
+  const alphaCluster = panel.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  assert.ok(alphaCluster, "alpha 应有闪回簇");
+  await click(`button[data-enter-cluster="${alphaCluster}"]`);
+  const alphaRenderedIds = panel.findAll("[data-pick-spark]").map((n) => n.getAttribute("data-pick-spark"));
+  assert.equal(alphaRenderedIds.length, 2);
+  assert.ok(alphaRenderedIds.every((id) => sparkIds.alpha.includes(id)));
+  await click(`[data-pick-spark="${alphaRenderedIds[0]}"]`);
+  await click("#btnStartLinkPick");
+  assert.ok(panel.find(".link-pick-bar"), "alpha 进入选卡连线模式");
+
+  // 用新挂载面板验证：预览 beta 核心目录失败重试（不泄露 topic-alpha）以及迟到图谱响应丢弃
+  const panel2 = await harness.mount({ tab: "persona", modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
+  t.after(() => { try { panel2.unmount(); } catch {} });
+  const waitIdle2 = async (pred = () => true) => {
+    for (let i = 0; i < 200; i++) {
+      await panel2.flush();
+      panel2.rerender();
+      if (inflight === 0 && pred()) return;
+      await new Promise((r) => realSetTimeout(r, 15));
+    }
+    await panel2.flush();
+    panel2.rerender();
+  };
+  panel2.render();
+  await waitIdle2(() => Boolean(panel2.find("#txtPersonaBody")));
+
+  // 在 alpha 上开启连线模式，再切到 beta（同时触发跨卡读取失败与延迟图谱加载）
+  panel2.click('[data-goto="sparks"]');
+  await waitIdle2();
+  const cA2 = panel2.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  panel2.click(`button[data-enter-cluster="${cA2}"]`);
+  await waitIdle2();
+  panel2.click("#btnStartLinkPick");
+  await settle(panel2, 2);
+  assert.ok(panel2.find(".link-pick-bar"));
+
+  panel2.click('[data-goto="persona"]');
+  await waitIdle2();
+  failCardMemViewOnce = true;
+  delayCardGraph = true;
+  cardGraphStarted = Promise.withResolvers();
+  cardGraphRelease = Promise.withResolvers();
+  panel2.click('[data-pick-persona="beta"]');
+  await Promise.race([cardGraphStarted.promise, new Promise((_, rej) => realSetTimeout(() => rej(new Error("timeout waiting for beta getGraph")), 4000))]);
+  // 在 beta 图谱仍在飞期间切回 alpha，再放行迟到响应 -> 迟到响应必须被丢弃且连线态已清空
+  panel2.click('[data-pick-persona="alpha"]');
+  cardGraphRelease.resolve();
+  await waitIdle2();
+  panel2.click('[data-goto="sparks"]');
+  await waitIdle2();
+  assert.ok(!panel2.find(".link-pick-bar"), "切卡必须清空进行中的连线模式");
+
+  // 再次切到 beta：此前 beta 正文加载失败，进入核心目录应显示失败与重试按钮，绝不回落显示 topic-alpha
+  panel2.click('[data-goto="persona"]');
+  await waitIdle2();
+  failCardMemViewOnce = true;
+  panel2.click('[data-pick-persona="beta"]');
+  await waitIdle2();
+  panel2.click('[data-goto="core"]');
+  await waitIdle2();
+  panel2.click('[data-core-tab="index"]');
+  await waitIdle2();
+  assert.ok(panel2.find("#btnRetryLoadCoreIndex"), "预览 beta 核心目录加载失败应提供重试按钮");
+  assert.ok(!textOf(panel2).includes("topic-alpha"), "加载失败期间绝不得回落泄露 alpha 的专题目录");
+  panel2.click("#btnRetryLoadCoreIndex");
+  await waitIdle2(() => panel2.textOf("pre.diff-body").includes("topic-beta"));
+  const betaDir = panel2.textOf("pre.diff-body");
+  assert.ok(betaDir.includes("topic-beta") && !betaDir.includes("topic-alpha"), "beta 核心目录应仅包含 topic-beta");
+
+  // ── J4(2)：预览 beta 的闪回图谱严格显示 beta 卡片且完全只读 ───────────────
+  sparkReadPayloads.length = 0;
+  panel2.click('[data-goto="sparks"]');
+  await waitIdle2();
+  assert.ok(panel2.find("#bannerSparksPreviewReadonly"), "预览非当前卡闪回图谱必须展示只读提示横幅");
+  const betaCluster = panel2.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  assert.ok(betaCluster, "beta 应有闪回簇");
+  panel2.click(`button[data-enter-cluster="${betaCluster}"]`);
+  await waitIdle2();
+  const betaRenderedIds = panel2.findAll("[data-pick-spark]").map((n) => n.getAttribute("data-pick-spark"));
+  assert.equal(betaRenderedIds.length, 2);
+  assert.ok(betaRenderedIds.every((id) => sparkIds.beta.includes(id)) && !betaRenderedIds.some((id) => sparkIds.alpha.includes(id)));
+  panel2.click(`[data-pick-spark="${betaRenderedIds[0]}"]`);
+  await waitIdle2();
+  assert.ok(sparkReadPayloads.some((p) => p.cardRef === betaRef && p.args?.id === betaRenderedIds[0]), "预览 beta 详情读取必须携带 beta cardRef");
+  assert.match(textOf(panel2), /only-beta-(one|two)/, "详情正文应来自 beta 而非 alpha");
+  assert.ok(!panel2.find("#btnStartLinkPick"), "预览非当前卡时不得提供连线入口按钮");
+  assert.ok(!panel2.find("#btnUndoLink"), "预览非当前卡时不得提供撤销连线按钮");
+  for (const b of panel2.findAll("[data-unlink]")) assert.equal(b.getAttribute("disabled"), "true");
+
+  // 后端二次核对：对 beta 预览卡调用任何闪回写工具必须 UNAUTHORIZED
+  for (const [toolName, args] of [
+    ["spark_link", { id: sparkIds.beta[0], target: sparkIds.beta[1], rel: "手动关联" }],
+    ["spark_unlink", { id: sparkIds.beta[0], target: sparkIds.beta[1], rel: "手动关联" }],
+    ["spark_update", { id: sparkIds.beta[0], patch: { triggers: ["x"] } }],
+    ["spark_feedback", { id: sparkIds.beta[0], used: true }],
+    ["spark_forget", { id: sparkIds.beta[0], mode: "archive", expectedRevision: "any" }],
+  ]) {
+    await assert.rejects(
+      () => api.executeTool(owner, { name: toolName, args, cardRef: betaRef }),
+      (err) => err && err.code === "UNAUTHORIZED",
+      `预览卡执行 ${toolName} 必须被后端拒绝 UNAUTHORIZED`,
+    );
+  }
+  assert.deepEqual(await readDiskLinks("alpha"), [[], []], "预览 beta 期间 alpha 磁盘 links 必须未被修改");
+  assert.deepEqual(await readDiskLinks("beta"), [[], []], "预览 beta 期间 beta 磁盘 links 必须未被修改");
+
+  // ── J4(3)：切回当前对话卡 alpha 后，合法手动连线/解链/撤销正常落盘到 alpha ─
+  panel2.click('[data-goto="persona"]');
+  await waitIdle2();
+  panel2.click('[data-pick-persona="alpha"]');
+  await waitIdle2();
+  panel2.click('[data-goto="sparks"]');
+  await waitIdle2();
+  assert.ok(!panel2.find("#bannerSparksPreviewReadonly"), "切回当前卡 alpha 后不应再展示只读预览横幅");
+  const backAlphaCluster = panel2.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  panel2.click(`button[data-enter-cluster="${backAlphaCluster}"]`);
+  await waitIdle2();
+  const backAlphaIds = panel2.findAll("[data-pick-spark]").map((n) => n.getAttribute("data-pick-spark"));
+  assert.ok(backAlphaIds.every((id) => sparkIds.alpha.includes(id)));
+  panel2.click(`[data-pick-spark="${backAlphaIds[0]}"]`);
+  await waitIdle2();
+  assert.ok(panel2.find("#btnStartLinkPick") && panel2.find("#btnStartLinkPick").getAttribute("disabled") !== "true");
+  panel2.click("#btnStartLinkPick");
+  await waitIdle2();
+  panel2.click(`[data-pick-spark="${backAlphaIds[1]}"]`);
+  await waitIdle2();
+  panel2.click("#btnConfirmLinkPair");
+  await waitIdle2();
+  assert.ok((await readDiskLinks("alpha")).flat().some((l) => l.rel === "手动关联"), "切回 alpha 后手动连线应正常落盘到 alpha");
+  assert.deepEqual(await readDiskLinks("beta"), [[], []], "alpha 连线绝不得影响 beta");
+
+  panel2.click(`[data-pick-spark="${backAlphaIds[0]}"]`);
+  await waitIdle2();
+  panel2.click(`[data-unlink="${backAlphaIds[0]}:${backAlphaIds[1]}"]`);
+  await waitIdle2();
+  assert.deepEqual(await readDiskLinks("alpha"), [[], []], "切回 alpha 后解开连线应正常落盘到 alpha");
+
+  panel2.click("#btnUndoLink");
+  await waitIdle2();
+  assert.ok((await readDiskLinks("alpha")).flat().some((l) => l.rel === "手动关联"), "切回 alpha 后撤销连线应正常恢复到 alpha");
+  assert.deepEqual(await readDiskLinks("beta"), [[], []], "全程 beta 磁盘 links 保持 untouched");
+});
 function harnessChange(el, value) {
   if (el && typeof el.onchange === "function") el.onchange({ target: { value } });
   else if (el && typeof el.oninput === "function") el.oninput({ target: { value } });
 }
+
+test("Track D 回归（A-BUG-1/2/5/10/11/12）：缺失 cardRef 硬中止、切对话人设同步 scope、对象形态 readonly、workspaceOptions、未加载水位、冻结卡允许核心写", async (t) => {
+  const clientSource = fileURLToPath(new URL("../../client/index.js", import.meta.url));
+  // ── 1) A-BUG-1：缺失 cardRef 时硬中止，严禁省略 cardRef 串写 alpha ────────
+  {
+    const harness = createUiHarness({ clientSource });
+    const calls = [];
+    let cfgVal = clone(fixtureConfig());
+    cfgVal.sessionPersonas = [{ sessionId: "s1", persona: "alpha" }];
+    let cfgRev = 1;
+    const dsh = {
+      configScope: () => ({
+        getSnapshot: () => ({ status: "ready", revision: cfgRev, value: clone(cfgVal) }),
+        mutate: async (ops) => {
+          for (const op of ops) {
+            if (op.op === "set" && Array.isArray(op.path) && op.path.length === 1) cfgVal[op.path[0]] = op.value;
+          }
+          cfgRev += 1;
+          return true;
+        },
+      }),
+      call: async (method, _sid, payload = {}) => {
+        calls.push({ method, payload: clone(payload) });
+        if (method === "getStatus") {
+          return {
+            scope: "alpha", mode: "active", configured: true, personas: ["alpha"],
+            capabilities: { l2: true, organize: true, forgetting: true, tools: true, semantic: true },
+            diagnostics: { directoryVersion: 1, started: true, cards: [{ name: "alpha", ref: "ref-alpha" }] },
+          };
+        }
+        if (method === "getPanelContext") return { host: "dsh", trustedAdmin: true, publicOnly: false };
+        if (method === "getMemoryView") {
+          return {
+            scope: "alpha",
+            l0: { text: "alpha-persona", revision: "rev-a0" },
+            l1: { body: "alpha-core", text: "alpha-core", revision: "rev-a1" },
+            directory: { binding: "alpha", groups: [], topics: [], review: { signature: "s0", items: [] } },
+            archivedSparks: [],
+          };
+        }
+        if (method === "executeTool") {
+          if (payload.name === "soul_update" && payload.createCard) {
+            return { revision: "rev-new-beta" };
+          }
+          return { revision: "rev-updated" };
+        }
+        if (method === "listConflicts") return { scopeId: payload.scopeId || "alpha", conflicts: [] };
+        if (method === "getGraph") return { nodes: [], edges: [], clusters: [] };
+        if (method === "getTimeline") return { items: [] };
+        if (method === "getAutoStatus") return { runs: [] };
+        if (method === "getSharingOverview") return { personas: [] };
+        if (method === "getRecallDiagnostics") return { days: 7, neverDelivered: [], lowUse: [], recentRounds: [] };
+        return {};
+      },
+    };
+    const panel = await harness.mount({ tab: "persona", sessionId: "s1", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } }, dsh, slotProps: { workbench: true } });
+    t.after(() => { try { panel.unmount(); } catch {} });
+    panel.render();
+    await settle(panel, 8);
+    // 新建 beta（但 getStatus 的 diagnostics.cards 故意不含 beta，模拟 cardRef 缺失）
+    await tap(panel, "#btnNewPersona", 3);
+    await fill(panel, "#dlgPersonaName", "beta", 2);
+    await fill(panel, "#dlgPersonaBody", "beta-init", 2);
+    await tap(panel, "#dlgSaveNewPersona", 6);
+    calls.length = 0;
+
+    // 编辑 beta 人设并点击保存 -> 必须中止且绝不发无 cardRef 的 soul_update
+    await fill(panel, "#txtPersonaBody", "beta-should-abort", 2);
+    await tap(panel, "#btnSavePersona", 6);
+    assert.equal(calls.some((c) => c.method === "executeTool" && c.payload.name === "soul_update"), false, "缺失 cardRef 禁止发送 soul_update");
+    assert.match(textOf(panel), /未获取到人设卡标识，请刷新后重试/);
+
+    // 切到核心页尝试保存 beta 核心 -> 必须中止且绝不发无 cardRef 的 core_write
+    await tap(panel, '[data-goto="core"]', 3);
+    await fill(panel, "#txtCoreBody", "beta-core-should-abort", 2);
+    await tap(panel, "#btnSaveCore", 6);
+    assert.equal(calls.some((c) => c.method === "executeTool" && c.payload.name === "core_write"), false, "缺失 cardRef 禁止发送 core_write");
+  }
+
+  // ── 2) A-BUG-2：confirmSwitchPersona 切换当前会话后立即同步 S.scope，保草稿且后续改 alpha 必带 cardRef ──
+  {
+    const harness = createUiHarness({ clientSource });
+    const toolCalls = [];
+    let currentScope = "alpha";
+    let cfgVal = clone(fixtureConfig());
+    cfgVal.sessionPersonas = [{ sessionId: "session-A", persona: "alpha" }];
+    let cfgRev = 1;
+    const dsh = {
+      listSessions: async () => [{ id: "session-A", title: "当前主线" }],
+      configScope: () => ({
+        getSnapshot: () => ({ status: "ready", revision: cfgRev, value: clone(cfgVal) }),
+        mutate: async (ops) => {
+          for (const op of ops) {
+            if (op.op === "set" && Array.isArray(op.path) && op.path[0] === "sessionPersonas") {
+              cfgVal.sessionPersonas = op.value;
+              const hit = op.value.find((r) => r.sessionId === "session-A");
+              if (hit && hit.persona) currentScope = hit.persona;
+            }
+          }
+          cfgRev += 1;
+          return true;
+        },
+      }),
+      call: async (method, _sid, payload = {}) => {
+        if (method === "getStatus") {
+          return {
+            scope: currentScope, mode: "active", configured: true, personas: ["alpha", "beta"],
+            capabilities: { l2: true, organize: true, forgetting: true, tools: true, semantic: true },
+            diagnostics: { directoryVersion: 1, started: true, cards: [{ name: "alpha", ref: "ref-alpha" }, { name: "beta", ref: "ref-beta" }] },
+          };
+        }
+        if (method === "getPanelContext") return { host: "dsh", trustedAdmin: true, publicOnly: false };
+        if (method === "getMemoryView") {
+          const target = payload.cardRef === "ref-alpha" ? "alpha" : (payload.cardRef === "ref-beta" ? "beta" : currentScope);
+          return {
+            scope: target,
+            l0: { text: target + "-persona", revision: "rev-" + target + "-p" },
+            l1: { body: target + "-core", text: target + "-core", revision: "rev-" + target + "-c" },
+            directory: {
+              binding: target, groups: [],
+              topics: [{ key: "t-" + target, title: "topic-" + target, summary: "s", version: "v-" + target, archived: false }],
+              review: { signature: "sig-" + target, items: [] },
+            },
+            archivedSparks: [],
+          };
+        }
+        if (method === "executeTool") {
+          toolCalls.push(clone(payload));
+          return { revision: "rev-after-save" };
+        }
+        if (method === "listConflicts") return { scopeId: payload.scopeId || currentScope, conflicts: [] };
+        if (method === "getGraph") return { nodes: [], edges: [], clusters: [] };
+        if (method === "getTimeline") return { items: [] };
+        if (method === "getAutoStatus") return { runs: [] };
+        if (method === "getSharingOverview") return { personas: [] };
+        if (method === "getRecallDiagnostics") return { days: 7, neverDelivered: [], lowUse: [], recentRounds: [] };
+        return {};
+      },
+    };
+    const panel = await harness.mount({
+      tab: "core", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } },
+      dsh, slotProps: { workbench: true },
+    });
+    t.after(() => { try { panel.unmount(); } catch {} });
+    panel.render();
+    await settle(panel, 8);
+    // 在 alpha 核心写未保存草稿
+    await fill(panel, "#txtCoreBody", "alpha-unsaved-core-draft", 2);
+    await tap(panel, '[data-goto="persona"]', 3);
+    await tap(panel, '[data-pick-persona="beta"]', 6);
+    await tap(panel, "#btnSwitchSessionPersona", 3);
+    await tap(panel, "#dlgConfirmSwitch", 10);
+
+    // 切卡后 scopeBar 必须立即变为「当前人设 · beta」（不再停留在 alpha）
+    assert.match(textOf(panel), /当前人设 · beta/);
+    // 专题页数据应同步为 beta 的专题
+    await tap(panel, '[data-goto="topics"]', 6);
+    assert.match(textOf(panel), /topic-beta/);
+    assert.ok(!textOf(panel).includes("topic-alpha"));
+    // 切回预览 alpha：原有核心草稿保留，且保存 alpha 人设时必须携带 cardRef="ref-alpha"
+    await tap(panel, '[data-goto="persona"]', 4);
+    await tap(panel, '[data-pick-persona="alpha"]', 6);
+    await tap(panel, '[data-goto="core"]', 4);
+    assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "alpha-unsaved-core-draft", "切当前对话人设刷新后应保留 alpha 未保存草稿");
+    await tap(panel, '[data-goto="persona"]', 4);
+    await fill(panel, "#txtPersonaBody", "alpha-edited-after-switch", 2);
+    await tap(panel, "#btnSavePersona", 6);
+    const alphaSoulWrite = toolCalls.find((c) => c.name === "soul_update");
+    assert.ok(alphaSoulWrite, "保存原卡 alpha 应调用 soul_update");
+    assert.equal(alphaSoulWrite.cardRef, "ref-alpha", "切对话到 beta 后修改 alpha 必须携带 ref-alpha，不得省略 cardRef 覆写 beta");
+  }
+
+  // ── 3) A-BUG-5：对象形态 diagnostics.readonly 判定为只读 ──────────────────
+  {
+    for (const roObj of [{ readonly: true, writable: true }, { readonly: false, writable: false }]) {
+      const harness = createUiHarness({ clientSource });
+      const dsh = {
+        call: async (method) => {
+          if (method === "getStatus") {
+            return {
+              scope: "alpha", mode: "active", configured: true, personas: ["alpha"],
+              capabilities: { l2: true, organize: true, forgetting: true, tools: true, semantic: true },
+              diagnostics: { directoryVersion: 1, started: true, readonly: roObj, cards: [{ name: "alpha", ref: "ref-alpha" }] },
+            };
+          }
+          if (method === "getPanelContext") return { host: "dsh", trustedAdmin: true, publicOnly: false };
+          if (method === "getMemoryView") {
+            return { scope: "alpha", l0: { text: "p", revision: "r0" }, l1: { body: "c", text: "c", revision: "r1" }, directory: { binding: "alpha", groups: [], topics: [], review: { signature: "s", items: [] } }, archivedSparks: [] };
+          }
+          if (method === "listConflicts") return { scopeId: "alpha", conflicts: [] };
+          if (method === "getGraph") return { nodes: [], edges: [], clusters: [] };
+          if (method === "getTimeline") return { items: [] };
+          if (method === "getAutoStatus") return { runs: [] };
+          if (method === "getSharingOverview") return { personas: [] };
+          if (method === "getRecallDiagnostics") return { days: 7, neverDelivered: [], lowUse: [], recentRounds: [] };
+          return {};
+        },
+      };
+      const panel = await harness.mount({ tab: "persona", sessionId: "s1", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } }, dsh, slotProps: { workbench: true } });
+      t.after(() => { try { panel.unmount(); } catch {} });
+      panel.render();
+      await settle(panel, 8);
+      assert.equal(panel.find("#btnSavePersona").getAttribute("disabled"), "true", `diagnostics.readonly=${JSON.stringify(roObj)} 必须禁用写入`);
+    }
+  }
+
+  // ── 4) A-BUG-10：读取 p.workspaceOptions 与 dsh.listWorkspaces() ──────────
+  {
+    const harness = createUiHarness({ clientSource });
+    const baseCall = async (method) => {
+      if (method === "getStatus") return { scope: "alpha", mode: "active", configured: true, personas: ["alpha"], capabilities: { l2: true, organize: true }, diagnostics: { directoryVersion: 1, started: true, cards: [{ name: "alpha", ref: "ref-alpha" }] } };
+      if (method === "getPanelContext") return { host: "dsh", trustedAdmin: true, publicOnly: false };
+      if (method === "getMemoryView") return { scope: "alpha", l0: { text: "p", revision: "r0" }, l1: { body: "c", text: "c", revision: "r1" }, directory: { binding: "alpha", groups: [], topics: [], review: { signature: "s", items: [] } }, archivedSparks: [] };
+      if (method === "listConflicts") return { scopeId: "alpha", conflicts: [] };
+      if (method === "getGraph") return { nodes: [], edges: [], clusters: [] };
+      if (method === "getTimeline") return { items: [] };
+      if (method === "getAutoStatus") return { runs: [] };
+      if (method === "getSharingOverview") return { personas: [] };
+      if (method === "getRecallDiagnostics") return { days: 7, neverDelivered: [], lowUse: [], recentRounds: [] };
+      return {};
+    };
+    const p1 = await harness.mount({
+      tab: "overview", sessionId: "s1", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } },
+      dsh: { call: baseCall, listWorkspaces: () => [{ workspaceId: "D:/ProjA", title: "项目 A" }, { workspaceId: "D:/ProjB", title: "项目 B" }] }, slotProps: { workbench: true },
+    });
+    t.after(() => { try { p1.unmount(); } catch {} });
+    p1.render();
+    await settle(p1, 8);
+    const sel1Text = p1.textOf("#selWorkspace");
+    assert.match(sel1Text, /项目 A/);
+    assert.match(sel1Text, /项目 B/);
+
+    const p2 = await harness.mount({
+      tab: "overview", sessionId: "s1", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } },
+      dsh: { call: baseCall, listWorkspaces: () => [{ workspaceId: "D:/ProjC", title: "项目 C" }] },
+      slotProps: { workbench: true },
+    });
+    t.after(() => { try { p2.unmount(); } catch {} });
+    p2.render();
+    await settle(p2, 8);
+    assert.match(p2.textOf("#selWorkspace"), /项目 C/);
+  }
+
+  // ── 5) A-BUG-11（未加载水位不显 0/12,000）& A-BUG-12（冻结人设不吞核心保存）──
+  {
+    const harness = createUiHarness({ clientSource });
+    const coreWrites = [];
+    const dsh = {
+      call: async (method, _sid, payload = {}) => {
+        if (method === "getStatus") {
+          return {
+            scope: "alpha", mode: "active", configured: true, personas: ["alpha", "beta"],
+            capabilities: { l2: true, organize: true, forgetting: true, tools: true, semantic: true },
+            diagnostics: { directoryVersion: 1, started: true, cards: [{ name: "alpha", ref: "ref-alpha" }, { name: "beta", ref: "ref-beta" }] },
+          };
+        }
+        if (method === "getPanelContext") return { host: "dsh", trustedAdmin: true, publicOnly: false };
+        if (method === "getMemoryView") {
+          if (payload.cardRef === "ref-beta") throw new Error("beta-read-failed");
+          return {
+            scope: "alpha",
+            l0: { text: "alpha-persona-body", revision: "rev-ap" },
+            l1: { body: "alpha-core-body", text: "alpha-core-body", revision: "rev-ac" },
+            directory: { binding: "alpha", groups: [], topics: [], review: { signature: "s", items: [] } },
+            archivedSparks: [],
+          };
+        }
+        if (method === "listConflicts") {
+          if (!payload.scopeId || payload.scopeId === "alpha") {
+            return {
+              scopeId: "alpha",
+              conflicts: [{
+                candidateId: "cf-alpha-p", kind: "persona", targetId: "persona", targetLabel: "persona",
+                status: "pending", frozen: true, currentRev: "rev-ap", current: "cur", proposed: "prop",
+              }],
+            };
+          }
+          return { scopeId: payload.scopeId, conflicts: [] };
+        }
+        if (method === "executeTool") {
+          if (payload.name === "core_write") coreWrites.push(clone(payload));
+          return { revision: "rev-ac-2" };
+        }
+        if (method === "getGraph") return { nodes: [], edges: [], clusters: [] };
+        if (method === "getTimeline") return { items: [] };
+        if (method === "getAutoStatus") return { runs: [] };
+        if (method === "getSharingOverview") return { personas: [] };
+        if (method === "getRecallDiagnostics") return { days: 7, neverDelivered: [], lowUse: [], recentRounds: [] };
+        return {};
+      },
+    };
+    const panel = await harness.mount({ tab: "persona", sessionId: "s1", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } }, dsh, slotProps: { workbench: true } });
+    t.after(() => { try { panel.unmount(); } catch {} });
+    panel.render();
+    await settle(panel, 8);
+    // alpha 人设因冲突被冻结 -> 人设保存按钮禁用
+    assert.equal(panel.find("#btnSavePersona").getAttribute("disabled"), "true");
+    // A-BUG-12：切到核心页 -> 核心保存按钮可用，点击应真实触发 core_write（不再被 persona.frozen 静默吞掉）
+    await tap(panel, '[data-goto="core"]', 3);
+    assert.notEqual(panel.find("#btnSaveCore").getAttribute("disabled"), "true");
+    await fill(panel, "#txtCoreBody", "alpha-core-updated-while-persona-frozen", 2);
+    await tap(panel, "#btnSaveCore", 6);
+    assert.equal(coreWrites.length, 1, "人设冲突冻结期间 core_write 必须正常发出，不得静默拦截");
+    assert.equal(coreWrites[0].args.content, "alpha-core-updated-while-persona-frozen");
+
+    // A-BUG-11：预览加载失败的 beta，进入概览页，不得渲染 0 / 12,000 或 0.0%
+    await tap(panel, '[data-goto="persona"]', 3);
+    await tap(panel, '[data-pick-persona="beta"]', 6);
+    await tap(panel, '[data-goto="overview"]', 4);
+    const overviewTxt = textOf(panel);
+    assert.match(overviewTxt, /加载失败/);
+    assert.ok(!overviewTxt.includes("0 / 12,000"), "未加载/失败预览卡的概览水位不得显示 0 / 12,000");
+    assert.ok(!overviewTxt.includes("0 / 10,000"), "未加载/失败预览卡的侧栏/概览核心水位不得显示 0 / 10,000");
+  }
+});
+
+test("Track D 回归（A-BUG-4/6/7/8/9）：跨卡 beta 冲突与裁决、Ctrl+K 排空与预览闪回、跨卡四页横幅禁写、归档恢复版本门控、review 全量同步", async (t) => {
+  const harness = createUiHarness({ clientSource: fileURLToPath(new URL("../../client/index.js", import.meta.url)) });
+  const listConflictScopes = [];
+  const resolvePayloads = [];
+  const previewPlanPayloads = [];
+  let reviewRound = 0;
+  let betaBody = "beta-persona-cur";
+  let betaConflictStatus = "pending";
+
+  const dsh = {
+    call: async (method, _sid, payload = {}) => {
+      if (method === "getStatus") {
+        return {
+          scope: "alpha", mode: "active", configured: true, personas: ["alpha", "beta"],
+          capabilities: { l2: true, organize: true, forgetting: true, tools: true, semantic: true },
+          diagnostics: { directoryVersion: 1, started: true, cards: [{ name: "alpha", ref: "ref-alpha" }, { name: "beta", ref: "ref-beta" }] },
+        };
+      }
+      if (method === "getPanelContext") return { host: "dsh", trustedAdmin: true, publicOnly: false };
+      if (method === "listConflicts") {
+        listConflictScopes.push(payload.scopeId || "alpha");
+        if (payload.scopeId === "beta" && betaConflictStatus !== "resolved") {
+          return {
+            scopeId: "beta",
+            conflicts: [{
+              candidateId: "cf-beta-1", kind: "persona", targetId: "persona", targetLabel: "persona",
+              status: betaConflictStatus, frozen: true, currentRev: "rev-b1",
+              current: betaBody, proposed: "beta-persona-prop",
+              sourceA: { label: "DSH 端" }, sourceB: { label: "Antigravity 端" },
+            }],
+          };
+        }
+        return { scopeId: payload.scopeId || "alpha", conflicts: [] };
+      }
+      if (method === "resolveConflict") {
+        resolvePayloads.push(clone(payload));
+        if (payload.resolution === "defer") {
+          betaConflictStatus = "deferred";
+          return { ok: true };
+        }
+        betaConflictStatus = "resolved";
+        if (payload.resolution === "accept-proposed") betaBody = "beta-persona-prop";
+        return { ok: true, resultRevision: "rev-b2" };
+      }
+      if (method === "getMemoryView") {
+        if (payload.cardRef === "ref-beta") {
+          return { scope: "beta", l0: { text: betaBody, revision: "rev-b2" }, l1: { body: "beta-core", text: "beta-core", revision: "rev-bc1" } };
+        }
+        if (payload.topicKey === "t-nover") {
+          throw new Error("topic-read-failed");
+        }
+        if (payload.topicKey === "t1") {
+          return { topic: { key: "t1", title: "专题一", summary: "简介一", content: reviewRound === 0 ? "body-v1" : "body-v2", version: reviewRound === 0 ? "v1" : "v2", updated: "2026-12-26" } };
+        }
+        if (payload.topicKey === "t-ext") {
+          return { topic: { key: "t-ext", title: "外部新增专题", summary: "外部简介", content: "ext-body", version: "v-ext-1", updated: "2026-12-26" } };
+        }
+        if (payload.includeDirectory) {
+          if (reviewRound === 0) {
+            return {
+              scope: "alpha",
+              l0: { text: "alpha-p", revision: "rev-ap" },
+              l1: { body: "alpha-c", text: "alpha-c", revision: "rev-ac" },
+              directory: {
+                binding: "alpha",
+                groups: [{ key: "g1", title: "分组一", summary: "s1", order: 10 }],
+                topics: [
+                  { key: "t1", title: "专题一", summary: "简介一", group: [], version: "v1", archived: false, updated: "2026-12-25" },
+                  { key: "t-del", title: "将被外部删除专题", summary: "del", group: [], version: "v-del", archived: false, updated: "2026-12-25" },
+                  { key: "t-nover", title: "无版本专题", summary: "nover", group: [], archived: false, updated: "2026-12-25" },
+                  { key: "t-arch-nover", title: "归档无版本", summary: "anv", group: [], archived: true, updated: "2026-12-25" },
+                  { key: "t-arch-ver", title: "归档带版本", summary: "av", group: [], version: "rev-arch-1", archived: true, updated: "2026-12-25" },
+                ],
+                review: {
+                  signature: "sig-0",
+                  items: [{ id: "sg1", kind: "move", target: "g1", title: "整理建议一", keys: ["t1"], stats: { delta: 50 } }],
+                },
+              },
+              archivedSparks: [],
+            };
+          }
+          // reviewRound >= 1：外部新增分组 g-ext、外部新增专题 t-ext、删除 t-del、修改 t1 版本为 v2 并归入 g-ext
+          return {
+            scope: "alpha",
+            directory: {
+              binding: "alpha",
+              groups: [
+                { key: "g1", title: "分组一", summary: "s1", order: 10 },
+                { key: "g-ext", title: "外部新分组", summary: "ext-g", order: 20 },
+              ],
+              topics: [
+                { key: "t1", title: "专题一", summary: "简介一", group: ["g-ext"], version: "v2", archived: false, updated: "2026-12-25" },
+                { key: "t-ext", title: "外部新增专题", summary: "外部简介", group: ["g-ext"], version: "v-ext-1", archived: false, updated: "2026-12-26" },
+                { key: "t-nover", title: "无版本专题", summary: "nover", group: [], archived: false, updated: "2026-12-25" },
+                { key: "t-arch-nover", title: "归档无版本", summary: "anv", group: [], archived: true, updated: "2026-12-25" },
+                { key: "t-arch-ver", title: "归档带版本", summary: "av", group: [], version: "rev-arch-1", archived: true, updated: "2026-12-25" },
+              ],
+              review: { signature: "sig-1", items: [] },
+            },
+          };
+        }
+        return {};
+      }
+      if (method === "previewPlan") {
+        previewPlanPayloads.push(clone(payload));
+        return { planId: "pl-1", planDigest: "dig-1", executable: true, changedItems: 1, diff: [{}] };
+      }
+      if (method === "executePlan") {
+        return { ok: true, result: { changes: [{ kind: "topic", key: "t-arch-ver", beforeRevision: "rev-arch-1", afterRevision: "rev-arch-2" }] } };
+      }
+      if (method === "getGraph") {
+        if (payload.cardRef === "ref-beta") {
+          if (payload.level === 1) return { clusters: [{ key: "bc1", label: "Beta簇" }] };
+          if (payload.level === 2) return { nodes: [{ id: "bs1", title: "贝塔专属闪回", vitality: "evergreen", triggers: ["贝塔"] }], edges: [] };
+          return { nodes: [{ id: "bs1", title: "贝塔专属闪回", vitality: "evergreen", triggers: ["贝塔"] }], edges: [] };
+        }
+        if (payload.level === 1) return { clusters: [{ key: "ac1", label: "Alpha簇" }] };
+        if (payload.level === 2) return { nodes: [{ id: "as1", title: "阿尔法闪回", vitality: "evergreen", triggers: ["阿尔法"] }], edges: [] };
+        return { nodes: [{ id: "as1", title: "阿尔法闪回", vitality: "evergreen", triggers: ["阿尔法"] }], edges: [] };
+      }
+      if (method === "getTimeline") {
+        return { items: [{ id: "tl1", at: "2026-12-26T10:00:00Z", action: "topic.write", target: "专题一", runId: "run-1" }] };
+      }
+      if (method === "getAutoStatus") return { runs: [] };
+      if (method === "getSharingOverview") return { personas: [] };
+      if (method === "getRecallDiagnostics") {
+        return { days: 7, neverDelivered: [{ id: "as1", title: "阿尔法闪回", tag: "没有触发词", reason: "未触发" }], lowUse: [], recentRounds: [] };
+      }
+      return {};
+    },
+  };
+
+  const panel = await harness.mount({ tab: "overview", sessionId: "s1", modeStatus: { mode: "active", configured: true, scope: "alpha", diagnostics: { directoryVersion: 1, started: true } }, dsh, slotProps: { workbench: true } });
+  t.after(() => { try { panel.unmount(); } catch {} });
+  panel.render();
+  await settle(panel, 10);
+
+  // ── A-BUG-4：启动即收集非当前卡 beta 冲突，标记 beta.frozen，并按 scopeId="beta" 裁决 ──
+  assert.ok(listConflictScopes.includes("beta"), "loadReal 应拉取非当前卡 beta 的未决冲突");
+  await tap(panel, '[data-goto="persona"]', 3);
+  assert.match(panel.textOf('[data-pick-persona="beta"]'), /锁定中/, "beta 存在未决人设冲突时必须在列表显示锁定中");
+
+  // ── A-BUG-6：Ctrl+K 搜索在 beta/专题未加载时不匹配字面量 "null"，且预览 beta 时可搜 beta 闪回 ──
+  await tap(panel, "#btnSearch", 3);
+  await fill(panel, "#searchInput", "null", 3);
+  assert.match(panel.textOf("#searchResults"), /没有找到匹配的记忆/, "未加载的 null 字段绝不得被拼成字面量 null 命中搜索");
+  await tap(panel, '[data-dialog="search"] button', 3); // 关闭搜索弹窗
+
+  // 切换到预览 beta，触发 beta 闪回加载
+  await tap(panel, '[data-pick-persona="beta"]', 8);
+  await tap(panel, "#btnSearch", 3);
+  await fill(panel, "#searchInput", "贝塔专属", 3);
+  assert.match(panel.textOf("#searchResults"), /闪回卡片 · 贝塔专属闪回（beta）/, "预览 beta 时 Ctrl+K 应检索 beta 的闪回卡片并标注所属人设卡");
+  await tap(panel, '[data-dialog="search"] button', 3);
+
+  // ── A-BUG-7：预览 beta 时，整理建议 / 已归档 / 最近变更 / 召回诊断 4 页展示横幅并禁用写按钮 ──
+  await tap(panel, '[data-goto="curation"]', 4);
+  assert.ok(panel.find("#bannerCurationSessionScope"), "整理建议页跨卡预览必须展示作用域警示横幅");
+  assert.equal(panel.find("#btnRecheckSuggestions").getAttribute("disabled"), "true");
+  assert.equal(panel.find('[data-sg-confirm-move="sg1"]').getAttribute("disabled"), "true");
+
+  await tap(panel, '[data-goto="archived"]', 4);
+  assert.ok(panel.find("#bannerArchivedSessionScope"), "已归档页跨卡预览必须展示作用域警示横幅");
+  assert.equal(panel.find('[data-restore-topic="t-arch-ver"]').getAttribute("disabled"), "true");
+
+  await tap(panel, '[data-goto="history"]', 4);
+  assert.ok(panel.find("#bannerHistorySessionScope"), "最近变更页跨卡预览必须展示作用域警示横幅");
+  assert.equal(panel.find('[data-undo="tl1"]').getAttribute("disabled"), "true");
+
+  await tap(panel, '[data-goto="diag"]', 4);
+  assert.ok(panel.find("#bannerDiagSessionScope"), "召回诊断页跨卡预览必须展示作用域警示横幅");
+  assert.equal(panel.find('[data-add-trig="as1"]').getAttribute("disabled"), "true");
+  // 点击横幅「切回当前对话人设」按钮 -> 恢复 alpha，横幅消失且写按钮恢复可用
+  await tap(panel, '[data-switch-back-scope="1"]', 4);
+  assert.ok(!panel.find("#bannerDiagSessionScope"));
+  assert.notEqual(panel.find('[data-add-trig="as1"]').getAttribute("disabled"), "true");
+
+  // ── A-BUG-4（续）：对 beta 冲突执行 defer 与 accept-proposed，均必须传 scopeId="beta" 并解冻 beta ──
+  await tap(panel, '[data-goto="conflicts"]', 4);
+  await tap(panel, '[data-resolve-defer="1"]', 6);
+  assert.equal(resolvePayloads[0].scopeId, "beta", "deferConflict 必须携带冲突自身的 scopeId=beta");
+  await tap(panel, '[data-choose-plan="accept-proposed"]', 2);
+  await tap(panel, "#btnApplyConflict", 8);
+  assert.equal(resolvePayloads[1].scopeId, "beta", "applyConflict 必须携带冲突自身的 scopeId=beta");
+  await tap(panel, '[data-goto="persona"]', 4);
+  assert.ok(!panel.textOf('[data-pick-persona="beta"]').includes("锁定中"), "裁决完成后 beta 应立即解除锁定");
+
+  // ── A-BUG-8：归档/恢复专题强制要求 expectedVersion ─────────────────────────
+  await tap(panel, '[data-goto="topics"]', 6);
+  await tap(panel, '[data-pick-topic="t-nover"]', 6);
+  assert.equal(panel.find("#btnArchiveTopic").getAttribute("disabled"), "true", "加载失败且无版本的专题必须禁用归档按钮");
+
+  await tap(panel, '[data-goto="archived"]', 4);
+  previewPlanPayloads.length = 0;
+  await tap(panel, '[data-restore-topic="t-arch-nover"]', 6);
+  assert.equal(previewPlanPayloads.length, 0, "无版本的已归档专题禁止省略 expectedVersion 发起恢复请求");
+  assert.match(textOf(panel), /当前专题版本未就绪，请刷新后重试/);
+
+  await tap(panel, '[data-restore-topic="t-arch-ver"]', 6);
+  assert.equal(previewPlanPayloads.length, 1);
+  assert.equal(previewPlanPayloads[0].expectedVersion, "rev-arch-1", "目录提供版本时恢复专题必须携带 expectedVersion");
+
+  // ── A-BUG-9：v07AdoptRealReview 同步外部新增/删除专题、新增分组与版本失效 ──
+  // 先加载 t1 正文（v1）
+  await tap(panel, '[data-goto="topics"]', 4);
+  await tap(panel, '[data-pick-topic="t1"]', 6);
+  assert.match(textOf(panel), /body-v1/);
+  // 模拟外部变更，然后在整理建议页触发「重新检查」调用 v07AdoptRealReview
+  reviewRound = 1;
+  await tap(panel, '[data-goto="curation"]', 4);
+  await tap(panel, "#btnRecheckSuggestions", 8);
+  await tap(panel, '[data-goto="topics"]', 8);
+  const topicsTxt = textOf(panel);
+  assert.match(topicsTxt, /外部新分组/, "v07AdoptRealReview 应同步外部新增分组");
+  assert.match(topicsTxt, /外部新增专题/, "v07AdoptRealReview 应同步外部新增专题");
+  assert.ok(!topicsTxt.includes("将被外部删除专题"), "v07AdoptRealReview 应移除服务端已删除专题");
+  // 点选 t1 应重新从服务端拉取 v2 正文（说明 v1 旧正文已失效，未套新版本）
+  await tap(panel, '[data-pick-topic="t1"]', 6);
+  assert.match(textOf(panel), /body-v2/, "版本由 v1 变为 v2 后，t1 应重新拉取最新正文 body-v2");
+});
+
+test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态校验）", async (t) => {
+  const pathMod = await import("node:path");
+  const fsMod = await import("node:fs");
+  const osMod = await import("node:os");
+  const cpMod = await import("node:child_process");
+  const urlMod = await import("node:url");
+  const vmMod = await import("node:vm");
+
+  const panelPath = fileURLToPath(new URL("../../antigravity/panel.html", import.meta.url));
+  const html = readFileSync(panelPath, "utf8");
+
+  // 静态 CSP + 语法 + LF 检查
+  assert.equal(/\binnerHTML\b|\bouterHTML\b|\bdocument\.write\b/.test(html), false, "panel.html 禁止 innerHTML/outerHTML/document.write");
+  assert.equal(/\beval\s*\(|new\s+Function\s*\(/.test(html), false, "panel.html 禁止 eval/new Function");
+  assert.equal(/<(script|link)\b[^>]*\b(src|href)\s*=/i.test(html), false, "panel.html 禁止外部 script/link");
+  assert.equal(html.includes("\r"), false, "panel.html 必须保持 LF 换行");
+  const m = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m, "panel.html 必须包含内联脚本");
+  new vmMod.Script(m[1], { filename: "panel.html" });
+
+  // 关键实现结构静态校验
+  assert.match(html, /载入最新正文重新合并/);
+  assert.match(html, /sparksError/);
+  assert.match(html, /sharingError/);
+  assert.match(html, /settingsFormDirty/);
+  assert.match(html, /newPersonaDraftsByLib/);
+  assert.match(html, /newWsDraftByLib/);
+
+  const chrome = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+  if (!fsMod.existsSync(chrome)) {
+    t.skip("未检测到本机 Chrome，跳过 panel.html 浏览器端回归");
+    return;
+  }
+
+  const base = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "shiori07-trackd-ag-"));
+  t.after(() => { try { fsMod.rmSync(base, { recursive: true, force: true }); } catch {} });
+
+  function makeSnap(libId, opts = {}) {
+    return {
+      ok: true, host: "antigravity", needsInit: false, upgradeRequired: false, libraryKind: "v07",
+      dataRoot: "D:/libs/" + libId, libraryId: libId, scopeId: "alpha",
+      settings: { dataRoot: "D:/libs/" + libId, writeMode: "controlled", toolMode: "standard", l2Enabled: true, defaultPersona: "alpha" },
+      personas: opts.personas || [{ id: "alpha", content: "persona-" + libId, revision: "rev-p-" + libId, frozen: false }],
+      core: { scopeId: "alpha", content: "core-" + libId, revision: "rev-c-" + libId },
+      groups: [], topics: [],
+      sparks: opts.sparks !== undefined ? opts.sparks : [
+        { id: "sp1", title: "闪回一", content: "c1", triggers: ["a"], entities: ["e1"], vitality: "evergreen", revision: 3, links: [{ target: "sp2", rel: "手动关联" }] },
+        { id: "sp2", title: "闪回二", content: "c2", triggers: ["b"], entities: ["e1"], vitality: "ephemeral", revision: 2, links: [] },
+      ],
+      ...(opts.sparksError ? { sparksError: opts.sparksError } : {}),
+      conflicts: opts.conflicts || [{
+        candidateId: "cf1", scopeId: "alpha", kind: "core", targetId: "core", targetLabel: "核心记忆",
+        status: "pending", current: opts.cfCur || "cur-v1", proposed: "prop-v1",
+        currentRevision: opts.cfRev || "rev-cf-1", canRejectBoth: true, rejectBothResult: "base",
+      }],
+      sharing: opts.sharing || { globalDefault: "alpha", personas: [{ personaId: "alpha", name: "alpha", antigravity: true, dsh: true }], workspaceDefaults: [] },
+      ...(opts.sharingError ? { sharingError: opts.sharingError } : {}),
+      timeline: [],
+      diagnostics: { days: 7, totalRounds: 0, deliveredRounds: 0, neverDelivered: [], lowUse: [], recentRounds: [] },
+    };
+  }
+
+  const snaps = [
+    makeSnap("lib-A", { cfCur: "cur-v1", cfRev: "rev-cf-1" }), // 1: 初始 lib-A
+    makeSnap("lib-A", { cfCur: "cur-v2-drifted", cfRev: "rev-cf-2" }), // 2: 同库刷新 + 冲突版本漂移（AG-Bug-1 & AG-Bug-9）
+    makeSnap("lib-B"), // 3: 切到 lib-B（AG-Bug-10）
+    makeSnap("lib-A", { cfCur: "cur-v2-drifted", cfRev: "rev-cf-2" }), // 4: 切回 lib-A 恢复草稿（AG-Bug-10）
+    makeSnap("lib-ERR", {
+      personas: [{ id: "alpha", content: null, revision: null, frozen: false, loadState: "error", error: "persona-corrupt" }],
+      sparks: [], sparksError: "sparks-corrupt",
+      sharing: { corrupt: true, error: "sharing-corrupt", globalDefault: "", personas: [], workspaceDefaults: [] },
+      sharingError: "sharing-corrupt",
+    }), // 5: 损坏错误态（AG-Bug-4）
+  ];
+
+  const pageFile = pathMod.join(base, "trackd-ag.html");
+  function host(snapsArg, panelHtml) {
+    const frame = document.querySelector("iframe");
+    const out = document.querySelector("pre");
+    const log = [];
+    const rpcCalls = [];
+    function record(ev) { log.push(ev); out.textContent = JSON.stringify({ log, rpcCalls }); }
+    let snapIdx = 0;
+    let phase = 0;
+    window.addEventListener("message", (ev) => {
+      const { id, method, params } = ev.data || {};
+      if (!id) return;
+      if (method === "ui/initialize") {
+        frame.contentWindow.postMessage({ jsonrpc: "2.0", id, result: {} }, "*");
+        return;
+      }
+      if (method === "tools/call") {
+        const q = params.arguments;
+        rpcCalls.push(q);
+        let respSnap = snapsArg[Math.min(Math.max(0, snapIdx - 1), snapsArg.length - 1)];
+        if (q.action === "getSnapshot") {
+          respSnap = snapsArg[Math.min(snapIdx, snapsArg.length - 1)];
+          snapIdx += 1;
+        }
+        frame.contentWindow.postMessage({ jsonrpc: "2.0", id, result: { structuredContent: q.action === "getSnapshot" ? respSnap : { ok: true, snapshot: respSnap } } }, "*");
+        phase += 1;
+        const curPhase = phase;
+        setTimeout(() => {
+          try {
+            const doc = frame.contentDocument;
+            const btn = (s) => {
+              const all = [...doc.querySelectorAll("button")];
+              return all.find((x) => x.textContent.trim() === s) || all.find((x) => x.textContent.trim().startsWith(s));
+            };
+            const setVal = (el, val) => { el.value = val; el.dispatchEvent(new frame.contentWindow.Event("input")); };
+            if (curPhase === 1) {
+              // Phase 1 (after initial getSnapshot): AG-Bug-6 断开连线携带 expectedRevision
+              btn("闪回图谱").click();
+              btn("断开连线").click();
+            } else if (curPhase === 2) {
+              // Phase 2 (after unlinkSpark finishes and busy=false): 填各类草稿后触发同库刷新
+              btn("核心记忆").click();
+              setVal(doc.querySelector("textarea.si-editor"), "core-draft-A");
+              btn("人设卡").click();
+              btn("新建人设卡").click();
+              setVal(doc.querySelector('input[placeholder="请输入新的人设卡名称"]'), "new-p-A");
+              btn("共享与授权").click();
+              setVal(doc.querySelector('input[placeholder^="输入工作区绝对路径"]'), "D:/ws-A");
+              btn("设置").click();
+              setVal(doc.querySelector("input.mono"), "D:/custom-unsaved-root");
+              btn("冲突处理").click();
+              btn("自己合并修改").click();
+              setVal(doc.querySelector("textarea.si-diff-textarea"), "my-manual-draft-v1");
+              doc.querySelector('button[title="刷新数据"]').click();
+            } else if (curPhase === 3) {
+              // Phase 3 (after same-lib refresh -> drifted conflict rev-cf-2): 验证 AG-Bug-1 & AG-Bug-9
+              const confirmBtn = btn("确认裁决");
+              const reloadBtn = btn("载入最新正文重新合并");
+              record({ step: 2, confirmDisabled: Boolean(confirmBtn && confirmBtn.disabled), hasReloadBtn: Boolean(reloadBtn) });
+              btn("设置").click();
+              record({ step: "2-settings", dataRootVal: doc.querySelector("input.mono").value });
+              doc.querySelector('button[title="刷新数据"]').click();
+            } else if (curPhase === 4) {
+              // Phase 4 (switched to lib-B): 验证隔离
+              btn("核心记忆").click();
+              const coreB = doc.querySelector("textarea.si-editor").value;
+              btn("共享与授权").click();
+              const wsB = doc.querySelector('input[placeholder^="输入工作区绝对路径"]').value;
+              record({ step: 3, coreB, wsB });
+              doc.querySelector('button[title="刷新数据"]').click();
+            } else if (curPhase === 5) {
+              // Phase 5 (switched back to lib-A): 验证 AG-Bug-10 草稿恢复
+              btn("核心记忆").click();
+              const coreA = doc.querySelector("textarea.si-editor").value;
+              btn("人设卡").click();
+              btn("新建人设卡").click();
+              const newPA = doc.querySelector('input[placeholder="请输入新的人设卡名称"]').value;
+              btn("共享与授权").click();
+              const wsA = doc.querySelector('input[placeholder^="输入工作区绝对路径"]').value;
+              record({ step: 4, coreA, newPA, wsA });
+              doc.querySelector('button[title="刷新数据"]').click();
+            } else if (curPhase === 6) {
+              // Phase 6 (lib-ERR): 验证 AG-Bug-4
+              btn("人设卡").click();
+              const personaErrText = doc.body.textContent;
+              const personaEditorVal = doc.querySelector("textarea.si-editor").value;
+              const personaSaveDisabled = btn("保存修改").disabled;
+              btn("闪回图谱").click();
+              const sparksErrText = doc.body.textContent;
+              const newSparkDisabled = btn("新建闪回").disabled;
+              btn("共享与授权").click();
+              const sharingErrText = doc.body.textContent;
+              const addWsDisabled = btn("添加映射").disabled;
+              record({
+                step: 5,
+                hasPersonaErr: personaErrText.includes("persona-corrupt"),
+                personaEditorVal,
+                personaSaveDisabled,
+                hasSparksErr: sparksErrText.includes("sparks-corrupt"),
+                newSparkDisabled,
+                hasSharingErr: sharingErrText.includes("sharing-corrupt"),
+                addWsDisabled,
+              });
+            }
+          } catch (e) {
+            record({ err: e.message });
+          }
+        }, 120);
+      }
+    });
+    frame.srcdoc = panelHtml;
+  }
+
+  fsMod.writeFileSync(
+    pageFile,
+    `<!doctype html><meta charset="utf-8"><pre></pre><iframe width="1280" height="900"></iframe><script>(${host.toString()})(${JSON.stringify(snaps)},decodeURIComponent(escape(atob("${Buffer.from(html).toString("base64")}"))))</script>`,
+    "utf8",
+  );
+  const dom = cpMod.execFileSync(chrome, [
+    "--headless", "--no-first-run", "--no-default-browser-check",
+    "--disable-background-networking", "--disable-sync", "--disable-extensions",
+    "--disable-component-update",
+    `--user-data-dir=${pathMod.join(base, "prof")}`,
+    "--virtual-time-budget=6000",
+    "--dump-dom",
+    urlMod.pathToFileURL(pageFile).href,
+  ], { encoding: "utf8", windowsHide: true, timeout: 25000, maxBuffer: 4000000, stdio: ["ignore", "pipe", "ignore"] });
+
+  const parsed = JSON.parse(dom.match(/<pre>(.*?)<\/pre>/s)[1]);
+  assert.ok(!parsed.log.some((x) => x.err), JSON.stringify(parsed));
+
+  // AG-Bug-6
+  const unlinkCall = parsed.rpcCalls.find((c) => c.action === "unlinkSpark");
+  assert.ok(unlinkCall, "应调用 unlinkSpark");
+  assert.equal(unlinkCall.payload?.expectedRevision, 3, "AG-Bug-6：unlinkSpark 必须携带源卡片 expectedRevision=3");
+
+  // AG-Bug-1
+  const s2 = parsed.log.find((x) => x.step === 2);
+  assert.ok(s2 && s2.confirmDisabled === true && s2.hasReloadBtn === true, "AG-Bug-1：冲突修订漂移后必须禁用确认裁决并展示载入最新正文按钮");
+
+  // AG-Bug-9
+  const s2Set = parsed.log.find((x) => x.step === "2-settings");
+  assert.equal(s2Set?.dataRootVal, "D:/custom-unsaved-root", "AG-Bug-9：同库刷新必须保留设置表单未保存修改");
+
+  // AG-Bug-10
+  const s3 = parsed.log.find((x) => x.step === 3);
+  assert.equal(s3?.coreB, "core-lib-B");
+  assert.equal(s3?.wsB, "");
+  const s4 = parsed.log.find((x) => x.step === 4);
+  assert.equal(s4?.coreA, "core-draft-A", "AG-Bug-10：切回 lib-A 后必须恢复核心草稿");
+  assert.equal(s4?.newPA, "new-p-A", "AG-Bug-10：切回 lib-A 后必须恢复新建人设草稿");
+  assert.equal(s4?.wsA, "D:/ws-A", "AG-Bug-10：切回 lib-A 后必须恢复工作区映射草稿");
+
+  // AG-Bug-4
+  const s5 = parsed.log.find((x) => x.step === 5);
+  assert.ok(s5?.hasPersonaErr && s5.personaSaveDisabled && s5.personaEditorVal === "", "AG-Bug-4：损坏人设必须显错、禁写且不显示字面量 null");
+  assert.ok(s5?.hasSparksErr && s5.newSparkDisabled, "AG-Bug-4：损坏闪回必须显错并禁用新建");
+  assert.ok(s5?.hasSharingErr && s5.addWsDisabled, "AG-Bug-4：损坏共享配置必须显错并禁用写入");
+});

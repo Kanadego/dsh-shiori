@@ -10458,7 +10458,7 @@ window.__ModuleLoader__.load({
         ui: {
           theme: v07ThemeInitial(), page: v07PageOf(p && p.activeTab), compactNav: false,
           workspace: (p && p.workspaceId) || "all", sessionId: (p && p.sessionId) || "",
-          previewPersona: (p && p.scope) || "global",
+          previewPersona: (p && p.scope) || "global", previewCardSeq: 0,
           coreTab: "edit", archivedTab: "topics", archivedTopicPage: 1, archivedSparkPage: 1, expandedArchivedTopicId: null, expandedArchivedSparkId: null,
           historyTab: "all", historyPage: 1, diagTab: "never", diagNeverPage: 1, diagLowPage: 1, diagRoundsPage: 1,
           sharingPage: 1, settingsTab: "general",
@@ -10466,8 +10466,7 @@ window.__ModuleLoader__.load({
           graphActiveCluster: null, graphZoom: 1, selectedSparkId: "", linkPickMode: false, linkSourceId: null, linkPickedTargetId: null, linkRelDraft: "", lastLinkUndo: null,
           selectedConflictId: "", conflictPreviewChoice: "keep-current", simulateStaleRace: false, staleBannerText: "",
           curationFilter: "全部",
-          personaDraftId: null, personaDraft: undefined, personaDraftSeq: 0,
-          coreDraftPersonaId: null, coreDraft: undefined, coreDraftSeq: 0,
+          personaDrafts: {}, coreDrafts: {}, draftSeq: 0,
           searchQuery: ""
         }
       };
@@ -10480,6 +10479,79 @@ window.__ModuleLoader__.load({
       var markerIdx = txt.indexOf("## 主题记忆索引");
       if (markerIdx < 0) markerIdx = txt.indexOf("## Topic memory index");
       return markerIdx >= 0 ? txt.slice(0, markerIdx).trimEnd() : txt;
+    }
+
+    function v07CoreIndexOf(l1) {
+      if (!l1 || typeof l1 !== "object") return "当前人设卡暂未生成常驻专题目录。";
+      if (typeof l1.indexPreview === "string" && l1.indexPreview.trim().length > 0) {
+        return l1.indexPreview.trim();
+      }
+      var txt = typeof l1.text === "string" ? l1.text : "";
+      var markerIdx = txt.indexOf("## 主题记忆索引");
+      if (markerIdx < 0) markerIdx = txt.indexOf("## Topic memory index");
+      if (markerIdx < 0) return "当前人设卡暂未生成常驻专题目录。";
+      var slice = txt.slice(markerIdx).trim();
+      return slice.length > 0 ? slice : "当前人设卡暂未生成常驻专题目录。";
+    }
+
+    function v07BuildGraphView(gFull, gLevel, clusterDetails) {
+      var rawClusters = Array.isArray(gLevel && gLevel.clusters) ? gLevel.clusters : [];
+      var membership = {};
+      (Array.isArray(clusterDetails) ? clusterDetails : []).forEach(function (detail) {
+        if (detail && Array.isArray(detail.nodes)) {
+          detail.nodes.forEach(function (n) {
+            membership[String(n.id)] = String((detail.cluster && (detail.cluster.key || detail.cluster.id)) || "");
+          });
+        }
+      });
+      var sparkClusters = rawClusters.map(function (c, i) {
+        return {
+          id: String(c.key || c.id || ("c" + i)),
+          name: c.label || c.name || "主题簇",
+          count: c.count,
+          color: i === 0 ? "#c11b28" : i === 1 ? "#08755b" : "#6d4bd1",
+          soft: i === 0 ? "#f5d9dc" : i === 1 ? "#d7efe8" : "#e7ddf8",
+          x: 140 + (i % 3) * 210,
+          y: 120 + Math.floor(i / 3) * 140
+        };
+      });
+      if (!sparkClusters.length) {
+        sparkClusters = [{ id: "all", name: "全部闪回", color: "#c11b28", soft: "#f5d9dc", x: 170, y: 150 }];
+      }
+      var rawNodes = Array.isArray(gFull && gFull.nodes) ? gFull.nodes : [];
+      var rawEdges = Array.isArray(gFull && gFull.edges) ? gFull.edges : [];
+      var perCluster = {};
+      var sparks = rawNodes.map(function (n) {
+        var cid = membership[String(n.id)] || sparkClusters[0].id;
+        perCluster[cid] = (perCluster[cid] || 0) + 1;
+        var idx = perCluster[cid] - 1;
+        var hasContent = typeof n.content === "string";
+        return {
+          id: String(n.id),
+          cluster: cid,
+          title: n.title || "闪回卡片",
+          vitality: n.vitality || "ephemeral",
+          x: 120 + (idx % 4) * 140,
+          y: 100 + Math.floor(idx / 4) * 130,
+          triggers: Array.isArray(n.triggers) ? n.triggers.slice() : [],
+          summary: typeof n.summary === "string" ? n.summary : "",
+          content: hasContent ? n.content : null,
+          _detailState: hasContent ? "loaded" : "unloaded",
+          _detailError: "",
+          _detailLoaded: hasContent,
+          revision: n.revision,
+          manualLinks: [],
+          autoLinks: []
+        };
+      });
+      rawEdges.forEach(function (e) {
+        var src = sparks.find(function (x) { return x.id === String(e.source); });
+        if (!src) return;
+        var isAuto = typeof e.rel === "string" && e.rel.indexOf("auto:") === 0;
+        if (isAuto) src.autoLinks.push(String(e.target));
+        else src.manualLinks.push({ target: String(e.target), rel: e.rel || "related" });
+      });
+      return { sparkClusters: sparkClusters, sparks: sparks };
     }
 
     function v07MapNeverDeliveredItem(x, sparks) {
@@ -10549,12 +10621,19 @@ window.__ModuleLoader__.load({
         sharedToAg: !!shared, frozen: !!item.frozen, frozenConflictId: item.frozenConflictId || null,
         body: typeof item.body === "string" ? item.body : (loadState === "loaded" ? "" : null),
         coreBody: typeof item.coreBody === "string" ? item.coreBody : (loadState === "loaded" ? "" : null),
+        coreIndexText: typeof item.coreIndexText === "string" ? item.coreIndexText : (loadState === "loaded" ? "" : null),
         revision: item.revision !== undefined ? item.revision : null,
         coreRevision: item.coreRevision !== undefined ? item.coreRevision : null,
         cardRef: typeof item.cardRef === "string" && item.cardRef.length > 0 ? item.cardRef : null,
         _loaded: loadState === "loaded",
         _loadState: loadState,
         _loadError: typeof item._loadError === "string" ? item._loadError : "",
+        _loadReqSeq: Number(item._loadReqSeq) || 0,
+        sparks: Array.isArray(item.sparks) ? item.sparks : [],
+        sparkClusters: Array.isArray(item.sparkClusters) ? item.sparkClusters : [],
+        _sparksState: typeof item._sparksState === "string" && ["unloaded", "loading", "loaded", "error"].indexOf(item._sparksState) >= 0 ? item._sparksState : "unloaded",
+        _sparksError: typeof item._sparksError === "string" ? item._sparksError : "",
+        _sparksReqSeq: Number(item._sparksReqSeq) || 0,
         grants: grants
       };
     }
@@ -10613,16 +10692,27 @@ window.__ModuleLoader__.load({
       if (ctx.scope && !S.ui.previewPersona) S.ui.previewPersona = S.scope;
     }
 
-    function v07NormConflict(raw) {
+    function v07NormConflict(raw, fallbackScopeId) {
       var c = raw && typeof raw === "object" ? raw : {};
       var cid = String(c.candidateId || c.id || c.conflictId || "");
+      var resolvedScope = typeof c.scopeId === "string" && c.scopeId.length > 0
+        ? c.scopeId
+        : (typeof fallbackScopeId === "string" && fallbackScopeId.length > 0 ? fallbackScopeId : "");
       var srcA = c.sourceA && typeof c.sourceA === "object" ? (c.sourceA.label || "DSH 端") : (c.sourceA || c.host || "DSH 端");
       var srcB = c.sourceB && typeof c.sourceB === "object" ? (c.sourceB.label || "Antigravity 端") : (c.sourceB || c.otherSource || "Antigravity 端");
       var curRev = typeof c.currentRev === "string" && c.currentRev.length > 0 ? c.currentRev
         : (typeof c.currentRevision === "string" && c.currentRevision.length > 0 ? c.currentRevision : null);
+      var rawLabel = c.targetLabel || c.label || "";
+      var targetLabel = rawLabel;
+      if (!targetLabel || targetLabel === "persona") {
+        targetLabel = resolvedScope ? (resolvedScope + " 人设卡") : "人设卡";
+      } else if (targetLabel === "core") {
+        targetLabel = resolvedScope ? (resolvedScope + " 核心记忆") : "核心记忆";
+      }
       return {
-        id: cid, candidateId: cid, kind: c.kind || c.type || "persona", targetId: c.targetId || c.target || c.cardRef || "amber",
-        targetLabel: c.targetLabel || c.label || "人设卡", status: c.status || "pending", frozen: c.frozen !== false,
+        id: cid, candidateId: cid, scopeId: resolvedScope,
+        kind: c.kind || c.type || "persona", targetId: c.targetId || c.target || c.cardRef || (resolvedScope || "amber"),
+        targetLabel: targetLabel, status: c.status || "pending", frozen: c.frozen !== false,
         sourceA: srcA, sourceB: srcB,
         currentRev: curRev,
         summary: c.summary || "两端同时修改了同一块内容，请确认要保留的版本。",
@@ -10634,6 +10724,42 @@ window.__ModuleLoader__.load({
         highlightCurrent: c.highlightCurrent || "", highlightUnrelated: c.highlightUnrelated || "", highlightProposed: c.highlightProposed || "",
         resolutionLabel: c.resolutionLabel || ""
       };
+    }
+
+    function v07ConflictPersonaId(S, cf) {
+      if (!cf) return null;
+      var personas = Array.isArray(S && S.personas) ? S.personas : [];
+      if (cf.targetId && personas.some(function (x) { return x.id === cf.targetId; })) return cf.targetId;
+      if (cf.scopeId && personas.some(function (x) { return x.id === cf.scopeId; })) return cf.scopeId;
+      return null;
+    }
+
+    function v07SyncPersonaFrozenFlags(S, onlyScope) {
+      var personas = Array.isArray(S && S.personas) ? S.personas : [];
+      var loadedScopes = S && S._conflictScopesLoaded ? S._conflictScopesLoaded : {};
+      var frozenSet = {};
+      (Array.isArray(S && S.conflicts) ? S.conflicts : []).forEach(function (cf) {
+        if (cf.kind === "persona" && cf.status !== "resolved") {
+          var pid = v07ConflictPersonaId(S, cf);
+          if (pid) frozenSet[pid] = true;
+        }
+      });
+      personas.forEach(function (ps) {
+        if (onlyScope) {
+          if (ps.id === onlyScope || frozenSet[ps.id]) ps.frozen = !!frozenSet[ps.id];
+        } else if (loadedScopes[ps.id] || frozenSet[ps.id]) {
+          ps.frozen = !!frozenSet[ps.id];
+        }
+      });
+    }
+
+    function v07IsReadonlyDiag(rawStatus) {
+      if (!rawStatus || typeof rawStatus !== "object") return false;
+      if (rawStatus.readOnly === true) return true;
+      var ro = rawStatus.diagnostics && rawStatus.diagnostics.readonly;
+      if (ro === true) return true;
+      if (ro && typeof ro === "object" && (ro.readonly === true || ro.writable === false)) return true;
+      return false;
     }
 
     function v07NormSuggestion(raw) {
@@ -10648,10 +10774,30 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function v07AdoptConflicts(S, raw) {
+    function v07AdoptConflicts(S, raw, opts) {
       var value = v07Unwrap(raw);
       var list = Array.isArray(value) ? value : (value && Array.isArray(value.conflicts) ? value.conflicts : null);
-      if (list) S.conflicts = list.map(v07NormConflict);
+      if (!list) return;
+      var mergeScope = opts && typeof opts.mergeScope === "string" && opts.mergeScope.length > 0 ? opts.mergeScope : "";
+      var resolvedScope = mergeScope || (value && typeof value.scopeId === "string" && value.scopeId.length > 0 ? value.scopeId : "");
+      var normalized = list.map(function (item) { return v07NormConflict(item, resolvedScope); });
+      if (!S._conflictScopesLoaded) S._conflictScopesLoaded = {};
+      if (resolvedScope) S._conflictScopesLoaded[resolvedScope] = true;
+      if (mergeScope) {
+        var incomingIds = {};
+        normalized.forEach(function (it) { if (it.id) incomingIds[it.id] = true; });
+        var kept = (Array.isArray(S.conflicts) ? S.conflicts : []).filter(function (existing) {
+          var exScope = existing.scopeId || S.scope || "";
+          if (exScope === mergeScope) return false;
+          if (existing.id && incomingIds[existing.id]) return false;
+          return true;
+        });
+        S.conflicts = kept.concat(normalized);
+        v07SyncPersonaFrozenFlags(S, mergeScope);
+      } else {
+        S.conflicts = normalized;
+        v07SyncPersonaFrozenFlags(S, resolvedScope || "");
+      }
     }
 
     function v07AdoptSharing(S, raw) {
@@ -10733,36 +10879,78 @@ window.__ModuleLoader__.load({
       if (opts && Array.isArray(opts.skipInvalidateKeys)) {
         opts.skipInvalidateKeys.forEach(function (k) { skipSet[String(k)] = true; });
       }
+      if (Array.isArray(dir.groups)) {
+        Ss.topicGroups = dir.groups.map(function (g) {
+          return {
+            id: String((g && (g.key || g.id)) || ""),
+            name: (g && (g.title || g.name)) || "分组",
+            summary: (g && g.summary) || "",
+            order: g ? g.order : undefined
+          };
+        }).filter(function (g) { return g.id.length > 0; });
+      }
       if (Array.isArray(dir.topics)) {
+        var seenTopicKeys = {};
         dir.topics.forEach(function (dt) {
           var key = String((dt && (dt.key || dt.id)) || "");
           if (!key) return;
+          seenTopicKeys[key] = true;
+          var nextUpdated = typeof dt.updated === "string" ? dt.updated : (typeof dt.updatedAt === "string" ? dt.updatedAt : "");
+          var nextVersion = dt.version === undefined ? undefined : dt.version;
+          var hasGroupField = Array.isArray(dt.group) || typeof dt.group === "string" || dt.group === null;
+          var nextRawGroup = Array.isArray(dt.group) ? dt.group.slice() : (typeof dt.group === "string" && dt.group ? [dt.group] : (dt.group === null ? [] : null));
+          var nextGroup = nextRawGroup !== null ? (nextRawGroup[0] || null) : undefined;
           var existing = Ss.topics.find(function (x) { return x.id === key; });
           if (existing) {
-            var nextUpdated = typeof dt.updated === "string" ? dt.updated : (typeof dt.updatedAt === "string" ? dt.updatedAt : "");
             var metaChanged = false;
             if (nextUpdated && existing.updated && existing.updated !== "刚刚" && existing.updated !== nextUpdated) metaChanged = true;
             if (typeof dt.title === "string" && dt.title !== existing.title) metaChanged = true;
             if (typeof dt.summary === "string" && dt.summary !== existing.summary) metaChanged = true;
             if ((dt.visibility === "public" || dt.visibility === "private") && dt.visibility !== existing.visibility) metaChanged = true;
             if (typeof dt.archived === "boolean" && dt.archived !== !!existing.archived) metaChanged = true;
+            if (hasGroupField && nextGroup !== existing.group) metaChanged = true;
+            if (Array.isArray(nextRawGroup) && Array.isArray(existing._rawGroup) && nextRawGroup.join("\n") !== existing._rawGroup.join("\n")) metaChanged = true;
+            var versionChanged = nextVersion !== undefined && nextVersion !== null && existing._version !== undefined && existing._version !== null && nextVersion !== existing._version;
             if (dt.visibility === "public" || dt.visibility === "private") existing.visibility = dt.visibility;
             if (typeof dt.title === "string") existing.title = dt.title;
             if (typeof dt.summary === "string") existing.summary = dt.summary;
             if (nextUpdated) existing.updated = nextUpdated;
             if (typeof dt.archived === "boolean") existing.archived = dt.archived;
-            if (Array.isArray(dt.group)) {
-              existing.group = dt.group[0] || null;
-              existing._rawGroup = dt.group.slice();
+            if (hasGroupField) {
+              existing.group = nextGroup;
+              existing._rawGroup = nextRawGroup.slice();
             }
-            if (metaChanged && !skipSet[key] && editingTopicId !== key && existing._detailState === "loaded") {
-              existing._detailState = "unloaded";
-              existing._detailLoaded = false;
-              existing.body = null;
-              existing._version = null;
+            if ((metaChanged || versionChanged) && !skipSet[key] && editingTopicId !== key) {
+              if (existing._detailState === "loaded") {
+                existing._detailState = "unloaded";
+                existing._detailLoaded = false;
+                existing.body = null;
+              }
+              existing._version = nextVersion !== undefined ? nextVersion : null;
+            } else if (existing._detailState !== "loaded" && nextVersion !== undefined && !skipSet[key] && editingTopicId !== key) {
+              existing._version = nextVersion;
             }
+          } else {
+            var rawBody = typeof dt.content === "string" ? dt.content : (typeof dt.body === "string" ? dt.body : null);
+            var added = v07NormalizeTopic({
+              id: key,
+              title: dt.title,
+              summary: dt.summary,
+              body: rawBody,
+              _detailState: rawBody !== null ? "loaded" : "unloaded",
+              _detailError: "",
+              archived: !!dt.archived,
+              updated: nextUpdated,
+              group: nextGroup !== undefined ? nextGroup : null,
+              visibility: dt.visibility === "public" ? "public" : "private",
+              chars: dt.chars
+            });
+            added._version = nextVersion === undefined ? null : nextVersion;
+            added._rawGroup = nextRawGroup !== null ? nextRawGroup.slice() : [];
+            Ss.topics.push(added);
           }
         });
+        Ss.topics = Ss.topics.filter(function (x) { return !!seenTopicKeys[x.id]; });
       }
       var review = dir.review && typeof dir.review === "object" ? dir.review : {};
       Ss._reviewSignature = review.signature || "";
@@ -10897,9 +11085,17 @@ window.__ModuleLoader__.load({
         S.rawStatus = status || {};
         S.scope = S.rawStatus.scope || (p && p.scope) || "global";
         S.hostMode = p.hostMode && V07_HOSTS[p.hostMode] ? p.hostMode : "dsh";
-        S.trustedAdmin = !(S.rawStatus.readOnly === true || (S.rawStatus.diagnostics && S.rawStatus.diagnostics.readonly === true) || p.readOnly === true);
+        S.trustedAdmin = !(v07IsReadonlyDiag(S.rawStatus) || p.readOnly === true);
         var cfgSnap = readConfig();
         if (cfgSnap) applyConfigToModel(S, cfgSnap);
+        var diagCards = S.rawStatus.diagnostics && Array.isArray(S.rawStatus.diagnostics.cards) ? S.rawStatus.diagnostics.cards : [];
+        var preKnownOtherScopes = [];
+        (Array.isArray(S.rawStatus.personas) ? S.rawStatus.personas : []).forEach(function (n) {
+          if (typeof n === "string" && n && n !== S.scope && preKnownOtherScopes.indexOf(n) < 0) preKnownOtherScopes.push(n);
+        });
+        diagCards.forEach(function (c) {
+          if (c && typeof c.name === "string" && c.name && c.name !== S.scope && preKnownOtherScopes.indexOf(c.name) < 0) preKnownOtherScopes.push(c.name);
+        });
         var viewR = await rpc("getMemoryView", { includeDirectory: true, review: "all", archivedSparks: true });
         var results = await Promise.all([
           callV07("getPanelContext", { entry: "dsh-admin" }),
@@ -10909,7 +11105,10 @@ window.__ModuleLoader__.load({
           rpc("getTimeline", { offset: 0, limit: 100 }).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }),
           rpc("getAutoStatus", {}).then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }),
           callV07("getSharingOverview", {}),
-          callV07("getRecallDiagnostics", { days: 7 })
+          callV07("getRecallDiagnostics", { days: 7 }),
+          Promise.all(preKnownOtherScopes.map(function (scName) {
+            return callV07("listConflicts", { scopeId: scName, includeResolved: false }).then(function (r) { return { scopeId: scName, res: r }; });
+          }))
         ]);
         var view = v07Unwrap(viewR) || {};
         var statusCaps = S.rawStatus.capabilities || {};
@@ -10919,7 +11118,6 @@ window.__ModuleLoader__.load({
           partitionWrite: statusCaps.partitionWrite === true || (statusCaps.partitionWrite === undefined && statusCaps.organize !== false)
         };
         var cardRefMap = {};
-        var diagCards = S.rawStatus.diagnostics && Array.isArray(S.rawStatus.diagnostics.cards) ? S.rawStatus.diagnostics.cards : [];
         diagCards.forEach(function (c) {
           if (c && typeof c.name === "string" && typeof c.ref === "string" && c.ref.length > 0) cardRefMap[c.name] = c.ref;
         });
@@ -10934,12 +11132,15 @@ window.__ModuleLoader__.load({
             id: n, name: n,
             body: cur && view.l0 ? String(view.l0.text || "") : null,
             coreBody: cur && view.l1 ? v07CoreBodyOf(view.l1) : null,
+            coreIndexText: cur && view.l1 ? v07CoreIndexOf(view.l1) : null,
             revision: cur && view.l0 && view.l0.revision !== undefined ? view.l0.revision : null,
             coreRevision: cur && view.l1 && view.l1.revision !== undefined ? view.l1.revision : null,
             cardRef: cardRefMap[n] || null,
             _loaded: cur,
             _loadState: cur ? "loaded" : "unloaded",
             _loadError: "",
+            _sparksState: cur ? "loaded" : "unloaded",
+            _sparksError: "",
             grants: []
           });
         });
@@ -10950,8 +11151,17 @@ window.__ModuleLoader__.load({
         S.ui.sessionId = (S.sessions.find(function (s) { return s.id === sid; }) || S.sessions[0]).id;
         S.sessions.forEach(function (s) { if (s.id === sid) s.boundPersona = S.scope; });
         S.workspaces = [];
-        var knownWs = Array.isArray(p.workspaces) ? p.workspaces : [];
+        var knownWs = Array.isArray(p.workspaces) && p.workspaces.length
+          ? p.workspaces
+          : (Array.isArray(p.workspaceOptions) && p.workspaceOptions.length ? p.workspaceOptions : []);
+        if (!knownWs.length && dsh && typeof dsh.listWorkspaces === "function") {
+          try {
+            var listedWs = dsh.listWorkspaces();
+            if (Array.isArray(listedWs) && listedWs.length) knownWs = listedWs;
+          } catch (wsErr) { /* ignore */ }
+        }
         knownWs.forEach(function (w) {
+          if (!w || typeof w !== "object") return;
           var path = String(w.path || w.workspace || w.workspaceId || "");
           if (!path) return;
           S.workspaces.push({ path: path, label: w.label || w.title || w.name || path, defaultPersona: w.persona || S.scope, agDefaultPersona: w.persona || S.scope });
@@ -10963,7 +11173,7 @@ window.__ModuleLoader__.load({
             if (ws) ws.defaultPersona = row.persona || S.scope;
           });
         }
-        S.ui.workspace = (S.workspaces.find(function (w) { return w.path === (p && p.workspaceTargetPath); }) || S.workspaces[0]).path;
+        S.ui.workspace = (S.workspaces.find(function (w) { return w.path === (p && p.workspaceTargetPath) || w.path === S.ui.workspace; }) || S.workspaces[0]).path;
         S.ui.previewPersona = S.scope;
         S.previewPersona = S.scope;
         var dir = view.directory && typeof view.directory === "object" ? view.directory : {};
@@ -11010,36 +11220,16 @@ window.__ModuleLoader__.load({
         var gLevel = results[3].ok ? v07Unwrap(results[3].value) || {} : {};
         var rawClusters = Array.isArray(gLevel.clusters) ? gLevel.clusters : [];
         var clusterDetails = await Promise.all(rawClusters.map(function (c) { return rpc("getGraph", { level: 2, cluster: c.key || c.id }).then(v07Unwrap, function () { return null; }); }));
-        var membership = {};
-        clusterDetails.forEach(function (detail) { if (detail && Array.isArray(detail.nodes)) detail.nodes.forEach(function (n) { membership[String(n.id)] = String((detail.cluster && (detail.cluster.key || detail.cluster.id)) || ""); }); });
-        S.sparkClusters = rawClusters.map(function (c, i) { return { id: String(c.key || c.id || ("c" + i)), name: c.label || c.name || "主题簇", count: c.count, color: i === 0 ? "#c11b28" : i === 1 ? "#08755b" : "#6d4bd1", soft: i === 0 ? "#f5d9dc" : i === 1 ? "#d7efe8" : "#e7ddf8", x: 140 + (i % 3) * 210, y: 120 + Math.floor(i / 3) * 140 }; });
-        if (!S.sparkClusters.length) S.sparkClusters = [{ id: "all", name: "全部闪回", color: "#c11b28", soft: "#f5d9dc", x: 170, y: 150 }];
-        var rawNodes = Array.isArray(gFull.nodes) ? gFull.nodes : [];
-        var rawEdges = Array.isArray(gFull.edges) ? gFull.edges : [];
-        var perCluster = {};
-        S.sparks = rawNodes.map(function (n) {
-          var cid = membership[String(n.id)] || S.sparkClusters[0].id;
-          perCluster[cid] = (perCluster[cid] || 0) + 1;
-          var idx = perCluster[cid] - 1;
-          var hasContent = typeof n.content === "string";
-          return {
-            id: String(n.id), cluster: cid, title: n.title || "闪回卡片", vitality: n.vitality || "ephemeral",
-            x: 120 + (idx % 4) * 140, y: 100 + Math.floor(idx / 4) * 130,
-            triggers: Array.isArray(n.triggers) ? n.triggers.slice() : [],
-            summary: typeof n.summary === "string" ? n.summary : "",
-            content: hasContent ? n.content : null,
-            _detailState: hasContent ? "loaded" : "unloaded",
-            _detailError: "",
-            _detailLoaded: hasContent,
-            revision: n.revision, manualLinks: [], autoLinks: []
-          };
-        });
-        rawEdges.forEach(function (e) {
-          var src = S.sparks.find(function (x) { return x.id === String(e.source); });
-          if (!src) return;
-          var isAuto = typeof e.rel === "string" && e.rel.indexOf("auto:") === 0;
-          if (isAuto) src.autoLinks.push(String(e.target)); else src.manualLinks.push({ target: String(e.target), rel: e.rel || "related" });
-        });
+        var builtGraph = v07BuildGraphView(gFull, gLevel, clusterDetails);
+        S.sparkClusters = builtGraph.sparkClusters;
+        S.sparks = builtGraph.sparks;
+        var scopePersonaObj = S.personas.find(function (x) { return x.id === S.scope; });
+        if (scopePersonaObj) {
+          scopePersonaObj.sparkClusters = S.sparkClusters;
+          scopePersonaObj.sparks = S.sparks;
+          scopePersonaObj._sparksState = "loaded";
+          scopePersonaObj._sparksError = "";
+        }
         S.diag = S.diag || { days: 7 };
         S.diag.days = 7;
         S.diag.totalRounds = Number(gFull.deliveryStats && gFull.deliveryStats.rounds || 0);
@@ -11130,25 +11320,43 @@ window.__ModuleLoader__.load({
         });
         S.history.sort(function (a, b) { return String(b._sortKey || b.time).localeCompare(String(a._sortKey || a.time)); });
         S.conflicts = [];
+        S._conflictScopesLoaded = {};
+        S._listConflictsUnavailable = Boolean(results[1] && results[1].unavailable);
         if (results[0] && results[0].ok && results[0].value) {
           var pctx = v07Unwrap(results[0].value);
           if (pctx && typeof pctx === "object") {
             if (pctx.host === "antigravity") S.hostMode = "antigravity";
             else if (pctx.publicOnly === true) S.hostMode = "public";
-            if (typeof pctx.trustedAdmin === "boolean") S.trustedAdmin = pctx.trustedAdmin && !(S.rawStatus.readOnly === true || p.readOnly === true);
+            if (typeof pctx.trustedAdmin === "boolean") S.trustedAdmin = pctx.trustedAdmin && !(v07IsReadonlyDiag(S.rawStatus) || p.readOnly === true);
           }
-        }
-        if (results[1] && results[1].ok && results[1].value) {
-          v07AdoptConflicts(S, results[1].value);
-          S.conflicts.forEach(function (cf) {
-            if (cf.kind === "persona" && cf.status !== "resolved") {
-              var ps = S.personas.find(function (x) { return x.id === cf.targetId; });
-              if (ps) ps.frozen = true;
-            }
-          });
         }
         if (results[6] && results[6].ok && results[6].value) {
           v07AdoptSharing(S, results[6].value);
+        }
+        if (results[1] && results[1].ok && results[1].value) {
+          v07AdoptConflicts(S, results[1].value, { mergeScope: S.scope });
+        }
+        if (Array.isArray(results[8])) {
+          results[8].forEach(function (entry) {
+            if (entry.res && entry.res.ok && entry.res.value) {
+              v07AdoptConflicts(S, entry.res.value, { mergeScope: entry.scopeId });
+            }
+          });
+        }
+        if (!S._listConflictsUnavailable && results[1] && results[1].ok) {
+          var remainingConflictScopes = S.personas.map(function (x) { return x.id; }).filter(function (n) {
+            return n && n !== S.scope && preKnownOtherScopes.indexOf(n) < 0;
+          });
+          if (remainingConflictScopes.length > 0) {
+            var extraCf = await Promise.all(remainingConflictScopes.map(function (scName) {
+              return callV07("listConflicts", { scopeId: scName, includeResolved: false }).then(function (r) { return { scopeId: scName, res: r }; });
+            }));
+            extraCf.forEach(function (entry) {
+              if (entry.res && entry.res.ok && entry.res.value) {
+                v07AdoptConflicts(S, entry.res.value, { mergeScope: entry.scopeId });
+              }
+            });
+          }
         }
         if (results[7] && results[7].ok && results[7].value) {
           v07AdoptDiagnostics(S, results[7].value);
@@ -11172,7 +11380,7 @@ window.__ModuleLoader__.load({
               if (Array.isArray(p.v07Context.topics)) S.topics = p.v07Context.topics.map(v07NormalizeTopic);
               if (Array.isArray(p.v07Context.personas)) S.personas = p.v07Context.personas.map(v07NormalizePersona);
               S.topics.forEach(function (t) { if (t.body === null) t.body = ""; t._detailState = "loaded"; t._detailLoaded = true; t._detailError = ""; });
-              S.personas.forEach(function (ps) { if (ps.body === null) ps.body = ""; if (ps.coreBody === null) ps.coreBody = ""; ps._loadState = "loaded"; ps._loaded = true; ps._loadError = ""; });
+              S.personas.forEach(function (ps) { if (ps.body === null) ps.body = ""; if (ps.coreBody === null) ps.coreBody = ""; ps._loadState = "loaded"; ps._loaded = true; ps._loadError = ""; ps._sparksState = "loaded"; ps._sparksError = ""; });
               S.sparks.forEach(function (sp) { if (sp.content === null || sp.content === undefined) sp.content = ""; sp._detailState = "loaded"; sp._detailLoaded = true; sp._detailError = ""; });
               S.archivedSparks.forEach(function (sp) { if (sp.content === null || sp.content === undefined) sp.content = ""; sp._detailState = "loaded"; sp._detailLoaded = true; sp._detailError = ""; });
               if (Array.isArray(p.v07Context.sessions)) S.sessions = v07Clone(p.v07Context.sessions);
@@ -11222,12 +11430,49 @@ window.__ModuleLoader__.load({
           });
           var selT = filteredT.find(function (t) { return t.id === ui.selectedTopicId; }) || filteredT[0] || null;
           if (selT && selT._detailState === "unloaded") loadTopicDetail(selT);
-        } else if (ui.page === "persona" || ui.page === "core") {
+        } else if (ui.page === "persona" || ui.page === "core" || ui.page === "overview") {
           var pList = visiblePersonas();
-          var curP = pList.find(function (x) { return x.id === (ui.page === "core" ? (restricted() ? "global" : (S.previewPersona || S.scope)) : ui.previewPersona); }) || pList[0] || null;
+          var curP = pList.find(function (x) { return x.id === (ui.page === "persona" ? ui.previewPersona : (restricted() ? "global" : (S.previewPersona || S.scope))); }) || pList[0] || null;
           if (curP && curP._loadState === "unloaded") loadPersonaCard(curP);
+        } else if (ui.page === "sparks") {
+          var curSpP = getPreviewPersonaObj();
+          if (curSpP && curSpP._sparksState === "unloaded" && !hm.publicOnly && !hm.revokedSession) loadPersonaSparks(curSpP);
+        } else if (ui.page === "conflicts" && !hm.publicOnly && !hm.revokedSession && !S._listConflictsUnavailable) {
+          var curCfP = getPreviewPersonaObj();
+          if (curCfP && curCfP.id && !(S._conflictScopesLoaded && S._conflictScopesLoaded[curCfP.id])) {
+            refreshConflictsForScope(curCfP.id);
+          }
         }
       }, [ui.loaded, ui.page, ui.selectedTopicId, ui.selectedGroup, ui.previewPersona, S.previewPersona]);
+
+      useEffect(function () {
+        if (!ui.loaded || (p && p.v07Context)) return;
+        var optWs = Array.isArray(p.workspaces) && p.workspaces.length
+          ? p.workspaces
+          : (Array.isArray(p.workspaceOptions) && p.workspaceOptions.length ? p.workspaceOptions : []);
+        if (!optWs.length) return;
+        if (S.workspaces.length === 1 && S.workspaces[0].path === "all") {
+          var cfgSnap = readConfig();
+          var nextWs = [];
+          optWs.forEach(function (w) {
+            if (!w || typeof w !== "object") return;
+            var wp = String(w.path || w.workspace || w.workspaceId || "");
+            if (!wp) return;
+            nextWs.push({ path: wp, label: w.label || w.title || w.name || wp, defaultPersona: w.persona || S.scope, agDefaultPersona: w.persona || S.scope });
+          });
+          if (nextWs.length) {
+            if (cfgSnap && Array.isArray(cfgSnap.value.workspacePersonas)) {
+              cfgSnap.value.workspacePersonas.forEach(function (row) {
+                var ws = nextWs.find(function (w) { return w.path === row.workspace; });
+                if (ws) ws.defaultPersona = row.persona || S.scope;
+              });
+            }
+            S.workspaces = nextWs;
+            S.ui.workspace = (S.workspaces.find(function (w) { return w.path === (p && p.workspaceTargetPath); }) || S.workspaces[0]).path;
+            paint();
+          }
+        }
+      }, [ui.loaded, p && p.workspaceOptions && p.workspaceOptions.length, p && p.workspaces && p.workspaces.length]);
 
       useEffect(function () {
         if (typeof window === "undefined" || !window || typeof window.addEventListener !== "function") return undefined;
@@ -11320,6 +11565,45 @@ window.__ModuleLoader__.load({
         return raw || S.globalFallbackPersona || "global";
       }
       function unresolvedConflicts() { if (restricted()) return []; return S.conflicts.filter(function (c) { return c.status !== "resolved"; }); }
+      function v07CardDraftKey(personaId) {
+        var libKey = String(
+          (S.rawStatus && (S.rawStatus.libraryId || (S.rawStatus.diagnostics && (S.rawStatus.diagnostics.libraryId || S.rawStatus.diagnostics.dataRoot))))
+          || (p && p.workspaceId)
+          || "default"
+        );
+        return libKey + "::" + String(personaId || "");
+      }
+      function getPreviewPersonaObj() {
+        return getPersona(restricted() ? "global" : (ui.previewPersona || S.previewPersona || S.scope));
+      }
+      function isPreviewingOtherPersona(personaObj) {
+        var target = personaObj || getPreviewPersonaObj();
+        return Boolean(!(p && p.v07Context) && target && target.id !== S.scope);
+      }
+      function activeSparksList(personaObj) {
+        var target = personaObj || getPreviewPersonaObj();
+        if (isPreviewingOtherPersona(target)) {
+          return Array.isArray(target.sparks) ? target.sparks : [];
+        }
+        return S.sparks;
+      }
+      function activeSparkClustersList(personaObj) {
+        var target = personaObj || getPreviewPersonaObj();
+        if (isPreviewingOtherPersona(target)) {
+          return Array.isArray(target.sparkClusters) ? target.sparkClusters : [];
+        }
+        return S.sparkClusters;
+      }
+      function resetTransientSparkUi() {
+        ui.graphActiveCluster = null;
+        ui.graphZoom = 1;
+        ui.selectedSparkId = "";
+        ui.linkPickMode = false;
+        ui.linkSourceId = null;
+        ui.linkPickedTargetId = null;
+        ui.linkRelDraft = "";
+        ui.lastLinkUndo = null;
+      }
       function buildIndexLines() {
         var active = visibleTopics(false);
         var lines = [];
@@ -11330,7 +11614,13 @@ window.__ModuleLoader__.load({
         });
         return lines.length ? lines.join("\n") : "当前没有可见专题";
       }
-      function coreCharsOf(persona) { return String(persona.coreBody || "").length + buildIndexLines().length; }
+      function coreCharsOf(persona) {
+        if (!persona) return 0;
+        var idxLen = isPreviewingOtherPersona(persona)
+          ? (typeof persona.coreIndexText === "string" ? persona.coreIndexText.length : 0)
+          : buildIndexLines().length;
+        return String(persona.coreBody || "").length + idxLen;
+      }
 
       function renderPager(total, curPage, pageSize, pagerKey) {
         var totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -11380,8 +11670,10 @@ window.__ModuleLoader__.load({
 
       function renderNav() {
         var activePersona = getPersona(restricted() ? "global" : (S.previewPersona || S.scope));
-        var cChars = coreCharsOf(activePersona);
-        var corePct = Math.min(100, cChars / Math.max(1, S.settings.coreHardCap) * 100).toFixed(1);
+        var navCardReady = activePersona._loadState === "loaded";
+        var navCardErr = activePersona._loadState === "error";
+        var cChars = navCardReady ? coreCharsOf(activePersona) : 0;
+        var corePct = navCardReady ? Math.min(100, cChars / Math.max(1, S.settings.coreHardCap) * 100).toFixed(1) : "0.0";
         var nodes = [];
         NAV_GROUPS.forEach(function (g, gi) {
           if (g.title) nodes.push(small(g.title, { key: "g" + gi }));
@@ -11392,9 +11684,9 @@ window.__ModuleLoader__.load({
           });
         });
         nodes.push(h("div", { className: "si-usage", key: "usage" },
-          h("div", { className: "si-between" }, h("span", null, "核心占用"), h("span", null, corePct + "%")),
-          h("div", { className: "si-meter" }, h("i", { style: { width: corePct + "%" } })),
-          h("div", null, cChars.toLocaleString() + " / " + Number(S.settings.coreHardCap).toLocaleString() + " 字符")
+          h("div", { className: "si-between" }, h("span", null, "核心占用"), h("span", null, navCardReady ? (corePct + "%") : (navCardErr ? "加载失败" : "未加载…"))),
+          h("div", { className: "si-meter" }, h("i", { style: { width: navCardReady ? (corePct + "%") : "0%" } })),
+          h("div", null, navCardReady ? (cChars.toLocaleString() + " / " + Number(S.settings.coreHardCap).toLocaleString() + " 字符") : (navCardErr ? "读取失败，请切入核心页重试" : "等待加载完成"))
         ));
         nodes.push(btn(icon("fold", 16), function () { ui.compactNav = !ui.compactNav; paint(); }, "si-fold-btn", { key: "fold", id: "btnFoldNav", title: ui.compactNav ? "展开侧边栏" : "折叠侧边栏" }));
         return h("nav", { className: "si-nav" + (ui.compactNav ? " compact" : ""), "aria-label": "面板导航" }, nodes);
@@ -11413,6 +11705,7 @@ window.__ModuleLoader__.load({
 
       function renderScopeBar() {
         var current = getPersona(restricted() ? "global" : (S.previewPersona || S.scope));
+        var isPreviewOther = isPreviewingOtherPersona(current);
         return h("div", { className: "si-scope" },
           h("span", { className: "si-row", style: { gap: "6px" } },
             h("span", null, "工作区"),
@@ -11425,13 +11718,16 @@ window.__ModuleLoader__.load({
             )
           ),
           h("span", { className: "si-space" }),
-          small("当前人设 · " + current.name)
+          small(isPreviewOther ? ("预览人设 · " + current.name + "（对话使用 " + personaName(S.scope) + "）") : ("当前人设 · " + current.name))
         );
       }
       function renderOverview() {
         var persona = getPersona(restricted() ? "global" : (S.previewPersona || S.scope));
-        var pChars = String(persona.body || "").length;
-        var cChars = coreCharsOf(persona);
+        var isPreviewOther = isPreviewingOtherPersona(persona);
+        var cardReady = persona._loadState === "loaded";
+        var cardErr = persona._loadState === "error";
+        var pChars = cardReady ? String(persona.body || "").length : 0;
+        var cChars = cardReady ? coreCharsOf(persona) : 0;
         var featureItems = [
           ["sparks", "闪回记忆", "spark"], ["curation", "候选整理", "auto"], ["forgetting", "遗忘归档", "auto"],
           ["semantic", "语义召回", "recall"], ["tools", "记忆工具", "general"], ["partitionWrite", "分区写入", "general"]
@@ -11439,26 +11735,30 @@ window.__ModuleLoader__.load({
         var enabled = featureItems.filter(function (x) { return !!S.features[x[0]]; }).length;
         var sgCount = restricted() ? 0 : S.suggestions.filter(function (x) { return x.status === "pending"; }).length;
         var activeTopics = visibleTopics(false);
-        var pPct = Math.min(100, pChars / Math.max(1, S.settings.personaCap) * 100);
-        var cPct = Math.min(100, cChars / Math.max(1, S.settings.coreHardCap) * 100);
+        var pPct = cardReady ? Math.min(100, pChars / Math.max(1, S.settings.personaCap) * 100) : 0;
+        var cPct = cardReady ? Math.min(100, cChars / Math.max(1, S.settings.coreHardCap) * 100) : 0;
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" }, h("h2", null, "概览"), pill("运行中", "good")),
-          h("div", { className: "si-ribbon" }, small("当前人设", { style: { color: "#ffe6b0" } }), h("strong", null, persona.name), h("i"), h("i"), h("i")),
+          h("div", { className: "si-ribbon" }, small(isPreviewOther ? ("预览人设（对话使用 " + personaName(S.scope) + "）") : "当前人设", { style: { color: "#ffe6b0" } }), h("strong", null, persona.name), h("i"), h("i"), h("i")),
           h("div", { className: "si-paper" },
             h("div", { className: "si-between" }, h("h3", null, "记忆水位"), small("按字符计数")),
             h("div", { className: "si-gauges" },
               h("div", { className: "si-gauge" },
                 h("div", { className: "si-between" },
-                  h("span", { className: "si-row" }, h("strong", null, "人设卡"), pill(persona.frozen ? "待处理冲突" : "正常", persona.frozen ? "danger" : "good")),
-                  h("span", null, pChars.toLocaleString() + " / " + Number(S.settings.personaCap).toLocaleString(), h("strong", { style: { marginLeft: "5px" } }, pPct.toFixed(1) + "%"))
+                  h("span", { className: "si-row" }, h("strong", null, "人设卡"), cardReady ? pill(persona.frozen ? "待处理冲突" : "正常", persona.frozen ? "danger" : "good") : pill(cardErr ? "加载失败" : "未加载", cardErr ? "danger" : "dim")),
+                  cardReady
+                    ? h("span", null, pChars.toLocaleString() + " / " + Number(S.settings.personaCap).toLocaleString(), h("strong", { style: { marginLeft: "5px" } }, pPct.toFixed(1) + "%"))
+                    : h("span", null, cardErr ? "加载失败" : "未加载…")
                 ),
                 h("div", { className: "si-meter" }, h("i", { style: { width: pPct + "%" } })),
                 h("div", { className: "si-between" }, small("独立额度 · 不占核心空间"), btn("查看 ›", function () { go("persona"); }, "si-btn link", { "data-goto": "persona" }))
               ),
               h("div", { className: "si-gauge" },
                 h("div", { className: "si-between" },
-                  h("span", { className: "si-row" }, h("strong", null, "核心记忆"), pill("正常", "good")),
-                  h("span", null, cChars.toLocaleString() + " / " + Number(S.settings.coreHardCap).toLocaleString(), h("strong", { style: { marginLeft: "5px" } }, cPct.toFixed(1) + "%"))
+                  h("span", { className: "si-row" }, h("strong", null, "核心记忆"), cardReady ? pill("正常", "good") : pill(cardErr ? "加载失败" : "未加载", cardErr ? "danger" : "dim")),
+                  cardReady
+                    ? h("span", null, cChars.toLocaleString() + " / " + Number(S.settings.coreHardCap).toLocaleString(), h("strong", { style: { marginLeft: "5px" } }, cPct.toFixed(1) + "%"))
+                    : h("span", null, cardErr ? "加载失败" : "未加载…")
                 ),
                 h("div", { className: "si-meter" }, h("i", { style: { width: cPct + "%" } }), h("em", { style: { left: (S.settings.coreTarget / Math.max(1, S.settings.coreHardCap) * 100) + "%" } })),
                 h("div", { className: "si-between" }, small("含专题目录 · 软水位 " + Number(S.settings.coreTarget).toLocaleString()), btn("查看 ›", function () { go("core"); }, "si-btn link", { "data-goto": "core" }))
@@ -11475,7 +11775,7 @@ window.__ModuleLoader__.load({
           h("div", { className: "si-shortcuts" },
             btn([
               h("span", { style: { color: "#c37908", display: "inline-flex" } }, icon("sparks", 16)),
-              h("div", { className: "cap" }, h("strong", null, "闪回图谱"), small(persona.name + " · " + (restricted() ? 0 : S.sparks.length) + " 张卡片")),
+              h("div", { className: "cap" }, h("strong", null, "闪回图谱"), small(persona.name + " · " + (restricted() ? "0 张卡片" : (isPreviewingOtherPersona(persona) && persona._sparksState !== "loaded" ? "点击查看" : activeSparksList(persona).length + " 张卡片")))),
               h("svg", { width: 58, height: 32, viewBox: "0 0 64 36", "aria-hidden": "true" },
                 h("line", { x1: 12, y1: 12, x2: 32, y2: 18, stroke: "#e57373", strokeWidth: 1.5 }),
                 h("line", { x1: 32, y1: 18, x2: 50, y2: 9, stroke: "#a78bfa", strokeWidth: 1.5 }),
@@ -11485,12 +11785,21 @@ window.__ModuleLoader__.load({
               h("span", { style: { fontSize: "18px", color: "var(--dim)" } }, "›")
             ], function () { go("sparks"); }, "si-jump", { "data-goto": "sparks" }),
             h("div", { className: "si-jump", style: { cursor: "default" } },
-              btn([h("span", { style: { color: "var(--accent)", display: "inline-flex" } }, icon("topics", 16)), h("div", { className: "cap" }, h("strong", null, "专题记忆"), small("当前可见 · " + activeTopics.length + " 篇"))], function () { go("topics"); }, "si-row si-jump-main", { style: { flex: 1, border: 0, background: "transparent", padding: 0, textAlign: "left", color: "inherit", font: "inherit", cursor: "pointer" }, "data-goto": "topics" }),
+              btn([h("span", { style: { color: "var(--accent)", display: "inline-flex" } }, icon("topics", 16)), h("div", { className: "cap" }, h("strong", null, "专题记忆"), small(isPreviewOther ? ("对话人设「" + personaName(S.scope) + "」可见 · " + activeTopics.length + " 篇") : ("当前可见 · " + activeTopics.length + " 篇")))], function () { go("topics"); }, "si-row si-jump-main", { style: { flex: 1, border: 0, background: "transparent", padding: 0, textAlign: "left", color: "inherit", font: "inherit", cursor: "pointer" }, "data-goto": "topics" }),
               sgCount ? btn(sgCount + " 条建议", function () { go("curation"); }, "si-btn sm", { style: { background: "var(--gold)", color: "var(--goldtext)", borderColor: "transparent" }, "data-goto": "curation" }) : null,
               h("span", { style: { fontSize: "18px", color: "var(--dim)" } }, "›")
             )
           )
         );
+      }
+
+      async function refreshConflictsForScope(scopeId) {
+        if ((p && p.v07Context) || !scopeId || S._listConflictsUnavailable) return;
+        var cfRes = await callV07("listConflicts", { scopeId: scopeId, includeResolved: false });
+        if (cfRes.ok && cfRes.value) {
+          v07AdoptConflicts(S, cfRes.value, { mergeScope: scopeId });
+          if (aliveRef.current) paint();
+        }
       }
 
       async function refreshPersonaCardRefs() {
@@ -11574,14 +11883,21 @@ window.__ModuleLoader__.load({
 
       async function loadPersonaCard(persona, options) {
         var force = Boolean(options && options.force);
+        var background = Boolean(options && options.background);
         if (!persona || (p && p.v07Context)) return persona;
-        if (!force && persona._loadState === "loaded") return persona;
+        if (!force && !background && persona._loadState === "loaded") return persona;
         if (persona._loadPromise) return persona._loadPromise;
-        persona._loadState = "loading";
-        persona._loadError = "";
-        persona._loading = true;
-        persona._loaded = false;
-        if (aliveRef.current) paint();
+        var wasLoaded = persona._loadState === "loaded";
+        var reqSeq = (Number(persona._loadReqSeq) || 0) + 1;
+        persona._loadReqSeq = reqSeq;
+        var startPreviewSeq = Number(ui.previewCardSeq) || 0;
+        if (!background || !wasLoaded) {
+          persona._loadState = "loading";
+          persona._loadError = "";
+          persona._loading = true;
+          persona._loaded = false;
+          if (aliveRef.current) paint();
+        }
         var task = (async function () {
           try {
             if (!persona.cardRef && persona.id !== S.scope) await refreshPersonaCardRefs();
@@ -11590,34 +11906,114 @@ window.__ModuleLoader__.load({
               throw new Error("未找到人设卡标识，请刷新页面后重试");
             }
             var cardViewR = await rpc("getMemoryView", ref ? { cardRef: ref } : {});
-            var cardView = v07Unwrap(cardViewR) || {};
-            if (cardView.l0) {
-              persona.body = typeof cardView.l0.text === "string" ? cardView.l0.text : "";
-              if (cardView.l0.revision !== undefined) persona.revision = cardView.l0.revision;
-            } else {
-              persona.body = "";
+            if (persona._loadReqSeq !== reqSeq) return persona;
+            if (!background && !wasLoaded && (Number(ui.previewCardSeq) || 0) !== startPreviewSeq) {
+              if (persona._loadState === "loading") persona._loadState = "unloaded";
+              return persona;
             }
-            if (cardView.l1) {
-              persona.coreBody = v07CoreBodyOf(cardView.l1);
-              if (cardView.l1.revision !== undefined) persona.coreRevision = cardView.l1.revision;
-            } else {
-              persona.coreBody = "";
+            var cardView = v07Unwrap(cardViewR) || {};
+            if (!persona._savingPersonaCount) {
+              if (cardView.l0) {
+                persona.body = typeof cardView.l0.text === "string" ? cardView.l0.text : "";
+                if (cardView.l0.revision !== undefined) persona.revision = cardView.l0.revision;
+              } else {
+                persona.body = "";
+              }
+            }
+            if (!persona._savingCoreCount) {
+              if (cardView.l1) {
+                persona.coreBody = v07CoreBodyOf(cardView.l1);
+                persona.coreIndexText = v07CoreIndexOf(cardView.l1);
+                if (cardView.l1.revision !== undefined) persona.coreRevision = cardView.l1.revision;
+              } else {
+                persona.coreBody = "";
+                persona.coreIndexText = "当前人设卡暂未生成常驻专题目录。";
+              }
             }
             persona._loaded = true;
             persona._loadState = "loaded";
             persona._loadError = "";
+            if (!S._listConflictsUnavailable && !(S._conflictScopesLoaded && S._conflictScopesLoaded[persona.id])) {
+              refreshConflictsForScope(persona.id);
+            }
           } catch (err) {
-            persona._loaded = false;
-            persona._loadState = "error";
-            persona._loadError = v07Error(err);
+            if (persona._loadReqSeq === reqSeq && (!background || !wasLoaded)) {
+              persona._loaded = false;
+              persona._loadState = "error";
+              persona._loadError = v07Error(err);
+            }
           } finally {
             persona._loading = false;
-            persona._loadPromise = null;
+            if (persona._loadPromise === task) persona._loadPromise = null;
             if (aliveRef.current) paint();
           }
           return persona;
         })();
         persona._loadPromise = task;
+        return task;
+      }
+
+      async function loadPersonaSparks(persona, options) {
+        var force = Boolean(options && options.force);
+        if (!persona || (p && p.v07Context)) return persona;
+        if (!force && persona._sparksState === "loaded") return persona;
+        if (!force && persona._sparksPromise) return persona._sparksPromise;
+        var reqSeq = (Number(persona._sparksReqSeq) || 0) + 1;
+        persona._sparksReqSeq = reqSeq;
+        var startPreviewSeq = Number(ui.previewCardSeq) || 0;
+        persona._sparksState = "loading";
+        persona._sparksError = "";
+        if (aliveRef.current) paint();
+        var task = (async function () {
+          try {
+            if (!persona.cardRef && persona.id !== S.scope) await refreshPersonaCardRefs();
+            var ref = persona.cardRef;
+            if (!ref && persona.id !== S.scope) {
+              throw new Error("未找到人设卡标识，请刷新页面后重试");
+            }
+            var basePayload = persona.id !== S.scope && ref ? { cardRef: ref } : {};
+            var pair = await Promise.all([
+              rpc("getGraph", Object.assign({}, basePayload)),
+              rpc("getGraph", Object.assign({ level: 1 }, basePayload))
+            ]);
+            if (persona._sparksReqSeq !== reqSeq || (Number(ui.previewCardSeq) || 0) !== startPreviewSeq) {
+              if (persona._sparksState === "loading") persona._sparksState = "unloaded";
+              return persona;
+            }
+            var gFull = v07Unwrap(pair[0]) || {};
+            var gLevel = v07Unwrap(pair[1]) || {};
+            var rawClusters = Array.isArray(gLevel.clusters) ? gLevel.clusters : [];
+            var clusterDetails = await Promise.all(rawClusters.map(function (c) {
+              return rpc("getGraph", Object.assign({ level: 2, cluster: c.key || c.id }, basePayload))
+                .then(v07Unwrap, function () { return null; });
+            }));
+            if (persona._sparksReqSeq !== reqSeq || (Number(ui.previewCardSeq) || 0) !== startPreviewSeq) {
+              if (persona._sparksState === "loading") persona._sparksState = "unloaded";
+              return persona;
+            }
+            var built = v07BuildGraphView(gFull, gLevel, clusterDetails);
+            persona.sparkClusters = built.sparkClusters;
+            persona.sparks = built.sparks;
+            if (persona.id === S.scope) {
+              S.sparkClusters = built.sparkClusters;
+              S.sparks = built.sparks;
+            }
+            persona._sparksState = "loaded";
+            persona._sparksError = "";
+          } catch (err) {
+            if (persona._sparksReqSeq === reqSeq && (Number(ui.previewCardSeq) || 0) === startPreviewSeq) {
+              persona._sparksState = "error";
+              persona._sparksError = v07Error(err);
+            } else if (persona._sparksState === "loading") {
+              persona._sparksState = "unloaded";
+            }
+          } finally {
+            if (persona._sparksPromise === task) persona._sparksPromise = null;
+            if (aliveRef.current) paint();
+          }
+          return persona;
+        })();
+        persona._sparksPromise = task;
         return task;
       }
 
@@ -11661,7 +12057,8 @@ window.__ModuleLoader__.load({
         if (aliveRef.current) paint();
         var task = (async function () {
           try {
-            var raw = await executeTool("spark_read", { id: sparkObj.id });
+            var extra = options && options.cardRef ? { cardRef: options.cardRef } : undefined;
+            var raw = await executeTool("spark_read", { id: sparkObj.id }, extra);
             var unwrapped = v07Unwrap(raw) || {};
             var card = unwrapped.card || unwrapped;
             if (!card || typeof card !== "object") {
@@ -11703,10 +12100,11 @@ window.__ModuleLoader__.load({
         catch (error) { toast(v07Error(error), "err"); return; }
         var resVal = v07Unwrap(res) || {};
         var newRev = typeof resVal.revision === "string" ? resVal.revision : (resVal.card && resVal.card.revision !== undefined ? resVal.card.revision : null);
-        var copy = v07NormalizePersona({ id: copyName, name: copyName, initial: p0.initial, sharedToAg: false, body: p0.body, coreBody: "", revision: newRev, coreRevision: null, _loaded: true, _loadState: "loaded", grants: [] });
+        var copy = v07NormalizePersona({ id: copyName, name: copyName, initial: p0.initial, sharedToAg: false, body: p0.body, coreBody: "", coreIndexText: "当前人设卡暂未生成常驻专题目录。", revision: newRev, coreRevision: null, _loaded: true, _loadState: "loaded", _sparksState: "unloaded", grants: [] });
         S.personas.push(copy);
         ui.previewPersona = copy.id; S.previewPersona = copy.id;
-        ui.personaDraftId = null; ui.personaDraft = undefined;
+        ui.previewCardSeq = (Number(ui.previewCardSeq) || 0) + 1;
+        resetTransientSparkUi();
         await refreshPersonaCardRefs();
         toast("已复制人设卡「" + copyName + "」");
       }
@@ -11729,7 +12127,10 @@ window.__ModuleLoader__.load({
         var same = persona.id === sess.boundPersona;
         var cardReady = persona._loadState === "loaded";
         var canEdit = canAdmin() && !hm.publicOnly && !hm.revokedSession && !persona.frozen && cardReady;
-        var draftPersona = cardReady ? (ui.personaDraftId === persona.id && typeof ui.personaDraft === "string" ? ui.personaDraft : String(persona.body || "")) : "";
+        var pDraftKey = v07CardDraftKey(persona.id);
+        var pDraft = ui.personaDrafts && ui.personaDrafts[pDraftKey] ? ui.personaDrafts[pDraftKey] : null;
+        var draftPersona = cardReady ? (pDraft && typeof pDraft.text === "string" ? pDraft.text : String(persona.body || "")) : "";
+        var personaDraftStale = Boolean(cardReady && pDraft && pDraft.baseRevision !== undefined && persona.revision !== undefined && pDraft.baseRevision !== persona.revision);
         var locked = hm.publicOnly || hm.revokedSession;
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" },
@@ -11750,7 +12151,21 @@ window.__ModuleLoader__.load({
                 return btn([
                   h("span", { className: "si-initial" }, item.initial || String(item.name || "?").slice(0, 1).toUpperCase()),
                   h("div", { style: { flex: 1, minWidth: 0 } }, h("div", null, item.name), small(marks.join(" · ")))
-                ], function () { if (item.id !== ui.previewPersona) { ui.previewPersona = item.id; S.previewPersona = item.id; } paint(); loadPersonaCard(item); }, "si-deck-btn" + (item.id === persona.id ? " selected" : ""), { "data-pick-persona": item.id, key: item.id });
+                ], function () {
+                  var changed = item.id !== ui.previewPersona;
+                  if (changed) {
+                    ui.previewPersona = item.id;
+                    S.previewPersona = item.id;
+                    ui.previewCardSeq = (Number(ui.previewCardSeq) || 0) + 1;
+                    resetTransientSparkUi();
+                  }
+                  paint();
+                  if (!(p && p.v07Context)) {
+                    if (item._loadState !== "loaded") loadPersonaCard(item);
+                    else if (changed) loadPersonaCard(item, { background: true });
+                    if (item._sparksState === "unloaded" && !hm.publicOnly && !hm.revokedSession) loadPersonaSparks(item);
+                  }
+                }, "si-deck-btn" + (item.id === persona.id ? " selected" : ""), { "data-pick-persona": item.id, key: item.id });
               })),
               small("选卡只预览，人设、核心和闪回会一起切换。保存修改会写入选中的卡。", { style: { marginTop: "4px", lineHeight: 1.6, display: "block" } })
             ),
@@ -11787,11 +12202,29 @@ window.__ModuleLoader__.load({
                         btn("重试加载", function () { loadPersonaCard(persona, { force: true }); }, "si-btn sm", { id: "btnRetryLoadPersona" })
                       )
                       : h("div", { className: "si-banner" }, h("span", null, "正在加载人设正文…"))) : null,
-                    h("textarea", { id: "txtPersonaBody", className: "si-editor-persona", rows: 16, value: draftPersona, readOnly: !canEdit, onChange: function (e) { if (!canEdit) return; ui.personaDraftId = persona.id; ui.personaDraft = e && e.target ? e.target.value : ""; ui.personaDraftSeq = (Number(ui.personaDraftSeq) || 0) + 1; paint(); } }, draftPersona),
+                    personaDraftStale ? h("div", { className: "si-banner warn", id: "bannerPersonaDraftStale" },
+                      h("span", null, "该卡在另一端已有更新，你保留的本地草稿基于旧版本，保存时会按版本保护校验")
+                    ) : null,
+                    h("textarea", { id: "txtPersonaBody", className: "si-editor-persona", rows: 16, value: draftPersona, readOnly: !canEdit, onChange: function (e) {
+                      if (!canEdit) return;
+                      var dk = v07CardDraftKey(persona.id);
+                      if (!ui.personaDrafts) ui.personaDrafts = {};
+                      var prev = ui.personaDrafts[dk];
+                      var baseRev = prev && prev.baseRevision !== undefined ? prev.baseRevision : (persona.revision !== undefined ? persona.revision : null);
+                      ui.draftSeq = (Number(ui.draftSeq) || 0) + 1;
+                      ui.personaDrafts[dk] = { personaId: persona.id, text: e && e.target ? e.target.value : "", baseRevision: baseRev, seq: ui.draftSeq };
+                      paint();
+                    } }, draftPersona),
                     h("div", { className: "si-between" },
                       h("div", { className: "si-row" },
                         btn("保存修改", function () { savePersonaDraft(persona); }, "si-btn primary", { id: "btnSavePersona", disabled: !canEdit }),
-                        btn("还原", function () { if (!canEdit) return; ui.personaDraftId = persona.id; ui.personaDraft = String(persona.body || ""); ui.personaDraftSeq = (Number(ui.personaDraftSeq) || 0) + 1; paint(); toast("已还原为已保存的人设正文"); }, "si-btn", { id: "btnRestorePersona", disabled: !canEdit })
+                        btn("还原", function () {
+                          if (!canEdit) return;
+                          var dk = v07CardDraftKey(persona.id);
+                          if (ui.personaDrafts && Object.prototype.hasOwnProperty.call(ui.personaDrafts, dk)) delete ui.personaDrafts[dk];
+                          paint();
+                          toast("已还原为已保存的人设正文");
+                        }, "si-btn", { id: "btnRestorePersona", disabled: !canEdit })
                       ),
                       small(cardReady ? (Number(draftPersona.length).toLocaleString() + " / " + Number(S.settings.personaCap).toLocaleString() + " 字符") : "等待加载完成")
                     )
@@ -11816,8 +12249,11 @@ window.__ModuleLoader__.load({
         var isConflict = Boolean(resVal.candidateId || resVal.conflictStatus || resVal.frozen === true || resVal.status === "conflict");
         if (isConflict) {
           if (isPersonaWrite || resVal.frozen === true) persona.frozen = true;
-          var cfRes = await callV07("listConflicts", { includeResolved: false });
-          if (cfRes.ok && cfRes.value) v07AdoptConflicts(S, cfRes.value);
+          var cfScope = (persona && persona.id) ? persona.id : S.scope;
+          var cfPayload = { includeResolved: false };
+          if (cfScope) cfPayload.scopeId = cfScope;
+          var cfRes = await callV07("listConflicts", cfPayload);
+          if (cfRes.ok && cfRes.value) v07AdoptConflicts(S, cfRes.value, cfScope ? { mergeScope: cfScope } : undefined);
           if (aliveRef.current) paint();
           toast("检测到另一端并发修改，内容未覆盖，请前往「冲突处理」确认合并", "warn");
           return;
@@ -11834,41 +12270,59 @@ window.__ModuleLoader__.load({
           return;
         }
         var submittedId = persona.id;
-        var hadDraft = ui.personaDraftId === submittedId && typeof ui.personaDraft === "string";
-        var submittedSeq = hadDraft ? (Number(ui.personaDraftSeq) || 0) : 0;
-        var txt = hadDraft ? ui.personaDraft : String(persona.body || "");
-        var args = { content: txt, expectedRevision: persona.revision !== undefined ? persona.revision : null };
+        var draftKey = v07CardDraftKey(submittedId);
+        var curDraft = ui.personaDrafts && ui.personaDrafts[draftKey] ? ui.personaDrafts[draftKey] : null;
+        var hadDraft = Boolean(curDraft && typeof curDraft.text === "string");
+        var submittedSeq = hadDraft ? (Number(curDraft.seq) || 0) : 0;
+        var txt = hadDraft ? curDraft.text : String(persona.body || "");
+        var expectedRev = hadDraft && curDraft.baseRevision !== undefined
+          ? curDraft.baseRevision
+          : (persona.revision !== undefined ? persona.revision : null);
+        var args = { content: txt, expectedRevision: expectedRev };
         var extra = {};
         if (persona.id !== S.scope) {
           if (!persona.cardRef && !(p && p.v07Context)) await refreshPersonaCardRefs();
+          if (!(p && p.v07Context) && !persona.cardRef) {
+            toast("未获取到人设卡标识，请刷新后重试", "err");
+            return;
+          }
           if (persona.cardRef) extra.cardRef = persona.cardRef;
         }
+        persona._savingPersonaCount = (persona._savingPersonaCount || 0) + 1;
+        persona._loadReqSeq = (Number(persona._loadReqSeq) || 0) + 1;
         var res;
         try { res = await executeTool("soul_update", args, extra); }
-        catch (error) { toast(v07Error(error), "err"); return; }
+        catch (error) {
+          persona._savingPersonaCount = Math.max(0, (persona._savingPersonaCount || 1) - 1);
+          toast(v07Error(error), "err");
+          return;
+        }
+        persona._savingPersonaCount = Math.max(0, (persona._savingPersonaCount || 1) - 1);
+        persona._loadReqSeq = (Number(persona._loadReqSeq) || 0) + 1;
         var resVal = v07Unwrap(res) || {};
         if (resVal.committed === false) {
           await refreshConflictsAfterUncommitted(persona, true, resVal);
           return;
         }
-        var clearDraftIfUnchanged = function () {
-          if (hadDraft && ui.personaDraftId === submittedId && (Number(ui.personaDraftSeq) || 0) === submittedSeq) {
-            ui.personaDraftId = null;
-            ui.personaDraft = undefined;
+        var finalizeDraft = function (nextBaseRev) {
+          var latest = ui.personaDrafts && ui.personaDrafts[draftKey] ? ui.personaDrafts[draftKey] : null;
+          if (hadDraft && latest && (Number(latest.seq) || 0) === submittedSeq) {
+            delete ui.personaDrafts[draftKey];
+            return false;
+          }
+          if (latest) {
+            if (nextBaseRev !== undefined && nextBaseRev !== null) latest.baseRevision = nextBaseRev;
             return true;
           }
           return false;
-        };
-        var hasNewerDraft = function () {
-          return ui.personaDraftId === submittedId && (!hadDraft || (Number(ui.personaDraftSeq) || 0) !== submittedSeq);
         };
         var writeRev = v07WriteReceiptRevision(resVal);
         if (writeRev !== null) {
           persona.body = txt;
           persona.revision = writeRev;
-          clearDraftIfUnchanged();
+          var hasNewer1 = finalizeDraft(writeRev);
           S.history.unshift({ id: "rpc-p-" + Date.now(), time: "刚刚", host: hm.badge, kind: "人设卡修改", target: "人设卡 · " + persona.name, detail: "在管理面板更新了人设正文", status: "已生效", canUndo: false, undone: false });
-          toast(hasNewerDraft() ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
+          toast(hasNewer1 ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
           return;
         }
         if (!(p && p.v07Context)) {
@@ -11878,33 +12332,44 @@ window.__ModuleLoader__.load({
               var remoteChanged = refView.l0.text !== txt;
               persona.body = refView.l0.text;
               persona.revision = refView.l0.revision;
-              clearDraftIfUnchanged();
+              var hasNewer2 = finalizeDraft(remoteChanged ? undefined : refView.l0.revision);
               S.history.unshift({ id: "rpc-p-" + Date.now(), time: "刚刚", host: hm.badge, kind: "人设卡修改", target: "人设卡 · " + persona.name, detail: "在管理面板更新了人设正文", status: "已生效", canUndo: false, undone: false });
               if (remoteChanged) {
-                toast(hasNewerDraft() ? "已保存，另一端在此期间更新了人设卡；你的后续草稿已保留" : "已保存，但另一端在此期间更新了人设卡，已为你刷新为最新版本", "warn");
+                toast(hasNewer2 ? "已保存，另一端在此期间更新了人设卡；你的后续草稿已保留" : "已保存，但另一端在此期间更新了人设卡，已为你刷新为最新版本", "warn");
               } else {
-                toast(hasNewerDraft() ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
+                toast(hasNewer2 ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
               }
               return;
             }
           } catch (refErr) { /* 读回失败时不强行篡改版本号 */ }
         }
         persona.body = txt;
-        clearDraftIfUnchanged();
+        var hasNewer3 = finalizeDraft(undefined);
         S.history.unshift({ id: "rpc-p-" + Date.now(), time: "刚刚", host: hm.badge, kind: "人设卡修改", target: "人设卡 · " + persona.name, detail: "在管理面板更新了人设正文", status: "已生效", canUndo: false, undone: false });
-        toast(hasNewerDraft() ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
+        toast(hasNewer3 ? "人设卡「" + persona.name + "」已保存，后续新增内容已保留为未保存草稿" : "人设卡「" + persona.name + "」已保存");
       }
 
       function renderCorePage() {
         var persona = getPersona(restricted() ? "global" : (S.previewPersona || S.scope));
-        var coreConflict = S.conflicts.find(function (c) { return c.kind === "core" && c.status !== "resolved"; });
-        var indexLines = buildIndexLines();
+        var isPreviewOther = isPreviewingOtherPersona(persona);
+        var coreConflict = S.conflicts.find(function (c) {
+          if (c.kind !== "core" || c.status === "resolved") return false;
+          var ownerId = v07ConflictPersonaId(S, c);
+          if (ownerId) return ownerId === persona.id;
+          return !isPreviewOther;
+        });
         var cardReady = persona._loadState === "loaded";
+        var indexLines = isPreviewOther
+          ? (cardReady ? (typeof persona.coreIndexText === "string" && persona.coreIndexText.length > 0 ? persona.coreIndexText : "当前人设卡暂未生成常驻专题目录。") : "")
+          : buildIndexLines();
         var total = String(persona.coreBody || "").length + indexLines.length;
-        var draftCore = cardReady ? (ui.coreDraftPersonaId === persona.id && typeof ui.coreDraft === "string" ? ui.coreDraft : String(persona.coreBody || "")) : "";
+        var cDraftKey = v07CardDraftKey(persona.id);
+        var cDraft = ui.coreDrafts && ui.coreDrafts[cDraftKey] ? ui.coreDrafts[cDraftKey] : null;
+        var draftCore = cardReady ? (cDraft && typeof cDraft.text === "string" ? cDraft.text : String(persona.coreBody || "")) : "";
+        var coreDraftStale = Boolean(cardReady && cDraft && cDraft.baseRevision !== undefined && persona.coreRevision !== undefined && cDraft.baseRevision !== persona.coreRevision);
         var canEditCore = canAdmin() && !hm.publicOnly && !hm.revokedSession && cardReady;
         return h("div", { className: "si-stack" },
-          h("div", { className: "si-between" }, h("h2", null, "核心记忆 · " + persona.name), small("正文与目录合计 " + total + " / " + Number(S.settings.coreHardCap).toLocaleString() + " 字符")),
+          h("div", { className: "si-between" }, h("h2", null, "核心记忆 · " + persona.name), small(cardReady ? ("正文与目录合计 " + total + " / " + Number(S.settings.coreHardCap).toLocaleString() + " 字符") : "等待加载完成")),
           coreConflict && !hm.publicOnly && !hm.revokedSession ? h("div", { className: "si-banner warn" }, h("span", null, "核心记忆有一处待确认的双端修改，未确认前不会影响日常对话。"), btn("查看并处理", function () { ui.selectedConflictId = coreConflict.id; ui.page = "conflicts"; ui.staleBannerText = ""; paint(); }, "si-btn primary sm", { "data-open-conflict": coreConflict.id })) : null,
           h("div", { className: "si-settings-seg" },
             btn("核心正文", function () { ui.coreTab = "edit"; paint(); }, "si-seg-btn" + (ui.coreTab === "edit" ? " on" : ""), { "data-core-tab": "edit" }),
@@ -11920,61 +12385,107 @@ window.__ModuleLoader__.load({
                     btn("重试加载", function () { loadPersonaCard(persona, { force: true }); }, "si-btn sm", { id: "btnRetryLoadCore" })
                   )
                   : h("div", { className: "si-banner" }, h("span", null, "正在加载核心记忆正文…"))) : null,
-                h("textarea", { id: "txtCoreBody", className: "si-editor-core", rows: 20, value: draftCore, readOnly: !canEditCore, onChange: function (e) { if (!canEditCore) return; ui.coreDraftPersonaId = persona.id; ui.coreDraft = e && e.target ? e.target.value : ""; ui.coreDraftSeq = (Number(ui.coreDraftSeq) || 0) + 1; paint(); } }, draftCore),
+                coreDraftStale ? h("div", { className: "si-banner warn", id: "bannerCoreDraftStale" },
+                  h("span", null, "该卡在另一端已有更新，你保留的本地草稿基于旧版本，保存时会按版本保护校验")
+                ) : null,
+                h("textarea", { id: "txtCoreBody", className: "si-editor-core", rows: 20, value: draftCore, readOnly: !canEditCore, onChange: function (e) {
+                  if (!canEditCore) return;
+                  var dk = v07CardDraftKey(persona.id);
+                  if (!ui.coreDrafts) ui.coreDrafts = {};
+                  var prev = ui.coreDrafts[dk];
+                  var baseRev = prev && prev.baseRevision !== undefined ? prev.baseRevision : (persona.coreRevision !== undefined ? persona.coreRevision : null);
+                  ui.draftSeq = (Number(ui.draftSeq) || 0) + 1;
+                  ui.coreDrafts[dk] = { personaId: persona.id, text: e && e.target ? e.target.value : "", baseRevision: baseRev, seq: ui.draftSeq };
+                  paint();
+                } }, draftCore),
                 h("div", { className: "si-between" },
-                  btn("保存修改", function () { saveCoreDraft(persona); }, "si-btn primary", { id: "btnSaveCore", disabled: !canEditCore }),
+                  h("div", { className: "si-row" },
+                    btn("保存修改", function () { saveCoreDraft(persona); }, "si-btn primary", { id: "btnSaveCore", disabled: !canEditCore }),
+                    btn("还原", function () {
+                      if (!canEditCore) return;
+                      var dk = v07CardDraftKey(persona.id);
+                      if (ui.coreDrafts && Object.prototype.hasOwnProperty.call(ui.coreDrafts, dk)) delete ui.coreDrafts[dk];
+                      paint();
+                      toast("已还原为已保存的核心记忆正文");
+                    }, "si-btn", { id: "btnRestoreCore", disabled: !canEditCore })
+                  ),
                   small(cardReady ? ("正文 " + String(draftCore).length + " 字符") : "等待加载完成")
                 )
               )
           ) : h("div", { className: "si-paper" },
             h("div", { className: "si-between" }, h("h3", null, "专题目录预览（只读）"), small("独立专题直接列出；已归入分组的专题只显示分组摘要，助手查组时再看组内清单")),
-            h("pre", { className: "diff-body", style: { height: "clamp(360px,calc(100vh - 340px),680px)" } }, indexLines)
+            isPreviewOther && !cardReady
+              ? (persona._loadState === "error"
+                ? h("div", { className: "si-banner danger" },
+                  h("span", null, "专题目录预览加载失败：" + (persona._loadError || "请重试")),
+                  btn("重试加载", function () { loadPersonaCard(persona, { force: true }); }, "si-btn sm", { id: "btnRetryLoadCoreIndex" })
+                )
+                : h("pre", { className: "diff-body", style: { height: "clamp(360px,calc(100vh - 340px),680px)" } }, "正在加载专题目录预览…"))
+              : h("pre", { className: "diff-body", style: { height: "clamp(360px,calc(100vh - 340px),680px)" } }, indexLines)
           )
         );
       }
 
       async function saveCoreDraft(persona) {
-        if (!canAdmin() || hm.publicOnly || hm.revokedSession || persona.frozen) return;
+        if (!canAdmin() || hm.publicOnly || hm.revokedSession) return;
         if (persona._loadState !== "loaded") {
           toast("核心记忆尚未加载完成，无法保存", "warn");
           return;
         }
         var submittedId = persona.id;
-        var hadDraft = ui.coreDraftPersonaId === submittedId && typeof ui.coreDraft === "string";
-        var submittedSeq = hadDraft ? (Number(ui.coreDraftSeq) || 0) : 0;
-        var txt = hadDraft ? ui.coreDraft : String(persona.coreBody || "");
-        var args = { content: txt, expectedRevision: persona.coreRevision !== undefined ? persona.coreRevision : null };
+        var draftKey = v07CardDraftKey(submittedId);
+        var curDraft = ui.coreDrafts && ui.coreDrafts[draftKey] ? ui.coreDrafts[draftKey] : null;
+        var hadDraft = Boolean(curDraft && typeof curDraft.text === "string");
+        var submittedSeq = hadDraft ? (Number(curDraft.seq) || 0) : 0;
+        var txt = hadDraft ? curDraft.text : String(persona.coreBody || "");
+        var expectedRev = hadDraft && curDraft.baseRevision !== undefined
+          ? curDraft.baseRevision
+          : (persona.coreRevision !== undefined ? persona.coreRevision : null);
+        var args = { content: txt, expectedRevision: expectedRev };
         var extra = {};
         if (persona.id !== S.scope) {
           if (!persona.cardRef && !(p && p.v07Context)) await refreshPersonaCardRefs();
+          if (!(p && p.v07Context) && !persona.cardRef) {
+            toast("未获取到人设卡标识，请刷新后重试", "err");
+            return;
+          }
           if (persona.cardRef) extra.cardRef = persona.cardRef;
         }
+        persona._savingCoreCount = (persona._savingCoreCount || 0) + 1;
+        persona._loadReqSeq = (Number(persona._loadReqSeq) || 0) + 1;
         var res;
         try { res = await executeTool("core_write", args, extra); }
-        catch (error) { toast(v07Error(error), "err"); return; }
+        catch (error) {
+          persona._savingCoreCount = Math.max(0, (persona._savingCoreCount || 1) - 1);
+          toast(v07Error(error), "err");
+          return;
+        }
+        persona._savingCoreCount = Math.max(0, (persona._savingCoreCount || 1) - 1);
+        persona._loadReqSeq = (Number(persona._loadReqSeq) || 0) + 1;
         var resVal = v07Unwrap(res) || {};
         if (resVal.committed === false) {
           await refreshConflictsAfterUncommitted(persona, false, resVal);
           return;
         }
-        var clearDraftIfUnchanged = function () {
-          if (hadDraft && ui.coreDraftPersonaId === submittedId && (Number(ui.coreDraftSeq) || 0) === submittedSeq) {
-            ui.coreDraftPersonaId = null;
-            ui.coreDraft = undefined;
+        var finalizeDraft = function (nextBaseRev) {
+          var latest = ui.coreDrafts && ui.coreDrafts[draftKey] ? ui.coreDrafts[draftKey] : null;
+          if (hadDraft && latest && (Number(latest.seq) || 0) === submittedSeq) {
+            delete ui.coreDrafts[draftKey];
+            return false;
+          }
+          if (latest) {
+            if (nextBaseRev !== undefined && nextBaseRev !== null) latest.baseRevision = nextBaseRev;
             return true;
           }
           return false;
-        };
-        var hasNewerDraft = function () {
-          return ui.coreDraftPersonaId === submittedId && (!hadDraft || (Number(ui.coreDraftSeq) || 0) !== submittedSeq);
         };
         var writeRev = v07WriteReceiptRevision(resVal);
         if (writeRev !== null) {
           persona.coreBody = txt;
           persona.coreRevision = writeRev;
-          clearDraftIfUnchanged();
+          var hasNewer1 = finalizeDraft(writeRev);
           S.history.unshift({ id: "rpc-c-" + Date.now(), time: "刚刚", host: hm.badge, kind: "核心记忆修改", target: persona.name + " · 核心记忆", detail: "在管理面板更新了核心记忆正文", status: "已生效", canUndo: false, undone: false });
-          toast(hasNewerDraft() ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
+          toast(hasNewer1 ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
           return;
         }
         if (!(p && p.v07Context)) {
@@ -11984,22 +12495,23 @@ window.__ModuleLoader__.load({
               var readBody = v07CoreBodyOf(refView.l1);
               var remoteChanged = readBody !== txt;
               persona.coreBody = readBody;
+              persona.coreIndexText = v07CoreIndexOf(refView.l1);
               persona.coreRevision = refView.l1.revision;
-              clearDraftIfUnchanged();
+              var hasNewer2 = finalizeDraft(remoteChanged ? undefined : refView.l1.revision);
               S.history.unshift({ id: "rpc-c-" + Date.now(), time: "刚刚", host: hm.badge, kind: "核心记忆修改", target: persona.name + " · 核心记忆", detail: "在管理面板更新了核心记忆正文", status: "已生效", canUndo: false, undone: false });
               if (remoteChanged) {
-                toast(hasNewerDraft() ? "已保存，另一端在此期间更新了核心记忆；你的后续草稿已保留" : "已保存，但另一端在此期间更新了核心记忆，已为你刷新为最新版本", "warn");
+                toast(hasNewer2 ? "已保存，另一端在此期间更新了核心记忆；你的后续草稿已保留" : "已保存，但另一端在此期间更新了核心记忆，已为你刷新为最新版本", "warn");
               } else {
-                toast(hasNewerDraft() ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
+                toast(hasNewer2 ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
               }
               return;
             }
           } catch (refErr) { /* 读回失败时不强行篡改版本号 */ }
         }
         persona.coreBody = txt;
-        clearDraftIfUnchanged();
+        var hasNewer3 = finalizeDraft(undefined);
         S.history.unshift({ id: "rpc-c-" + Date.now(), time: "刚刚", host: hm.badge, kind: "核心记忆修改", target: persona.name + " · 核心记忆", detail: "在管理面板更新了核心记忆正文", status: "已生效", canUndo: false, undone: false });
-        toast(hasNewerDraft() ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
+        toast(hasNewer3 ? "核心记忆已保存，后续新增内容已保留为未保存草稿" : "核心记忆已保存");
       }
 
       function openEditTopicDialog(selected) {
@@ -12063,6 +12575,8 @@ window.__ModuleLoader__.load({
             readerBodyNode = h("pre", { className: "topic-reader-body" }, typeof selected.body === "string" ? selected.body : "");
           }
         }
+        var previewP = getPreviewPersonaObj();
+        var isPreviewOtherTopics = isPreviewingOtherPersona(previewP);
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" },
             h("div", { className: "si-row" }, h("h2", null, "专题记忆"), small(all.length + " 篇")),
@@ -12071,6 +12585,9 @@ window.__ModuleLoader__.load({
               btn("+ 新建专题", function () { if (!locked && canAdmin()) openDialog("newTopic", { title: "", summary: "", body: "", visibility: "private", group: "" }); }, "si-btn primary", { id: "btnNewTopic", disabled: locked })
             )
           ),
+          isPreviewOtherTopics ? h("div", { className: "si-banner warn", id: "bannerTopicsSessionScope" },
+            h("span", null, "专题管理始终对应当前对话人设「" + personaName(S.scope) + "」；如需管理「" + previewP.name + "」的专题，请先在「人设卡」页切换当前对话人设。")
+          ) : null,
           h("div", { className: "si-row" }, h("input", { id: "inpTopicSearch", type: "search", value: ui.topicSearch || "", placeholder: "搜索标题、简介或正文", style: { flex: 1, minWidth: "220px" }, onChange: function (e) { ui.topicSearch = e && e.target ? e.target.value : ""; paint(); } })),
           h("div", { className: "si-columns" + (ui.topicExpanded ? " expanded" : "") },
             h("div", { className: "col-groups" },
@@ -12104,7 +12621,7 @@ window.__ModuleLoader__.load({
                 small("内容更新 · " + (selected.updated || "") + " · 归属：" + groupNameOf(selected.group) + (selected.group ? "（收纳在分组内，助手查组时可见）" : "（独立专题，直接写入常驻目录）")),
                 h("div", { className: "si-row" },
                   btn("整理分组", function () { if (!locked && canAdmin()) openDialog("organizeTopic", { topicId: selected.id, group: selected.group || "" }); }, "si-btn", { id: "btnOrganizeTopicGroup", disabled: locked }),
-                  btn("归档", function () { if (!locked && canAdmin()) openDialog("archiveTopic", { topicId: selected.id }); }, "si-btn danger", { id: "btnArchiveTopic", disabled: locked })
+                  btn("归档", function () { if (!locked && canAdmin()) openDialog("archiveTopic", { topicId: selected.id }); }, "si-btn danger", { id: "btnArchiveTopic", disabled: locked || Boolean(!(p && p.v07Context) && selected._detailState === "error" && (selected._version === null || selected._version === undefined)) })
                 )
               )
             ])
@@ -12118,28 +12635,42 @@ window.__ModuleLoader__.load({
         return { x: Number(c && c.x !== undefined ? c.x : 110 + (idx % 3) * 225), y: Number(c && c.y !== undefined ? c.y : 190) };
       }
       function enterCluster(id) {
+        var previewP = getPreviewPersonaObj();
+        var isPreviewOther = isPreviewingOtherPersona(previewP);
+        var activeSparks = activeSparksList(previewP);
         ui.graphActiveCluster = id;
         var first = null;
         if (!ui.linkPickMode) {
-          first = S.sparks.find(function (s) { return s.cluster === id; });
+          first = activeSparks.find(function (s) { return s.cluster === id; });
           if (first) ui.selectedSparkId = first.id;
         }
         ui.graphZoom = 1;
         paint();
-        if (first && first._detailState === "unloaded") loadSparkDetail(first);
+        if (first && first._detailState === "unloaded") {
+          loadSparkDetail(first, isPreviewOther && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined);
+        }
       }
       function pickSpark(id) {
-        if (ui.linkPickMode && canAdmin()) {
+        var previewP = getPreviewPersonaObj();
+        var isPreviewOther = isPreviewingOtherPersona(previewP);
+        var activeSparks = activeSparksList(previewP);
+        if (ui.linkPickMode && canAdmin() && !isPreviewOther) {
           if (id === ui.linkSourceId) { toast("这是起点卡，请点击另一张卡（可切到其他簇选）", "warn"); return; }
           ui.linkPickedTargetId = id;
         }
         ui.selectedSparkId = id;
         paint();
-        var pickedSp = S.sparks.find(function (x) { return x.id === id; });
-        if (pickedSp && pickedSp._detailState === "unloaded") loadSparkDetail(pickedSp);
+        var pickedSp = activeSparks.find(function (x) { return x.id === id; });
+        if (pickedSp && pickedSp._detailState === "unloaded") {
+          loadSparkDetail(pickedSp, isPreviewOther && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined);
+        }
       }
       function startPick() {
-        if (!canAdmin() || !ui.selectedSparkId) return;
+        if (!canAdmin() || restricted() || !ui.selectedSparkId) return;
+        if (isPreviewingOtherPersona()) {
+          toast("预览其他人设卡时闪回图谱为只读，未执行修改", "warn");
+          return;
+        }
         ui.linkPickMode = true; ui.linkSourceId = ui.selectedSparkId; ui.linkPickedTargetId = null; ui.linkRelDraft = "";
         paint();
         toast("已进入选卡连线模式：直接点另一张卡，或返回簇总览切到其他簇再选");
@@ -12156,15 +12687,23 @@ window.__ModuleLoader__.load({
       }
       async function confirmLink(srcId, tgtId) {
         if (!canAdmin() || restricted()) return;
-        var src = S.sparks.find(function (x) { return x.id === srcId; });
-        var tgt = S.sparks.find(function (x) { return x.id === tgtId; });
+        var previewP = getPreviewPersonaObj();
+        if (isPreviewingOtherPersona(previewP)) {
+          cancelPick();
+          toast("预览其他人设卡时闪回图谱为只读，未执行修改", "warn");
+          return;
+        }
+        var activeSparks = activeSparksList(previewP);
+        var src = activeSparks.find(function (x) { return x.id === srcId; });
+        var tgt = activeSparks.find(function (x) { return x.id === tgtId; });
         if (!src || !tgt) return;
         var rel = String(ui.linkRelDraft || "").trim() || "手动关联";
         var linkArgs = { id: src.id, target: tgt.id, rel: rel };
         if (src.revision !== undefined && src.revision !== null) linkArgs.expectedRevision = src.revision;
+        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
         var linkRes;
         try {
-          linkRes = await executeTool("spark_link", linkArgs);
+          linkRes = await executeTool("spark_link", linkArgs, extra);
         } catch (error) { toast("连线未保存：" + plainTechText(String(error && error.message ? error.message : error)), "err"); return; }
         var nextRev = v07SparkReceiptRevision(linkRes);
         if (nextRev !== null) src.revision = nextRev;
@@ -12177,8 +12716,15 @@ window.__ModuleLoader__.load({
       }
       async function confirmUnlinkPair(srcId, tgtId) {
         if (!canAdmin() || restricted()) return;
-        var src = S.sparks.find(function (x) { return x.id === srcId; });
-        var tgt = S.sparks.find(function (x) { return x.id === tgtId; });
+        var previewP = getPreviewPersonaObj();
+        if (isPreviewingOtherPersona(previewP)) {
+          cancelPick();
+          toast("预览其他人设卡时闪回图谱为只读，未执行修改", "warn");
+          return;
+        }
+        var activeSparks = activeSparksList(previewP);
+        var src = activeSparks.find(function (x) { return x.id === srcId; });
+        var tgt = activeSparks.find(function (x) { return x.id === tgtId; });
         if (!src || !tgt) return;
         var from = src, to = tgt, rel = "";
         var found = manualOf(src).find(function (l) { return targetOf(l) === tgt.id; });
@@ -12190,9 +12736,10 @@ window.__ModuleLoader__.load({
         }
         var unlinkArgs = { id: from.id, target: to.id, rel: rel };
         if (from.revision !== undefined && from.revision !== null) unlinkArgs.expectedRevision = from.revision;
+        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
         var unlinkRes;
         try {
-          unlinkRes = await executeTool("spark_unlink", unlinkArgs);
+          unlinkRes = await executeTool("spark_unlink", unlinkArgs, extra);
         } catch (error) { toast("解开连线失败：" + plainTechText(String(error && error.message ? error.message : error)), "err"); return; }
         var nextRev = v07SparkReceiptRevision(unlinkRes);
         if (nextRev !== null) from.revision = nextRev;
@@ -12204,35 +12751,51 @@ window.__ModuleLoader__.load({
       }
       async function removeDirectLink(fromId, toId) {
         if (!canAdmin() || restricted()) return;
-        var cur = S.sparks.find(function (x) { return x.id === fromId; });
+        var previewP = getPreviewPersonaObj();
+        if (isPreviewingOtherPersona(previewP)) {
+          toast("预览其他人设卡时闪回图谱为只读，未执行修改", "warn");
+          return;
+        }
+        var activeSparks = activeSparksList(previewP);
+        var cur = activeSparks.find(function (x) { return x.id === fromId; });
         if (!cur) return;
         var old = manualOf(cur).find(function (l) { return targetOf(l) === toId; });
         if (!old) return;
         var rel = old.rel || "手动关联";
         var unlinkArgs = { id: fromId, target: toId, rel: rel };
         if (cur.revision !== undefined && cur.revision !== null) unlinkArgs.expectedRevision = cur.revision;
+        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
         var unlinkRes;
         try {
-          unlinkRes = await executeTool("spark_unlink", unlinkArgs);
+          unlinkRes = await executeTool("spark_unlink", unlinkArgs, extra);
         } catch (error) { toast("解开连线失败：" + plainTechText(String(error && error.message ? error.message : error)), "err"); return; }
         var nextRev = v07SparkReceiptRevision(unlinkRes);
         if (nextRev !== null) cur.revision = nextRev;
         cur.manualLinks = manualOf(cur).filter(function (l) { return targetOf(l) !== toId; });
         ui.lastLinkUndo = { fromId: fromId, toId: toId, rel: rel, wasAdd: false };
         paint();
-        toast("已解开连线：" + cur.title + " × " + (S.sparks.find(function (x) { return x.id === toId; }) || {}).title);
+        toast("已解开连线：" + cur.title + " × " + (activeSparks.find(function (x) { return x.id === toId; }) || {}).title);
       }
       async function undoLastLink() {
         if (!canAdmin() || restricted()) return;
+        var previewP = getPreviewPersonaObj();
+        if (isPreviewingOtherPersona(previewP)) {
+          ui.lastLinkUndo = null;
+          paint();
+          toast("预览其他人设卡时闪回图谱为只读，未执行修改", "warn");
+          return;
+        }
         var u = ui.lastLinkUndo;
         if (!u) return;
         var op = u.wasAdd ? "remove" : "add";
-        var src = S.sparks.find(function (x) { return x.id === u.fromId; });
+        var activeSparks = activeSparksList(previewP);
+        var src = activeSparks.find(function (x) { return x.id === u.fromId; });
         var undoArgs = { id: u.fromId, target: u.toId, rel: u.rel };
         if (src && src.revision !== undefined && src.revision !== null) undoArgs.expectedRevision = src.revision;
+        var extra = previewP && previewP.id !== S.scope && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined;
         var undoRes;
         try {
-          undoRes = await executeTool(op === "add" ? "spark_link" : "spark_unlink", undoArgs);
+          undoRes = await executeTool(op === "add" ? "spark_link" : "spark_unlink", undoArgs, extra);
         } catch (error) { toast("撤销连线失败：" + plainTechText(String(error && error.message ? error.message : error)), "err"); return; }
         if (src) {
           var nextRev = v07SparkReceiptRevision(undoRes);
@@ -12248,17 +12811,39 @@ window.__ModuleLoader__.load({
 
       function renderSparksPage() {
         if (hm.publicOnly || hm.revokedSession) return h("div", { className: "si-paper" }, h("h2", null, "闪回图谱"), h("p", null, "当前视角不可查看私人闪回卡片。"));
-        var canLink = canAdmin();
-        var activeCl = ui.graphActiveCluster ? S.sparkClusters.find(function (c) { return c.id === ui.graphActiveCluster; }) : null;
-        var selectedSpark = S.sparks.find(function (s) { return s.id === ui.selectedSparkId; }) || S.sparks[0] || null;
+        var previewPersonaObj = getPreviewPersonaObj();
+        var isPreviewOther = isPreviewingOtherPersona(previewPersonaObj);
+        var readonlyBanner = isPreviewOther
+          ? h("div", { className: "si-banner warn", id: "bannerSparksPreviewReadonly" },
+              h("span", null, "正在预览「" + previewPersonaObj.name + "」的闪回图谱（只读），连线或修改请先将当前对话切换至该人设卡")
+            )
+          : null;
+        if (isPreviewOther && previewPersonaObj._sparksState !== "loaded") {
+          var isSparksErr = previewPersonaObj._sparksState === "error";
+          return h("div", { className: "si-stack" },
+            h("div", { className: "si-between" }, h("h2", null, "闪回图谱 · " + previewPersonaObj.name)),
+            readonlyBanner,
+            isSparksErr
+              ? h("div", { className: "si-banner danger" },
+                  h("span", null, "闪回图谱加载失败：" + (previewPersonaObj._sparksError || "请重试")),
+                  btn("重试加载", function () { loadPersonaSparks(previewPersonaObj, { force: true }); }, "si-btn sm", { id: "btnRetryLoadPersonaSparks" })
+                )
+              : h("div", { className: "si-paper" }, small("正在加载「" + previewPersonaObj.name + "」的闪回图谱…"))
+          );
+        }
+        var activeSparks = activeSparksList(previewPersonaObj);
+        var activeClusters = activeSparkClustersList(previewPersonaObj);
+        var canLink = canAdmin() && !isPreviewOther;
+        var activeCl = ui.graphActiveCluster ? activeClusters.find(function (c) { return c.id === ui.graphActiveCluster; }) : null;
+        var selectedSpark = activeSparks.find(function (s) { return s.id === ui.selectedSparkId; }) || activeSparks[0] || null;
         var positions = {};
-        S.sparkClusters.forEach(function (c, idx) { positions[c.id] = clusterPos(c, idx); });
+        activeClusters.forEach(function (c, idx) { positions[c.id] = clusterPos(c, idx); });
         var clusterPairCount = {};
         var seenPairs = {};
-        S.sparks.forEach(function (s) {
+        activeSparks.forEach(function (s) {
           var targets = manualOf(s).map(targetOf).concat(autoOf(s));
           targets.forEach(function (tid) {
-            var t = S.sparks.find(function (x) { return x.id === tid; });
+            var t = activeSparks.find(function (x) { return x.id === tid; });
             if (!t || !s.cluster || !t.cluster || t.cluster === s.cluster) return;
             var pk = [s.id, t.id].sort().join("::");
             if (seenPairs[pk]) return;
@@ -12273,8 +12858,8 @@ window.__ModuleLoader__.load({
         if (!activeCl) {
           Object.keys(clusterPairCount).forEach(function (ck) {
             var ids = ck.split("::");
-            var a = S.sparkClusters.find(function (c) { return c.id === ids[0]; });
-            var b = S.sparkClusters.find(function (c) { return c.id === ids[1]; });
+            var a = activeClusters.find(function (c) { return c.id === ids[0]; });
+            var b = activeClusters.find(function (c) { return c.id === ids[1]; });
             if (!a || !b) return;
             var ap = positions[a.id], bp = positions[b.id];
             var mx = (ap.x + bp.x) / 2, my = (ap.y + bp.y) / 2;
@@ -12282,9 +12867,9 @@ window.__ModuleLoader__.load({
             svgKids.push(h("rect", { key: "cr" + ck, x: mx - 28, y: my - 10, width: 56, height: 20, rx: 10, fill: "var(--paper)", stroke: "var(--line)" }));
             svgKids.push(h("text", { key: "ct" + ck, x: mx, y: my + 4, textAnchor: "middle", fill: "var(--dim)", fontSize: 11 }, "跨簇 " + clusterPairCount[ck] + " 条"));
           });
-          S.sparkClusters.forEach(function (c) {
+          activeClusters.forEach(function (c) {
             var pos = positions[c.id];
-            var cnt = S.sparks.filter(function (s) { return s.cluster === c.id; }).length;
+            var cnt = activeSparks.filter(function (s) { return s.cluster === c.id; }).length;
             svgKids.push(h("g", { key: "cl" + c.id, className: "g-node", "data-enter-cluster": c.id, onClick: function () { enterCluster(c.id); }, style: { cursor: "pointer" } },
               h("circle", { cx: pos.x, cy: pos.y, r: 44, fill: c.soft || "#f3e8e8", stroke: c.color || "#c11b28", strokeWidth: 2 }),
               h("circle", { cx: pos.x, cy: pos.y, r: 23, fill: c.color || "#c11b28", fillOpacity: 0.78 }),
@@ -12294,21 +12879,21 @@ window.__ModuleLoader__.load({
           });
           sideCard = h("div", { className: "si-paper" },
             h("h3", null, "主题簇总览"),
-            small("点击画布中任意圆簇展开第二层，查看簇内卡片、跨簇连线，以及手动连线和解开连线。"),
-            h("div", { className: "si-stack", style: { gap: "6px" } }, S.sparkClusters.map(function (c) {
-              var cnt = S.sparks.filter(function (s) { return s.cluster === c.id; }).length;
+            small(isPreviewOther ? "当前为只读预览：点击画布中任意圆簇可查看该人设卡的簇内卡片与连线。" : "点击画布中任意圆簇展开第二层，查看簇内卡片、跨簇连线，以及手动连线和解开连线。"),
+            h("div", { className: "si-stack", style: { gap: "6px" } }, activeClusters.map(function (c) {
+              var cnt = activeSparks.filter(function (s) { return s.cluster === c.id; }).length;
               return btn([h("span", null, c.name), pill(cnt + " 张 ›", "gold")], function () { enterCluster(c.id); }, "si-btn", { key: "sb" + c.id, style: { justifyContent: "space-between" }, "data-enter-cluster": c.id });
             }))
           );
           headLeft = [h("h2", { key: "gh" }, "闪回图谱"), btn("第一层：全部主题簇（点圆簇进入第二层）", function () {}, "si-btn link", { key: "back", style: { cursor: "default" }, disabled: true })];
         } else {
-          var members = S.sparks.filter(function (s) { return s.cluster === activeCl.id; });
+          var members = activeSparks.filter(function (s) { return s.cluster === activeCl.id; });
           var memberIds = {};
           members.forEach(function (m) { memberIds[m.id] = true; });
           var cur = (selectedSpark && members.find(function (m) { return m.id === selectedSpark.id; })) || members[0] || null;
           if (cur) ui.selectedSparkId = cur.id;
-          var srcCard = ui.linkPickMode ? S.sparks.find(function (x) { return x.id === ui.linkSourceId; }) : null;
-          var pickedTarget = ui.linkPickMode && ui.linkPickedTargetId ? S.sparks.find(function (x) { return x.id === ui.linkPickedTargetId; }) : null;
+          var srcCard = ui.linkPickMode && canLink ? activeSparks.find(function (x) { return x.id === ui.linkSourceId; }) : null;
+          var pickedTarget = ui.linkPickMode && canLink && ui.linkPickedTargetId ? activeSparks.find(function (x) { return x.id === ui.linkPickedTargetId; }) : null;
           var externalList = [];
           var externalMap = {};
           var internalEdges = [];
@@ -12321,8 +12906,8 @@ window.__ModuleLoader__.load({
                 var k = [s.id, tid].sort().join("-m-");
                 if (!seen[k]) { seen[k] = true; var tb = members.find(function (x) { return x.id === tid; }); if (tb) internalEdges.push({ a: s, b: tb, manual: true }); }
               } else {
-                var t = S.sparks.find(function (x) { return x.id === tid; });
-                var extCl = t ? S.sparkClusters.find(function (c) { return c.id === t.cluster; }) : null;
+                var t = activeSparks.find(function (x) { return x.id === tid; });
+                var extCl = t ? activeClusters.find(function (c) { return c.id === t.cluster; }) : null;
                 if (extCl && !externalMap[extCl.id]) {
                   var ex = { cluster: extCl, x: 585, y: 115 + externalList.length * 145 };
                   externalMap[extCl.id] = ex; externalList.push(ex);
@@ -12335,8 +12920,8 @@ window.__ModuleLoader__.load({
                 var k = [s.id, tid].sort().join("-a-");
                 if (!seen[k]) { seen[k] = true; var tb = members.find(function (x) { return x.id === tid; }); if (tb) internalEdges.push({ a: s, b: tb, manual: false }); }
               } else {
-                var t = S.sparks.find(function (x) { return x.id === tid; });
-                var extCl = t ? S.sparkClusters.find(function (c) { return c.id === t.cluster; }) : null;
+                var t = activeSparks.find(function (x) { return x.id === tid; });
+                var extCl = t ? activeClusters.find(function (c) { return c.id === t.cluster; }) : null;
                 if (extCl && !externalMap[extCl.id]) {
                   var ex = { cluster: extCl, x: 585, y: 115 + externalList.length * 145 };
                   externalMap[extCl.id] = ex; externalList.push(ex);
@@ -12372,14 +12957,14 @@ window.__ModuleLoader__.load({
           var directEdges = [];
           if (cur) {
             manualOf(cur).forEach(function (ml) {
-              var t = S.sparks.find(function (x) { return x.id === targetOf(ml); });
+              var t = activeSparks.find(function (x) { return x.id === targetOf(ml); });
               if (t) directEdges.push({ dir: "指向", other: t, kind: "手动", rel: ml.rel || "手动关联", removable: true });
             });
             autoOf(cur).forEach(function (tid) {
-              var t = S.sparks.find(function (x) { return x.id === tid; });
+              var t = activeSparks.find(function (x) { return x.id === tid; });
               if (t) directEdges.push({ dir: "指向", other: t, kind: "自动", rel: "自动关联", removable: false });
             });
-            S.sparks.forEach(function (other) {
+            activeSparks.forEach(function (other) {
               if (!cur || other.id === cur.id) return;
               manualOf(other).forEach(function (ml) {
                 if (targetOf(ml) === cur.id) directEdges.push({ dir: "来自", other: other, kind: "手动", rel: ml.rel || "手动关联", removable: false });
@@ -12392,7 +12977,7 @@ window.__ModuleLoader__.load({
             cur._detailState === "error"
               ? h("div", { className: "si-banner danger" },
                 h("span", null, "加载闪回详情失败：" + (cur._detailError || "请重试")),
-                btn("重试加载", function () { loadSparkDetail(cur, { force: true }); }, "si-btn sm", { id: "btnRetrySparkDetail" })
+                btn("重试加载", function () { loadSparkDetail(cur, isPreviewOther && previewPersonaObj.cardRef ? { force: true, cardRef: previewPersonaObj.cardRef } : { force: true }); }, "si-btn sm", { id: "btnRetrySparkDetail" })
               )
               : (cur._detailState === "loading" || cur._detailState === "unloaded"
                 ? small("正在加载闪回正文…")
@@ -12411,16 +12996,20 @@ window.__ModuleLoader__.load({
             ),
             h("div", { className: "si-stack", style: { borderTop: "1px solid var(--line)", paddingTop: "10px" } },
               h("strong", { style: { fontSize: "13px" } }, "手动连线 / 断连"),
-              small("无需在长列表里翻找：点下方按钮后，直接在画布里点另一张卡（支持切到其他簇再点）。"),
-              ui.linkPickMode ? btn("退出选卡连线模式", cancelPick, "si-btn", { id: "btnCancelLinkPick" }) : btn("以此卡为起点，去画布选第二张卡", startPick, "si-btn primary sm", { id: "btnStartLinkPick", disabled: !canLink, title: canLink ? "" : "当前访问只能查看图谱，不能修改连线" })
+              isPreviewOther
+                ? small("当前正在只读预览「" + previewPersonaObj.name + "」的闪回图谱，连线或修改请先将当前对话切换至该人设卡。")
+                : [
+                    small("无需在长列表里翻找：点下方按钮后，直接在画布里点另一张卡（支持切到其他簇再点）。", { key: "lh" }),
+                    ui.linkPickMode ? btn("退出选卡连线模式", cancelPick, "si-btn", { key: "lb", id: "btnCancelLinkPick" }) : btn("以此卡为起点，去画布选第二张卡", startPick, "si-btn primary sm", { key: "lb", id: "btnStartLinkPick", disabled: !canLink, title: canLink ? "" : "当前访问只能查看图谱，不能修改连线" })
+                  ]
             )
           ) : h("div", { className: "si-paper" }, small("这个主题簇里还没有闪回卡片。"));
           headLeft = [btn("返回簇总览", function () { ui.graphActiveCluster = null; ui.graphZoom = 1; paint(); }, "si-btn", { key: "back", id: "btnGraphBack" }), small("全部 › " + activeCl.name, { key: "path" })];
         }
         var pickBar = null;
-        if (ui.linkPickMode && ui.linkSourceId) {
-          var src = S.sparks.find(function (x) { return x.id === ui.linkSourceId; });
-          var tgt = ui.linkPickedTargetId ? S.sparks.find(function (x) { return x.id === ui.linkPickedTargetId; }) : null;
+        if (ui.linkPickMode && ui.linkSourceId && canLink) {
+          var src = activeSparks.find(function (x) { return x.id === ui.linkSourceId; });
+          var tgt = ui.linkPickedTargetId ? activeSparks.find(function (x) { return x.id === ui.linkPickedTargetId; }) : null;
           if (src && !tgt) {
             pickBar = h("div", { className: "link-pick-bar" },
               h("span", null, "连线模式：起点卡「" + src.title + "」已选中 → 请在画布点击另一张卡（可点「返回簇总览」切到其他簇再选）"),
@@ -12432,11 +13021,11 @@ window.__ModuleLoader__.load({
             var linked = !!(fwd || bwd);
             pickBar = h("div", { className: "link-pick-bar" },
               h("span", null, linked ? ["当前已手动连线：" + src.title + " ↔ " + tgt.title, pill("已连线", "good")] : ["已选起点「" + src.title + "」和终点「" + tgt.title + "」"]),
-              linked ? btn("解开这条连线", function () { confirmUnlinkPair(src.id, tgt.id); }, "si-btn danger sm", { id: "btnConfirmUnlinkPair", disabled: !canAdmin() }) :
+              linked ? btn("解开这条连线", function () { confirmUnlinkPair(src.id, tgt.id); }, "si-btn danger sm", { id: "btnConfirmUnlinkPair", disabled: !canLink }) :
                 h("input", { id: "inpLinkRel", type: "text", value: ui.linkRelDraft || "", placeholder: "关系说明（可选）", onChange: function (e) { ui.linkRelDraft = e && e.target ? e.target.value : ""; paint(); } }),
               h("span", { className: "si-space" }),
               btn("重选第二张", function () { ui.linkPickedTargetId = null; ui.linkRelDraft = ""; paint(); }, "si-btn sm", { id: "btnRepickTarget" }),
-              btn("确认连线", function () { confirmLink(src.id, tgt.id); }, "si-btn primary sm", { id: "btnConfirmLinkPair", disabled: !canAdmin(), style: linked ? { display: "none" } : undefined }),
+              btn("确认连线", function () { confirmLink(src.id, tgt.id); }, "si-btn primary sm", { id: "btnConfirmLinkPair", disabled: !canLink, style: linked ? { display: "none" } : undefined }),
               btn("取消", cancelPick, "si-btn sm", { id: "btnCancelLinkPickTop" })
             );
           }
@@ -12451,11 +13040,12 @@ window.__ModuleLoader__.load({
               btn("复位", function () { ui.graphZoom = 1; paint(); }, "si-btn sm", { id: "btnZoomReset" })
             )
           ),
+          readonlyBanner,
           pickBar,
           h("div", { className: "si-decks", style: { gridTemplateColumns: "minmax(0,1fr) 290px" } },
             h("div", { className: "si-stack" },
               h("div", { className: "si-paper graph-box" },
-                h("div", { className: "si-between" }, h("h3", null, activeCl ? "簇内卡片 · " + activeCl.name : "活跃卡片"), small(activeCl ? "实线为手动连线，虚线为自动关联；先点卡片，再点「以此卡为起点」" : "第一层：全部主题簇（点圆簇进入第二层）")),
+                h("div", { className: "si-between" }, h("h3", null, activeCl ? "簇内卡片 · " + activeCl.name : "活跃卡片"), small(activeCl ? (isPreviewOther ? "实线为手动连线，虚线为自动关联（只读预览）" : "实线为手动连线，虚线为自动关联；先点卡片，再点「以此卡为起点」") : "第一层：全部主题簇（点圆簇进入第二层）")),
                 graphSvg,
                 h("div", { className: "si-between" }, small("── 实线：手动连线　╌╌ 虚线：自动关联"), small("缩放 " + Math.round(ui.graphZoom * 100) + "%"))
               )
@@ -12644,8 +13234,9 @@ window.__ModuleLoader__.load({
         if (!c || c.status === "resolved" || restricted() || S.trustedAdmin !== true || (c.kind === "persona" && hm.trustedAdmin !== true)) return;
         var cid = String(c.candidateId || c.id || "");
         var expectedRev = typeof c.currentRev === "string" && c.currentRev.length > 0 ? c.currentRev : null;
+        var conflictScope = (typeof c.scopeId === "string" && c.scopeId.length > 0) ? c.scopeId : S.scope;
         var payload = { candidateId: cid, resolution: "defer", expectedRev: expectedRev, operationId: newOpId() };
-        if (typeof S.scope === "string" && S.scope.length > 0) payload.scopeId = S.scope;
+        if (typeof conflictScope === "string" && conflictScope.length > 0) payload.scopeId = conflictScope;
         var res = await callV07("resolveConflict", payload);
         if (!res.ok) {
           toast("暂存冲突失败：" + (res.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(res.error)), "err");
@@ -12653,7 +13244,7 @@ window.__ModuleLoader__.load({
         }
         if (res.ok && res.value && res.value.ok === false) {
           if (res.value.latestCandidate) {
-            var updated = v07NormConflict(res.value.latestCandidate);
+            var updated = v07NormConflict(res.value.latestCandidate, conflictScope);
             Object.keys(updated).forEach(function (k) { c[k] = updated[k]; });
           }
           ui.staleBannerText = res.value.staleMessage || "内容在确认期间已有更新，请刷新后再确认。";
@@ -12672,6 +13263,7 @@ window.__ModuleLoader__.load({
         var label = conflictPlanLabel(choice);
         var cid = String(c.candidateId || c.id || "");
         var expectedRev = typeof c.currentRev === "string" && c.currentRev.length > 0 ? c.currentRev : null;
+        var conflictScope = (typeof c.scopeId === "string" && c.scopeId.length > 0) ? c.scopeId : S.scope;
         var payload = {
           candidateId: cid,
           resolution: choice,
@@ -12679,7 +13271,7 @@ window.__ModuleLoader__.load({
           operationId: newOpId()
         };
         if (choice === "manual-merge") payload.manualBody = text;
-        if (typeof S.scope === "string" && S.scope.length > 0) payload.scopeId = S.scope;
+        if (typeof conflictScope === "string" && conflictScope.length > 0) payload.scopeId = conflictScope;
         var res = await callV07("resolveConflict", payload);
         if (!res.ok) {
           toast("保存冲突处理失败：" + (res.unavailable ? "面板服务暂不可用，未保存更改" : v07Error(res.error)), "err");
@@ -12687,7 +13279,7 @@ window.__ModuleLoader__.load({
         }
         if (res.ok && res.value && res.value.ok === false) {
           if (res.value.latestCandidate) {
-            var updated = v07NormConflict(res.value.latestCandidate);
+            var updated = v07NormConflict(res.value.latestCandidate, conflictScope);
             Object.keys(updated).forEach(function (k) { c[k] = updated[k]; });
           }
           ui.staleBannerText = res.value.staleMessage || "内容在确认期间已有更新，请刷新后再确认。";
@@ -12704,34 +13296,44 @@ window.__ModuleLoader__.load({
         else if (choice === "manual-merge") c.current = text;
         else if (choice === "reject-both") c.current = String(c.rejectBothResult || c.current || "");
         if (c.kind === "persona" || c.kind === "core") {
-          var ps = S.personas.find(function (x) { return x.id === c.targetId; });
+          var matchedPersonaId = v07ConflictPersonaId(S, c) || conflictScope;
+          var ps = S.personas.find(function (x) { return x.id === matchedPersonaId; });
           if (ps) {
-            if (resolvedRev !== null) {
+            if (resolvedRev !== null && ps._loadState === "loaded") {
               if (c.kind === "persona") { ps.body = resolvedText; ps.revision = resolvedRev; }
               else { ps.coreBody = resolvedText; ps.coreRevision = resolvedRev; }
             } else if (!(p && p.v07Context)) {
               try {
                 if (ps.id !== S.scope && !ps.cardRef) await refreshPersonaCardRefs();
                 var rv = v07Unwrap(await rpc("getMemoryView", ps.id !== S.scope && ps.cardRef ? { cardRef: ps.cardRef } : {})) || {};
-                if (c.kind === "persona" && rv.l0 && typeof rv.l0.text === "string") {
+                if (rv.l0 && typeof rv.l0.text === "string") {
                   ps.body = rv.l0.text;
                   if (rv.l0.revision !== undefined) ps.revision = rv.l0.revision;
-                } else if (c.kind === "core" && rv.l1) {
+                }
+                if (rv.l1) {
                   ps.coreBody = v07CoreBodyOf(rv.l1);
+                  ps.coreIndexText = v07CoreIndexOf(rv.l1);
                   if (rv.l1.revision !== undefined) ps.coreRevision = rv.l1.revision;
-                } else {
+                }
+                if (rv.l0 || rv.l1) {
+                  ps._loaded = true;
+                  ps._loadState = "loaded";
+                  ps._loadError = "";
+                } else if (ps._loadState === "loaded") {
                   if (c.kind === "persona") ps.body = resolvedText;
                   else ps.coreBody = resolvedText;
                 }
               } catch (syncErr) {
-                if (c.kind === "persona") ps.body = resolvedText;
-                else ps.coreBody = resolvedText;
+                if (ps._loadState === "loaded") {
+                  if (c.kind === "persona") ps.body = resolvedText;
+                  else ps.coreBody = resolvedText;
+                }
               }
             } else {
               if (c.kind === "persona") ps.body = resolvedText;
               else ps.coreBody = resolvedText;
             }
-            var stillLocked = S.conflicts.some(function (x) { return x.id !== c.id && x.kind === "persona" && x.targetId === ps.id && x.status !== "resolved"; });
+            var stillLocked = S.conflicts.some(function (x) { return x.id !== c.id && x.kind === "persona" && x.status !== "resolved" && v07ConflictPersonaId(S, x) === ps.id; });
             if (!stillLocked) ps.frozen = false;
           }
         } else if (c.kind === "topic") {
@@ -12939,8 +13541,23 @@ window.__ModuleLoader__.load({
         } catch (refreshError) { /* 刷新签名失败不掩盖已成功提交 */ }
         return receipt;
       }
+      function renderSessionScopeBanner(bannerId, pageLabel) {
+        var previewP = getPreviewPersonaObj();
+        if (!isPreviewingOtherPersona(previewP)) return null;
+        return h("div", { className: "si-banner warn", id: bannerId },
+          h("span", null, "当前正在预览「" + previewP.name + "」，本页（" + pageLabel + "）展示的是当前对话人设「" + personaName(S.scope) + "」的数据。"),
+          btn("切回当前对话人设", function () {
+            ui.previewPersona = S.scope;
+            S.previewPersona = S.scope;
+            ui.previewCardSeq = (Number(ui.previewCardSeq) || 0) + 1;
+            resetTransientSparkUi();
+            paint();
+          }, "si-btn sm", { "data-switch-back-scope": "1" })
+        );
+      }
+
       async function recheckSuggestions() {
-        if (restricted() || !canAdmin()) return;
+        if (restricted() || !canAdmin() || isPreviewingOtherPersona()) return;
         try {
           var view = await rpc("getMemoryView", { includeDirectory: true, review: S._reviewMode || "all", archivedSparks: true });
           v07AdoptRealReview(S, view, { editingTopicId: currentEditingTopicId() });
@@ -12950,7 +13567,7 @@ window.__ModuleLoader__.load({
         } catch (error) { toast("重新检查失败：" + v07Error(error), "err"); }
       }
       async function setSuggestionAct(sg, next) {
-        if (restricted() || !canAdmin()) return;
+        if (restricted() || !canAdmin() || isPreviewingOtherPersona()) return;
         if (sg.status === "ignored" && next === "pending") {
           try { await rpc("onboardingMark", { expectedBinding: S._reviewBinding || S._directoryBinding || S.scope, review: S._reviewMode || "all", suggestionId: sg.id, decision: "restore" }); }
           catch (error) { toast("恢复建议失败：" + v07Error(error), "err"); return; }
@@ -12982,7 +13599,8 @@ window.__ModuleLoader__.load({
       function renderCurationPage() {
         var locked = hm.publicOnly || hm.revokedSession;
         if (locked) return h("div", { className: "si-stack" }, h("h2", null, "整理建议"), h("div", { className: "si-paper" }, small("当前仅可查看公开内容，不展示私人整理建议。")));
-        var noWrite = locked || !canAdmin();
+        var previewOther = isPreviewingOtherPersona();
+        var noWrite = locked || !canAdmin() || previewOther;
         var filter = suggestionFilterKey();
         var buckets = ["全部", "建议归组", "精简简介", "疑似重复", "长期未用", "稍后处理", "已忽略"];
         var list = S.suggestions.filter(function (s) { return matchSuggestion(s, filter); });
@@ -12999,6 +13617,7 @@ window.__ModuleLoader__.load({
               btn("手动整理专题", function () { go("topics"); }, "si-btn", { "data-goto": "topics", disabled: locked })
             )
           ),
+          renderSessionScopeBanner("bannerCurationSessionScope", "整理建议"),
           h("div", { className: "si-row", style: { gap: "6px", flexWrap: "wrap" } },
             buckets.map(function (b) { return btn(b, function () { ui.curationFilter = b; ui.curationRecheck = false; paint(); }, "si-seg-btn" + (filter === b ? " on" : ""), { "data-curation-filter": b, key: b }); })
           ),
@@ -13048,7 +13667,11 @@ window.__ModuleLoader__.load({
       }
 
       async function restoreTopic(t) {
-        if (!canAdmin() || hm.publicOnly || hm.revokedSession) return;
+        if (!canAdmin() || hm.publicOnly || hm.revokedSession || isPreviewingOtherPersona()) return;
+        if (!(p && p.v07Context) && (t._version === undefined || t._version === null)) {
+          toast("当前专题版本未就绪，请刷新后重试", "warn");
+          return;
+        }
         var fields = { kind: "archive-topic", topicKey: t.id, archive: false };
         if (S._directoryBinding) fields.expectedBinding = S._directoryBinding;
         if (t._version !== undefined && t._version !== null) fields.expectedVersion = t._version;
@@ -13063,6 +13686,7 @@ window.__ModuleLoader__.load({
       }
       function renderArchivedPage() {
         var locked = hm.publicOnly || hm.revokedSession;
+        var previewOther = isPreviewingOtherPersona();
         var tab = ui.archivedTab === "sparks" && !locked ? "sparks" : "topics";
         var topics = visibleTopics(true);
         var sparks = locked ? [] : S.archivedSparks;
@@ -13076,12 +13700,14 @@ window.__ModuleLoader__.load({
         var view = allList.slice((cur - 1) * per, cur * per);
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" }, h("h2", null, "已归档"), small("归档只是收起，不占日常常驻空间；需要时可以恢复到活跃。")),
+          renderSessionScopeBanner("bannerArchivedSessionScope", "已归档"),
           h("div", { className: "si-settings-seg" },
             btn("已归档专题（" + topics.length + "）", function () { ui.archivedTab = "topics"; ui.archivedTopicPage = 1; ui.expandedArchivedTopicId = null; ui.expandedArchivedSparkId = null; paint(); }, "si-seg-btn" + (!useSparks ? " on" : ""), { "data-archived-tab": "topics" }),
             btn("已归档闪回（" + sparks.length + "）", function () { if (locked) return; ui.archivedTab = "sparks"; ui.archivedSparkPage = 1; ui.expandedArchivedTopicId = null; ui.expandedArchivedSparkId = null; paint(); }, "si-seg-btn" + (useSparks ? " on" : ""), { "data-archived-tab": "sparks", disabled: locked })
           ),
           view.length === 0 ? h("div", { className: "si-paper" }, small(useSparks ? "还没有已归档的闪回卡片。" : "还没有已归档的专题。")) : h("div", { className: "si-stack" }, view.map(function (item) {
             var expanded = useSparks ? ui.expandedArchivedSparkId === item.id : ui.expandedArchivedTopicId === item.id;
+            var restoreVersionBlocked = Boolean(!useSparks && !(p && p.v07Context) && item._detailState === "error" && (item._version === null || item._version === undefined));
             return h("div", { className: "acc-item", key: item.id },
               h("div", { className: "acc-head", "data-acc-topic": useSparks ? undefined : item.id, "data-acc-spark": useSparks ? item.id : undefined, onClick: function () {
                 if (useSparks) {
@@ -13098,7 +13724,7 @@ window.__ModuleLoader__.load({
                   h("strong", null, item.title),
                   small(useSparks ? (item.summary || "") : ((item.summary || "") + " · 原归属：" + groupNameOf(item.group) + " · 约 " + Number(item.chars || String(item.body || "").length) + " 字"), { style: { display: "block", marginTop: "2px" } })
                 ),
-                useSparks ? small("当前版本不支持恢复") : btn("恢复到活跃", function (e) { if (e && e.stopPropagation) e.stopPropagation(); restoreTopic(item); }, "si-btn sm", { "data-restore-topic": item.id, disabled: locked || !canAdmin() })
+                useSparks ? small("当前版本不支持恢复") : btn("恢复到活跃", function (e) { if (e && e.stopPropagation) e.stopPropagation(); restoreTopic(item); }, "si-btn sm", { "data-restore-topic": item.id, disabled: locked || !canAdmin() || previewOther || restoreVersionBlocked })
               ),
               expanded ? (item._detailState === "error"
                 ? h("div", { className: "si-banner danger", style: { margin: "8px 12px" } },
@@ -13138,6 +13764,7 @@ window.__ModuleLoader__.load({
       function renderHistoryPage() {
         var locked = hm.publicOnly || hm.revokedSession;
         if (locked) return h("div", { className: "si-stack" }, h("h2", null, "最近变更"), h("div", { className: "si-paper" }, small("当前仅可查看公开内容，不展示私人变更记录。")));
+        var previewOther = isPreviewingOtherPersona();
         var tab = historyTabKey();
         var tabs = ["all", "persona", "topic", "spark", "access"];
         var list = S.history.filter(function (item) { return matchHistory(item, tab); });
@@ -13147,6 +13774,7 @@ window.__ModuleLoader__.load({
         var view = list.slice((cur - 1) * per, cur * per);
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" }, h("h2", null, "最近变更"), small("所有会影响记忆内容的保存与撤销记录，按时间倒序排列。")),
+          renderSessionScopeBanner("bannerHistorySessionScope", "最近变更"),
           h("div", { className: "si-settings-seg" }, tabs.map(function (k) {
             var cnt = S.history.filter(function (item) { return matchHistory(item, k); }).length;
             return btn(historyTabLabel(k) + "（" + cnt + "）", function () { ui.historyTab = k; ui.historyPage = 1; paint(); }, "si-seg-btn" + (tab === k ? " on" : ""), { "data-history-tab": k, key: k });
@@ -13165,7 +13793,7 @@ window.__ModuleLoader__.load({
                     h("td", null, h("strong", null, item.target || "")),
                     h("td", null, small(item.detail || "")),
                     h("td", null, pill(statusText, item.undone ? "dim" : (danger ? "danger" : "good"))),
-                    h("td", null, item.canUndo && !item.undone ? btn("撤销", function () { undoHistory(item, locked); }, "si-btn sm", { "data-undo": item.id, disabled: locked || !canAdmin() }) : "—")
+                    h("td", null, item.canUndo && !item.undone ? btn("撤销", function () { undoHistory(item, locked); }, "si-btn sm", { "data-undo": item.id, disabled: locked || !canAdmin() || previewOther }) : "—")
                   );
                 }))
               )
@@ -13180,7 +13808,7 @@ window.__ModuleLoader__.load({
         return ["never", "lowUse", "rounds"].indexOf(k) >= 0 ? k : "never";
       }
       async function addTriggerTerm(item) {
-        if (!canAdmin() || hm.publicOnly || hm.revokedSession) return;
+        if (!canAdmin() || hm.publicOnly || hm.revokedSession || isPreviewingOtherPersona()) return;
         var v = String(item.draft || "").trim();
         if (!v) { toast("请先输入一两个你平时会说的关键词", "warn"); return; }
         try {
@@ -13200,7 +13828,7 @@ window.__ModuleLoader__.load({
         toast("已为「" + item.title + "」补充触发词：" + v);
       }
       async function undoHistory(item, locked) {
-        if (locked || !canAdmin() || !item || item.undone || !item.canUndo) return;
+        if (locked || !canAdmin() || isPreviewingOtherPersona() || !item || item.undone || !item.canUndo) return;
         if (!item.runId) { toast("这条变更没有可撤销的自动整理记录", "warn"); return; }
         try { await rpc("undoAutoRun", { runId: item.runId }); }
         catch (error) { toast("撤销失败：" + v07Error(error), "err"); return; }
@@ -13226,6 +13854,8 @@ window.__ModuleLoader__.load({
         var rounds = Array.isArray(d.recentRounds) ? d.recentRounds : [];
         var tab = diagTabKey();
         var locked = hm.publicOnly || hm.revokedSession;
+        var previewOther = isPreviewingOtherPersona();
+        var noDiagWrite = locked || !canAdmin() || previewOther;
         var body = null;
         if (tab === "never") {
           var per = 5;
@@ -13244,8 +13874,8 @@ window.__ModuleLoader__.load({
                   ),
                   item.reason ? small(item.reason, { style: { display: "block", marginTop: "2px" } }) : null,
                   noTag ? h("div", { className: "si-row", style: { marginTop: "6px" } },
-                    h("input", { type: "text", "data-trig-draft": item.id, value: item.draft || "", disabled: locked || !canAdmin(), placeholder: "例如：琥珀、猫猫、绘本…（一两个平时会说的词）", style: { flex: 1, minWidth: "200px" }, onChange: function (e) { if (locked || !canAdmin()) return; item.draft = e && e.target ? e.target.value : ""; paint(); } }),
-                    btn("补充触发词", function () { addTriggerTerm(item); }, "si-btn primary sm", { "data-add-trig": item.id, disabled: locked || !canAdmin() })
+                    h("input", { type: "text", "data-trig-draft": item.id, value: item.draft || "", disabled: noDiagWrite, placeholder: "例如：琥珀、猫猫、绘本…（一两个平时会说的词）", style: { flex: 1, minWidth: "200px" }, onChange: function (e) { if (noDiagWrite) return; item.draft = e && e.target ? e.target.value : ""; paint(); } }),
+                    btn("补充触发词", function () { addTriggerTerm(item); }, "si-btn primary sm", { "data-add-trig": item.id, disabled: noDiagWrite })
                   ) : null
                 );
               })),
@@ -13317,6 +13947,7 @@ window.__ModuleLoader__.load({
         }
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" }, h("h2", null, "召回诊断"), small("只用大白话看运行状态，技术细节默认收起。")),
+          renderSessionScopeBanner("bannerDiagSessionScope", "召回诊断"),
           h("div", { className: "si-paper" },
             h("h3", null, "近 " + days + " 天运行体检"),
             h("div", { className: "health-grid" },
@@ -13458,7 +14089,25 @@ window.__ModuleLoader__.load({
         if (!found) next.push({ sessionId: sess.id, persona: target.id });
         try { await mutateConfig([{ op: "set", path: ["sessionPersonas"], value: next }]); }
         catch (error) { toast("切换会话人设失败：" + v07Error(error), "err"); return; }
+        var savedPersonaDrafts = ui.personaDrafts;
+        var savedCoreDrafts = ui.coreDrafts;
+        var isCurrentSess = Boolean(sess && sess.id && sess.id === sid);
         sess.boundPersona = target.id;
+        if (isCurrentSess && !(p && p.v07Context)) {
+          try {
+            await loadReal();
+            if (savedPersonaDrafts) ui.personaDrafts = savedPersonaDrafts;
+            if (savedCoreDrafts) ui.coreDrafts = savedCoreDrafts;
+            var refreshedSess = S.sessions.find(function (s) { return s.id === sess.id; });
+            if (refreshedSess) refreshedSess.boundPersona = target.id;
+            ui.previewPersona = target.id;
+            S.previewPersona = target.id;
+            ui.previewCardSeq = (Number(ui.previewCardSeq) || 0) + 1;
+            resetTransientSparkUi();
+          } catch (reloadErr) {
+            /* 刷新失败不掩盖已提交的会话切换 */
+          }
+        }
         closeDialogIf(submittedDlg);
         toast("已将该对话切换为「" + target.name + "」，下一轮对话生效");
       }
@@ -13510,9 +14159,11 @@ window.__ModuleLoader__.load({
         var resVal = v07Unwrap(res) || {};
         var newRev = typeof resVal.revision === "string" ? resVal.revision : (resVal.card && resVal.card.revision !== undefined ? resVal.card.revision : null);
         var id = name;
-        S.personas.push(v07NormalizePersona({ id: id, name: name, body: body, revision: newRev, coreRevision: null, _loaded: true, sharedToAg: false, grants: [] }));
+        S.personas.push(v07NormalizePersona({ id: id, name: name, body: body, coreIndexText: "当前人设卡暂未生成常驻专题目录。", revision: newRev, coreRevision: null, _loaded: true, _sparksState: "unloaded", sharedToAg: false, grants: [] }));
         ui.previewPersona = id;
         S.previewPersona = id;
+        ui.previewCardSeq = (Number(ui.previewCardSeq) || 0) + 1;
+        resetTransientSparkUi();
         await refreshPersonaCardRefs();
         closeDialogIf(submittedDlg);
         toast("已新建人设卡「" + name + "」");
@@ -13653,6 +14304,10 @@ window.__ModuleLoader__.load({
       async function confirmArchiveTopic(at) {
         if (!at || !canAdmin() || restricted()) return;
         var submittedDlg = dialogRef.current;
+        if (!(p && p.v07Context) && (at._version === undefined || at._version === null)) {
+          toast("当前专题版本未就绪，请刷新后重试", "warn");
+          return;
+        }
         var fields = { kind: "archive-topic", topicKey: at.id, archive: true };
         if (S._directoryBinding) fields.expectedBinding = S._directoryBinding;
         if (at._version !== undefined && at._version !== null) fields.expectedVersion = at._version;
@@ -13992,13 +14647,42 @@ window.__ModuleLoader__.load({
         if (kind === "search") {
           var q = String(d.query || "").trim().toLowerCase();
           var results = [];
+          var joinSearchStr = function (parts) {
+            return parts.filter(function (x) { return typeof x === "string" && x.length > 0; }).join(" ").toLowerCase();
+          };
           if (q) {
-            visiblePersonas().forEach(function (pp) { if ((pp.name + " " + pp.body + " " + pp.coreBody).toLowerCase().indexOf(q) >= 0) results.push("人设卡 · " + pp.name); });
-            S.topics.filter(function (tt) { return !restricted() || tt.visibility === "public"; }).forEach(function (tt) { if ((tt.title + " " + tt.summary + " " + tt.body).toLowerCase().indexOf(q) >= 0) results.push((restricted() ? "公开专题 · " : "专题记忆 · ") + tt.title); });
+            visiblePersonas().forEach(function (pp) {
+              var parts = [pp.name];
+              if (pp._loadState === "loaded") {
+                if (typeof pp.body === "string") parts.push(pp.body);
+                if (typeof pp.coreBody === "string") parts.push(pp.coreBody);
+              }
+              if (joinSearchStr(parts).indexOf(q) >= 0) results.push("人设卡 · " + pp.name);
+            });
+            S.topics.filter(function (tt) { return !restricted() || tt.visibility === "public"; }).forEach(function (tt) {
+              var parts = [tt.title, tt.summary];
+              if (tt._detailState === "loaded" && typeof tt.body === "string") parts.push(tt.body);
+              if (joinSearchStr(parts).indexOf(q) >= 0) results.push((restricted() ? "公开专题 · " : "专题记忆 · ") + tt.title);
+            });
             if (!restricted()) {
-              S.sparks.forEach(function (ss) { if ((ss.title + " " + ss.content).toLowerCase().indexOf(q) >= 0) results.push("闪回卡片 · " + ss.title); });
-              S.archivedSparks.forEach(function (ss) { if ((ss.title + " " + ss.content).toLowerCase().indexOf(q) >= 0) results.push("已归档闪回 · " + ss.title); });
-              S.conflicts.forEach(function (cc) { if (cc.status !== "resolved" && ((cc.targetLabel || "") + " " + cc.summary).toLowerCase().indexOf(q) >= 0) results.push("待处理冲突 · " + cc.targetLabel); });
+              var searchPersona = getPreviewPersonaObj();
+              var searchSparks = (!isPreviewingOtherPersona(searchPersona) || searchPersona._sparksState === "loaded")
+                ? activeSparksList(searchPersona)
+                : [];
+              var sparkOwnerSuffix = searchPersona && searchPersona.name ? ("（" + searchPersona.name + "）") : "";
+              searchSparks.forEach(function (ss) {
+                var parts = [ss.title, ss.summary];
+                if (ss._detailState === "loaded" && typeof ss.content === "string") parts.push(ss.content);
+                if (joinSearchStr(parts).indexOf(q) >= 0) results.push("闪回卡片 · " + ss.title + sparkOwnerSuffix);
+              });
+              S.archivedSparks.forEach(function (ss) {
+                var parts = [ss.title, ss.summary];
+                if (ss._detailState === "loaded" && typeof ss.content === "string") parts.push(ss.content);
+                if (joinSearchStr(parts).indexOf(q) >= 0) results.push("已归档闪回 · " + ss.title);
+              });
+              S.conflicts.forEach(function (cc) {
+                if (cc.status !== "resolved" && joinSearchStr([cc.targetLabel, cc.summary]).indexOf(q) >= 0) results.push("待处理冲突 · " + cc.targetLabel);
+              });
             }
           }
           return {

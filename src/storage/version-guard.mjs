@@ -109,6 +109,47 @@ function validateDataRoot(dataRoot, field = "dataRoot") {
   }
 }
 
+const TRANSIENT_READ_IO = new Set(["EPERM", "EBUSY"]);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readManifestFileWithRetry(filePath, attempts = 8, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fsp.readFile(filePath, "utf8");
+    } catch (error) {
+      last = error;
+      if (!TRANSIENT_READ_IO.has(error?.code) || i + 1 >= attempts) throw error;
+      await sleep(delayMs * (i + 1));
+    }
+  }
+  throw last;
+}
+
+async function inspectManifestIfPresent(realRoot, manifestPath) {
+  const realManifestPath = path.join(realRoot, LIBRARY_MANIFEST_FILE);
+  let manifestStat = null;
+  try { manifestStat = await fsp.lstat(realManifestPath); }
+  catch (error) {
+    if (error?.code === "ENOENT") return null;
+    return { kind: "invalid-manifest", writable: false, root: realRoot, manifestPath, reason: error?.code ?? "manifest-unreadable" };
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    return { kind: "invalid-manifest", writable: false, root: realRoot, manifestPath, reason: "manifest-not-regular-file" };
+  }
+  let payload;
+  try { payload = JSON.parse(await readManifestFileWithRetry(realManifestPath)); }
+  catch (error) { return { kind: "invalid-manifest", writable: false, root: realRoot, manifestPath, reason: error instanceof SyntaxError ? "manifest-invalid-json" : (error?.code ?? "manifest-unreadable") }; }
+  const verdict = validateManifest(payload);
+  if (!verdict.ok) {
+    return { kind: verdict.kind, writable: false, root: realRoot, manifestPath, reason: verdict.reason, state: verdict.state, manifest: payload };
+  }
+  return { kind: "v07", writable: true, root: realRoot, manifestPath, manifest: payload };
+}
+
 /** 检查某个库根的版本状态；不修改任何文件。 */
 export async function inspectLibrary(dataRoot) {
   validateDataRoot(dataRoot);
@@ -123,33 +164,39 @@ export async function inspectLibrary(dataRoot) {
     return { kind: "root-invalid", writable: false, root: dataRoot, manifestPath, reason: "root-not-directory" };
   }
   const realRoot = await fsp.realpath(dataRoot);
-  let manifestStat = null;
-  try { manifestStat = await fsp.lstat(path.join(realRoot, LIBRARY_MANIFEST_FILE)); }
-  catch (error) { if (error?.code !== "ENOENT") return { kind: "invalid-manifest", writable: false, root: realRoot, manifestPath, reason: error?.code ?? "manifest-unreadable" }; }
-  if (manifestStat !== null) {
-    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
-      return { kind: "invalid-manifest", writable: false, root: realRoot, manifestPath, reason: "manifest-not-regular-file" };
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const manifestResult = await inspectManifestIfPresent(realRoot, manifestPath);
+    if (manifestResult !== null) return manifestResult;
+    let entries;
+    try { entries = await fsp.readdir(realRoot); }
+    catch (error) { return { kind: "root-invalid", writable: false, root: realRoot, manifestPath, reason: error?.code ?? "root-unreadable" }; }
+    // 并发冷启动 TOCTOU：lstat(manifest) 得 ENOENT 后，并发初始化者恰好发布了
+    // .shiori-library.json 或正处于 .shiori-library.json.tmp-* 排他发布窗口，
+    // 必须短退避重读清单，绝不能把刚出现的 .shiori-library.json 误判为 unknown-content。
+    const sawManifest = entries.includes(LIBRARY_MANIFEST_FILE);
+    const sawManifestTmp = entries.some((name) => name.startsWith(MANIFEST_TMP_PREFIX));
+    if (sawManifest) {
+      const retryManifest = await inspectManifestIfPresent(realRoot, manifestPath);
+      if (retryManifest !== null) return retryManifest;
+      if (attempt + 1 < maxAttempts) {
+        await sleep(10 * (attempt + 1));
+        continue;
+      }
+    } else if (sawManifestTmp && attempt + 1 < maxAttempts) {
+      await sleep(10 * (attempt + 1));
+      continue;
     }
-    let payload;
-    try { payload = JSON.parse(await fsp.readFile(path.join(realRoot, LIBRARY_MANIFEST_FILE), "utf8")); }
-    catch (error) { return { kind: "invalid-manifest", writable: false, root: realRoot, manifestPath, reason: error instanceof SyntaxError ? "manifest-invalid-json" : (error?.code ?? "manifest-unreadable") }; }
-    const verdict = validateManifest(payload);
-    if (!verdict.ok) {
-      return { kind: verdict.kind, writable: false, root: realRoot, manifestPath, reason: verdict.reason, state: verdict.state, manifest: payload };
+    const contentEntries = entries.filter((name) => !isRuntimeOnlyName(name) && name !== LIBRARY_MANIFEST_FILE);
+    if (contentEntries.length === 0) {
+      return { kind: "empty", writable: false, root: realRoot, manifestPath, entries: [], reason: "fresh-library" };
     }
-    return { kind: "v07", writable: true, root: realRoot, manifestPath, manifest: payload };
+    if (contentEntries.every((name) => LEGACY_DATA_NAMES.has(name))) {
+      return { kind: "legacy-0.6", writable: false, root: realRoot, manifestPath, entries: contentEntries, reason: "legacy-0.6-library" };
+    }
+    return { kind: "unknown-content", writable: false, root: realRoot, manifestPath, entries: contentEntries, reason: "unmarked-library-content" };
   }
-  let entries;
-  try { entries = await fsp.readdir(realRoot); }
-  catch (error) { return { kind: "root-invalid", writable: false, root: realRoot, manifestPath, reason: error?.code ?? "root-unreadable" }; }
-  const contentEntries = entries.filter((name) => !isRuntimeOnlyName(name));
-  if (contentEntries.length === 0) {
-    return { kind: "empty", writable: false, root: realRoot, manifestPath, entries: [], reason: "fresh-library" };
-  }
-  if (contentEntries.every((name) => LEGACY_DATA_NAMES.has(name))) {
-    return { kind: "legacy-0.6", writable: false, root: realRoot, manifestPath, entries: contentEntries, reason: "legacy-0.6-library" };
-  }
-  return { kind: "unknown-content", writable: false, root: realRoot, manifestPath, entries: contentEntries, reason: "unmarked-library-content" };
+  return { kind: "empty", writable: false, root: realRoot, manifestPath, entries: [], reason: "fresh-library" };
 }
 
 function freshManifest(nowMs, origin = "fresh") {

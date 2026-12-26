@@ -69,6 +69,7 @@ export function directoryForPanel(snapshot, entries, binding) {
       visibility: (t.visibility === "public" || t.extra?.visibility === "public") ? "public" : "private",
       indexVisibility: t.indexVisibility ?? "follow", groupLocked: t.groupLocked ?? false,
       pinned: t.pinned, archived: !!t.archivedAt, retention: t.retention,
+      version: t.revision,
       writableScope: t.scopeId === snapshot.activeScopeId,
     })),
     history,

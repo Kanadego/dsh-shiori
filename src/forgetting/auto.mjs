@@ -917,13 +917,44 @@ export function createAutoEngine(deps = {}) {
     return normalized;
   }
 
-  /** 执行宿主可写守卫：HOST_LOCKED / shadow 不执行 auto（§6.2）。 */
-  function assertWritableForAuto(where) {
+  /**
+   * 实时探测宿主写权状态：
+   * 优先调用 readonlyGuard.assertWritable() 做实时校验（防止恢复挂起/只读切换后
+   * 缓存滞后，并在恢复完成后无需重启自动恢复可写）；无 assertWritable 时回退读取 status()。
+   */
+  function probeHostWritableForAuto() {
     const guard = typeof readonlyGuard === "function" ? readonlyGuard() : readonlyGuard;
-    if (guard === undefined || guard === null) return;
-    const status = typeof guard.status === "function" ? guard.status() : null;
-    if (status !== null && status.writable === false) {
-      throw invalidState(`${where}: 只读宿主（HOST_LOCKED）不执行 auto`, { holder: status?.holder ?? null });
+    if (guard === undefined || guard === null) return { writable: true, status: null, error: null };
+    if (typeof guard.assertWritable === "function") {
+      try {
+        const live = guard.assertWritable();
+        const liveStatus = live && typeof live === "object"
+          ? live
+          : (typeof guard.status === "function" ? guard.status() : null);
+        if (liveStatus !== null && liveStatus.writable === false) {
+          return { writable: false, status: liveStatus, error: null };
+        }
+        return { writable: true, status: liveStatus, error: null };
+      } catch (error) {
+        const status = typeof guard.status === "function" ? guard.status() : null;
+        return { writable: false, status, error };
+      }
+    }
+    const cachedStatus = typeof guard.status === "function" ? guard.status() : null;
+    if (cachedStatus !== null && cachedStatus.writable === false) {
+      return { writable: false, status: cachedStatus, error: null };
+    }
+    return { writable: true, status: cachedStatus, error: null };
+  }
+
+  /** 执行宿主可写守卫：HOST_LOCKED / shadow / 恢复挂起不执行 auto（§6.2）。 */
+  function assertWritableForAuto(where) {
+    const probe = probeHostWritableForAuto();
+    if (!probe.writable) {
+      throw invalidState(`${where}: 只读宿主（HOST_LOCKED）不执行 auto`, {
+        holder: probe.status?.holder ?? null,
+        reason: probe.status?.reason ?? probe.error?.details?.reason ?? probe.error?.code ?? null,
+      });
     }
   }
 
@@ -1143,7 +1174,8 @@ export function createAutoEngine(deps = {}) {
       if (activeMode === "off") {
         throw invalidState("auto mode=off：只记账不计算，评估被拒绝（面板切到 suggest/auto 后再试）", { mode: activeMode });
       }
-      const ledgerStore = requireStore("evaluate");
+      const initialWritable = probeHostWritableForAuto();
+      const ledgerStore = initialWritable.writable ? requireStore("evaluate") : store;
       const pure = await evaluatePure({ scopeId });
       const view = evaluationView(scopeId, trigger, pure);
       if (pure.fuse.fused) {
@@ -1154,6 +1186,25 @@ export function createAutoEngine(deps = {}) {
           at: pure.now,
         });
         return { ...view, fused: true };
+      }
+      const writableBeforePersist = initialWritable.writable
+        ? probeHostWritableForAuto()
+        : initialWritable;
+      if (!writableBeforePersist.writable) {
+        // 只读 / 恢复挂起态仍支持纯只读评估（§6.2），但绝不调用 leaseGuardChecker.check("write")
+        // 且绝不落盘 markEvaluated()，保障 dataRoot 与 stateRoot 零新增/改写文件。
+        diag({
+          kind: "auto-eval-readonly",
+          scopeId,
+          trigger,
+          at: pure.now,
+          reason: writableBeforePersist.status?.reason
+            ?? writableBeforePersist.error?.details?.reason
+            ?? writableBeforePersist.error?.code
+            ?? "readonly",
+          candidates: { cool: pure.candidates.cool.length, restore: pure.candidates.restore.length },
+        });
+        return { ...view, fused: false };
       }
       await leaseGuardChecker.check("write", { phase: "auto-eval-ledger" });
       await ledgerStore.markEvaluated(scopeId, pure.now, trigger);

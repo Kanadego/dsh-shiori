@@ -927,3 +927,47 @@ test("undo-guard：另一端已改/提交竞争 → REVISION_CONFLICT 明确拒�
   assert.equal(listed.find((entry) => entry.operationId === "op-race").status, "committed");
   assert.equal(listed.find((entry) => entry.operationId === "op-conflict").history.length, 2);
 });
+
+test("C-BUG-06 回归：inspectLibrary 并发冷启动 TOCTOU（清单/临时文件发布窗口）返回 v07，绝不误判 unknown-content", async (t) => {
+  // 1) 临时清单文件在场并迅速发布为正式清单：inspectLibrary 短退避重读后识别为 v07
+  const root = await tempRoot(t, "cbug06-toctou-tmp");
+  const tmpManifest = path.join(root, `.${LIBRARY_MANIFEST_FILE}.tmp-99999-race`);
+  const realManifest = path.join(root, LIBRARY_MANIFEST_FILE);
+  const iso = new Date().toISOString();
+  const payload = JSON.stringify({
+    schema: "shiori-library",
+    productVersion: "0.7",
+    formatVersion: 2,
+    state: "ready",
+    origin: "fresh",
+    createdAt: iso,
+    updatedAt: iso,
+  }, null, 2) + "\n";
+  await fsp.writeFile(tmpManifest, payload, "utf8");
+  const publishTimer = setTimeout(async () => {
+    await fsp.rename(tmpManifest, realManifest).catch(() => {});
+  }, 15);
+  t.after(() => clearTimeout(publishTimer));
+  const inspected = await inspectLibrary(root);
+  assert.equal(inspected.kind, "v07", `expected v07 during concurrent manifest publication, got ${JSON.stringify(inspected)}`);
+  assert.equal(inspected.writable, true);
+
+  // 2) 多轮并发 createVersionGuard + inspectLibrary 竞态：只允许看到 empty 或 v07，绝不允许出现 unknown-content
+  for (let round = 0; round < 10; round += 1) {
+    const raceRoot = await tempRoot(t, `cbug06-race-${round}`);
+    const [guard, ...views] = await Promise.all([
+      createVersionGuard({ dataRoot: raceRoot, heartbeatMs: 1000, staleMs: 3000, takeoverMs: 10000 }),
+      inspectLibrary(raceRoot),
+      inspectLibrary(raceRoot),
+      inspectLibrary(raceRoot),
+    ]);
+    t.after(() => guard.stop().catch(() => {}));
+    for (const view of views) {
+      assert.ok(
+        view.kind === "empty" || view.kind === "v07",
+        `round ${round}: inspectLibrary must never misclassify concurrent init as ${view.kind} (${JSON.stringify(view)})`,
+      );
+    }
+    await guard.stop();
+  }
+});

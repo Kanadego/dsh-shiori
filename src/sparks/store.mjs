@@ -91,16 +91,19 @@ import {
   validateScopeId, validateOperationId, assertNoCaseCollision,
   assertNoEscapeViaSymlink, assertRealInsideRoot,
 } from '../storage/paths.mjs';
-import { withLock } from '../storage/lockfile.mjs';
+import { withLock, inspectExternalHolder } from '../storage/lockfile.mjs';
 import {
   SparkStoreError, invalidInput, invalidState, revisionConflict, notFound, unsupported, wrapIoError,
 } from './errors.mjs';
 
-// 0.7-08：统一 .shiori-tx 协调目录的恢复未完成标记（tx-coordinator 的
-// recovery-incomplete.json + write-coordinator 的四类恢复标记）。Spark 写入口
-// 在落盘前对所属 dataRoot 做 fail-closed 检查：存在任一标记即拒绝新写，直到
-// 协调器完成恢复清除标记。
+// 0.7-08：统一 .shiori-tx 协调目录的写前 fail-closed 门禁（tx-coordinator 的
+// recovery-incomplete.json + write-coordinator 的四类恢复标记 + state.json 完整性与
+// 状态校验）。Spark 写入口在落盘前对所属 dataRoot 做 fail-closed 检查：存在任一恢复
+// 标记或 state.json 缺失/损坏/非 idle(ready) 一律拒绝新写，直到协调器完成恢复。
 const TX_COORD_DIR_NAME = '.shiori-tx';
+const TX_COORD_STATE_FILE = 'state.json';
+const TX_COORD_SCHEMA = 'shiori-write-coordination';
+const TX_COORD_STATUSES = new Set(['idle', 'committing', 'recovering', 'recovery-incomplete']);
 const SPARK_RECOVERY_MARKERS = new Set([
   'recovery-incomplete.json',
   'recovery-pending',
@@ -109,15 +112,190 @@ const SPARK_RECOVERY_MARKERS = new Set([
   'migration-pending',
 ]);
 
-async function pendingRecoveryMarkers(dataRootReal) {
-  let entries;
-  try {
-    entries = await fsp.readdir(path.join(dataRootReal, TX_COORD_DIR_NAME));
-  } catch (err) {
-    if (err?.code === 'ENOENT') return [];
-    throw wrapIoError('检查 .shiori-tx 恢复标记', err);
+async function readTxStateTextWithRetry(statePath, attempts = 20, delayMs = 5) {
+  let last;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fsp.readFile(statePath, 'utf8');
+    } catch (err) {
+      last = err;
+      if (!TRANSIENT_IO.has(err?.code) || i + 1 >= attempts) throw err;
+      await sleep(delayMs);
+    }
   }
-  return entries.filter((name) => SPARK_RECOVERY_MARKERS.has(name)).sort();
+  throw last;
+}
+
+function validateTxCoordStateForSpark(payload) {
+  if (!isPlainObject(payload)) {
+    return { ok: false, code: 'TX_COORDINATOR_UNAVAILABLE', reason: 'state-invalid', message: 'state.json 不是合法 JSON 对象' };
+  }
+  if (payload.schema === TX_COORD_SCHEMA) {
+    if (payload.formatVersion !== 1 || payload.writeMode !== 'transaction'
+      || !Number.isInteger(payload.generation) || payload.generation < 1
+      || typeof payload.updatedAt !== 'string' || payload.updatedAt.length === 0) {
+      return { ok: false, code: 'TX_COORDINATOR_UNAVAILABLE', reason: 'state-invalid', message: 'write-coordinator state.json 字段非法' };
+    }
+    if (payload.state !== 'ready') {
+      return {
+        ok: false,
+        code: 'RECOVERY_INCOMPLETE',
+        reason: 'state-not-ready',
+        status: payload.state ?? null,
+        transient: payload.state === 'committing' || payload.state === 'recovering',
+        message: `协调状态为 ${JSON.stringify(payload.state)}（期望 "ready"）`,
+      };
+    }
+    return { ok: true };
+  }
+  if (payload.schema === undefined && payload.version === 1) {
+    if (!Number.isInteger(payload.seq) || payload.seq < 0
+      || typeof payload.status !== 'string' || !TX_COORD_STATUSES.has(payload.status)
+      || typeof payload.updatedAt !== 'string' || payload.updatedAt.length === 0
+      || (payload.operationId !== null && payload.operationId !== undefined && typeof payload.operationId !== 'string')) {
+      return { ok: false, code: 'TX_COORDINATOR_UNAVAILABLE', reason: 'state-invalid', message: 'tx-coordinator state.json 字段非法' };
+    }
+    if (payload.status === 'idle') return { ok: true };
+    if (payload.status === 'recovery-incomplete') {
+      return {
+        ok: false,
+        code: 'RECOVERY_INCOMPLETE',
+        reason: 'recovery-incomplete',
+        status: payload.status,
+        transient: false,
+        message: '协调状态为 "recovery-incomplete"，必须先完成事务恢复才能写入',
+      };
+    }
+    return {
+      ok: false,
+      code: 'RECOVERY_INCOMPLETE',
+      reason: 'state-not-ready',
+      status: payload.status,
+      transient: payload.status === 'committing' || payload.status === 'recovering',
+      message: `协调状态为 ${JSON.stringify(payload.status)}（期望 "idle"）`,
+    };
+  }
+  return { ok: false, code: 'TX_COORDINATOR_UNAVAILABLE', reason: 'state-schema-unknown', message: `未知协调状态 schema/version` };
+}
+
+async function assertTxCoordWritableForSpark(dataRootReal, kind, { timeoutMs = 10_000, retryMs = 50 } = {}) {
+  const txDir = path.join(dataRootReal, TX_COORD_DIR_NAME);
+  const statePath = path.join(txDir, TX_COORD_STATE_FILE);
+  const deadline = Date.now() + timeoutMs;
+
+  for (;;) {
+    let dirStat;
+    try {
+      dirStat = await fsp.lstat(txDir);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `spark store 拒绝写入：无法检查 dataRoot/.shiori-tx（${err?.message ?? err}）`,
+        { dataRoot: dataRootReal, txDir, reason: 'coord-unreadable', ioCode: err?.code ?? null, kind },
+      );
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        'spark store 拒绝写入：dataRoot/.shiori-tx 不是普通目录',
+        { dataRoot: dataRootReal, txDir, reason: 'coord-not-directory', kind },
+      );
+    }
+
+    let entries;
+    try {
+      entries = await fsp.readdir(txDir);
+    } catch (err) {
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `spark store 拒绝写入：无法读取 dataRoot/.shiori-tx（${err?.message ?? err}）`,
+        { dataRoot: dataRootReal, txDir, reason: 'coord-unreadable', ioCode: err?.code ?? null, kind },
+      );
+    }
+    const recoveryMarkers = entries.filter((name) => SPARK_RECOVERY_MARKERS.has(name)).sort();
+    if (recoveryMarkers.length > 0) {
+      throw new SparkStoreError(
+        'RECOVERY_INCOMPLETE',
+        `spark store 拒绝写入：dataRoot/.shiori-tx 存在恢复未完成标记 [${recoveryMarkers.join(', ')}]，请先完成事务协调器恢复`,
+        { dataRoot: dataRootReal, txDir, markers: recoveryMarkers, kind },
+      );
+    }
+
+    let stateStat;
+    try {
+      stateStat = await fsp.lstat(statePath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new SparkStoreError(
+          'TX_COORDINATOR_UNAVAILABLE',
+          'spark store 拒绝写入：dataRoot/.shiori-tx/state.json 缺失（fail-closed）',
+          { dataRoot: dataRootReal, txDir, statePath, reason: 'state-missing', kind },
+        );
+      }
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `spark store 拒绝写入：无法检查 dataRoot/.shiori-tx/state.json（${err?.message ?? err}）`,
+        { dataRoot: dataRootReal, txDir, statePath, reason: 'state-unreadable', ioCode: err?.code ?? null, kind },
+      );
+    }
+    if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        'spark store 拒绝写入：dataRoot/.shiori-tx/state.json 不是普通文件',
+        { dataRoot: dataRootReal, txDir, statePath, reason: 'state-invalid', kind },
+      );
+    }
+
+    let raw;
+    try {
+      raw = await readTxStateTextWithRetry(statePath);
+    } catch (err) {
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `spark store 拒绝写入：无法读取 dataRoot/.shiori-tx/state.json（${err?.message ?? err}）`,
+        { dataRoot: dataRootReal, txDir, statePath, reason: 'state-unreadable', ioCode: err?.code ?? null, kind },
+      );
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch (err) {
+      throw new SparkStoreError(
+        'TX_COORDINATOR_UNAVAILABLE',
+        `spark store 拒绝写入：dataRoot/.shiori-tx/state.json 不是合法 JSON（${err?.message ?? err}）`,
+        { dataRoot: dataRootReal, txDir, statePath, reason: 'state-invalid', kind },
+      );
+    }
+
+    const verdict = validateTxCoordStateForSpark(payload);
+    if (verdict.ok) return;
+
+    // 正常并发提交期间（其他活进程持有 dataRoot/.shiori-lock 并处于 committing/recovering）：
+    // 用无锁探针确认有活持有者时短暂退避等待提交结束（避免与 dataRoot/.shiori-lock 发生 AB-BA 死锁）；
+    // 无活持有者（崩溃残留）或超时立即 fail-closed 拒写。
+    if (verdict.transient && Date.now() < deadline) {
+      const holder = await inspectExternalHolder(dataRootReal);
+      if (holder.held) {
+        await sleep(Math.min(retryMs, Math.max(5, deadline - Date.now())));
+        continue;
+      }
+    }
+
+    throw new SparkStoreError(
+      verdict.code,
+      `spark store 拒绝写入：dataRoot/.shiori-tx/state.json ${verdict.message}`,
+      {
+        dataRoot: dataRootReal,
+        txDir,
+        statePath,
+        reason: verdict.reason,
+        ...(verdict.status !== undefined ? { status: verdict.status } : {}),
+        kind,
+      },
+    );
+  }
 }
 
 const DB_KIND = 'shiori-sparks-scope';
@@ -1317,7 +1495,77 @@ function writeFeedbackEvent(bucket, sourceEventId, used, at) {
 // ---------------------------------------------------------------------------
 
 /**
+ * 纯只读路径解析：绝不创建任何目录。若任一层级尚不存在返回 { exists: false }；
+ * 若已存在则严格校验符号链接、目录类型、根内约束与 scopeId 大小写碰撞。
+ */
+async function resolveExistingReadPaths(root, scopeId) {
+  let rootSt;
+  try {
+    rootSt = await fsp.stat(root);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false, rootReal: null, dbFile: null };
+    if (err?.code === 'ENOTDIR') {
+      throw invalidInput('root 已存在但不是可用目录', { root, ioCode: err.code });
+    }
+    throw wrapIoError('检查 sparks root', err);
+  }
+  if (!rootSt.isDirectory()) {
+    throw invalidInput('root 已存在但不是目录', { root });
+  }
+  const rootReal = await realpathChecked(root, 'sparks root');
+
+  const sparksDir = path.join(rootReal, 'sparks');
+  await assertNoEscapeViaSymlink(rootReal, sparksDir);
+  let sparksSt;
+  try {
+    sparksSt = await fsp.lstat(sparksDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false, rootReal, dbFile: null };
+    throw wrapIoError('sparks 目录检查', err);
+  }
+  if (sparksSt.isSymbolicLink() || !sparksSt.isDirectory()) {
+    throw invalidState('管理路径被符号链接/非目录占用：sparks', { path: sparksDir });
+  }
+  const sparksReal = await realpathChecked(sparksDir, 'sparks 子树');
+  assertRealInsideRoot(rootReal, sparksReal);
+
+  const scopesDir = path.join(sparksReal, 'scopes');
+  await assertNoEscapeViaSymlink(sparksReal, scopesDir);
+  let scopesSt;
+  try {
+    scopesSt = await fsp.lstat(scopesDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false, rootReal, dbFile: null };
+    throw wrapIoError('sparks 目录检查', err);
+  }
+  if (scopesSt.isSymbolicLink() || !scopesSt.isDirectory()) {
+    throw invalidState('管理路径被符号链接/非目录占用：scopes', { path: scopesDir });
+  }
+  const scopesReal = await realpathChecked(scopesDir, 'sparks scopes');
+  assertRealInsideRoot(sparksReal, scopesReal);
+
+  // scopes/ 目录大小写互斥（Windows 下 scopes/Amber 会与 scopes/amber 合并）
+  await assertNoCaseCollision(scopesReal, scopeId);
+
+  const scopeDir = path.join(scopesReal, scopeId);
+  await assertNoEscapeViaSymlink(sparksReal, scopeDir);
+  let scopeSt;
+  try {
+    scopeSt = await fsp.lstat(scopeDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false, rootReal, dbFile: null };
+    throw wrapIoError('sparks 目录检查', err);
+  }
+  if (scopeSt.isSymbolicLink() || !scopeSt.isDirectory()) {
+    throw invalidState(`管理路径被符号链接/非目录占用：${path.join('scopes', scopeId)}`, { path: scopeDir });
+  }
+  return { exists: true, rootReal, dbFile: path.join(scopeDir, DB_FILE_NAME) };
+}
+
+/**
  * 打开绑定到 (root, scopeId) 的 spark 存储。
+ * 打开阶段保持只读零落盘：不创建 sparks/、sparks/scopes/、sparks/scopes/<scopeId>/；
+ * 目录创建推迟到真正写入（runMutation 持锁内）。已有数据库仍会在 open 阶段严格校验。
  *
  * @param {object} params
  * @param {string} params.root    sparks 数据根（绝对路径，显式提供，无隐式默认）
@@ -1341,43 +1589,11 @@ export async function openSparkStore({ root, scopeId, lockTimeoutMs = 10_000, re
     throw invalidInput('retryMs 必须是正整数', { retryMs });
   }
 
-  try {
-    await fsp.mkdir(root, { recursive: true });
-  } catch (err) {
-    // recursive 只对已存在目录抑制 EEXIST；指向文件/设备时是调用方错误
-    if (err.code === 'EEXIST' || err.code === 'ENOTDIR') {
-      throw invalidInput('root 已存在但不是可用目录', { root, ioCode: err.code });
-    }
-    throw wrapIoError('创建 sparks root', err);
+  // 打开阶段零建目录：仅在目录/文件已存在时做结构与损坏 fail-fast 校验。
+  const initialPaths = await resolveExistingReadPaths(root, scopeId);
+  if (initialPaths.exists) {
+    await loadDb(initialPaths.dbFile, scopeId);
   }
-  let st;
-  try {
-    st = await fsp.stat(root);
-  } catch (err) {
-    throw wrapIoError('检查 sparks root', err);
-  }
-  if (!st.isDirectory()) {
-    throw invalidInput('root 已存在但不是目录', { root });
-  }
-  const rootReal = await realpathChecked(root, 'sparks root');
-
-  const sparksDir = await ensureManagedDir(rootReal, ['sparks']);
-  const sparksReal = await realpathChecked(sparksDir, 'sparks 子树');
-  assertRealInsideRoot(rootReal, sparksReal);
-
-  const scopesDir = await ensureManagedDir(sparksReal, ['scopes']);
-  const scopesReal = await realpathChecked(scopesDir, 'sparks scopes');
-  assertRealInsideRoot(sparksReal, scopesReal);
-
-  // scopes/ 目录大小写互斥（Windows 下 scopes/Amber 会与 scopes/amber 合并）
-  await assertNoCaseCollision(scopesReal, scopeId);
-  const scopeDir = await ensureManagedDir(sparksReal, ['scopes', scopeId]);
-
-  const dbFile = path.join(scopeDir, DB_FILE_NAME);
-  const lockRoot = sparksReal;
-
-  // 打开即严格校验一次：损坏的库在 open 阶段 fail-fast
-  await loadDb(dbFile, scopeId);
 
   let closed = false;
   const ensureOpen = () => {
@@ -1385,24 +1601,62 @@ export async function openSparkStore({ root, scopeId, lockTimeoutMs = 10_000, re
   };
   const lockOpts = { timeoutMs: lockTimeoutMs, retryMs };
 
+  async function ensureRootAndSparksDir() {
+    try {
+      await fsp.mkdir(root, { recursive: true });
+    } catch (err) {
+      if (err.code === 'EEXIST' || err.code === 'ENOTDIR') {
+        throw invalidInput('root 已存在但不是可用目录', { root, ioCode: err.code });
+      }
+      throw wrapIoError('创建 sparks root', err);
+    }
+    let st;
+    try {
+      st = await fsp.stat(root);
+    } catch (err) {
+      throw wrapIoError('检查 sparks root', err);
+    }
+    if (!st.isDirectory()) {
+      throw invalidInput('root 已存在但不是目录', { root });
+    }
+    const rootReal = await realpathChecked(root, 'sparks root');
+    const sparksDir = await ensureManagedDir(rootReal, ['sparks']);
+    const sparksReal = await realpathChecked(sparksDir, 'sparks 子树');
+    assertRealInsideRoot(rootReal, sparksReal);
+    return { rootReal, sparksReal };
+  }
+
   /**
-   * 持锁变更：加载（或初始化）→ 幂等检查 → apply → 记录 op → 单次原子落盘。
+   * 持锁变更：写前门禁 → 懒建目录 → 加载（或初始化）→ 幂等检查 → apply → 记录 op → 单次原子落盘。
    * apply 与 op 记录写入同一次原子替换，崩溃后二者要么都在、要么都不在。
    */
   async function runMutation(kind, operationId, fingerprintPayload, apply) {
     ensureOpen();
-    return withLock(lockRoot, lockOpts, async () => {
-      // 0.7-08 恢复门禁：写锁内、读取/应用任何变更前检查 dataRoot/.shiori-tx。
-      // 恢复未完成期间所有写方法（save/update/link/unlink/forget/feedback 等
-      // 均经 runMutation）一律 fail-closed；只读入口不走本函数，不受影响。
-      const recoveryMarkers = await pendingRecoveryMarkers(rootReal);
-      if (recoveryMarkers.length > 0) {
-        throw new SparkStoreError(
-          'RECOVERY_INCOMPLETE',
-          `spark store 拒绝写入：dataRoot/.shiori-tx 存在恢复未完成标记 [${recoveryMarkers.join(', ')}]，请先完成事务协调器恢复`,
-          { dataRoot: rootReal, txDir: path.join(rootReal, TX_COORD_DIR_NAME), markers: recoveryMarkers, kind },
-        );
-      }
+    // 建任何目录之前先对已存在的 root 做一次 .shiori-tx 门禁预检：
+    // 若协调目录已处于恢复挂起/损坏态，拒绝写入且不在磁盘留下新建的 sparks/ 目录。
+    let preRootReal = null;
+    try {
+      const st = await fsp.stat(root);
+      if (st.isDirectory()) preRootReal = await realpathChecked(root, 'sparks root');
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') throw wrapIoError('检查 sparks root', err);
+    }
+    if (preRootReal !== null) {
+      await assertTxCoordWritableForSpark(preRootReal, kind, lockOpts);
+    }
+    const { rootReal, sparksReal } = await ensureRootAndSparksDir();
+    return withLock(sparksReal, lockOpts, async () => {
+      // 0.7-08 写前门禁：持锁内、建子目录与读/写任何数据前再次核验 dataRoot/.shiori-tx
+      // 的恢复标记与 state.json 完整性/状态；异常一律 fail-closed 拒写。
+      await assertTxCoordWritableForSpark(rootReal, kind, lockOpts);
+
+      const scopesDir = await ensureManagedDir(sparksReal, ['scopes']);
+      const scopesReal = await realpathChecked(scopesDir, 'sparks scopes');
+      assertRealInsideRoot(sparksReal, scopesReal);
+      await assertNoCaseCollision(scopesReal, scopeId);
+      const scopeDir = await ensureManagedDir(sparksReal, ['scopes', scopeId]);
+      const dbFile = path.join(scopeDir, DB_FILE_NAME);
+
       const db = (await loadDb(dbFile, scopeId)) ?? emptyDb(scopeId);
       if (operationId !== undefined) {
         // [P4-N 窄修复] own-property 查找：validateOperationId 允许
@@ -1439,7 +1693,9 @@ export async function openSparkStore({ root, scopeId, lockTimeoutMs = 10_000, re
 
   async function loadForRead() {
     ensureOpen();
-    return loadDb(dbFile, scopeId);
+    const paths = await resolveExistingReadPaths(root, scopeId);
+    if (!paths.exists) return null;
+    return loadDb(paths.dbFile, scopeId);
   }
 
   const store = {

@@ -13,6 +13,7 @@ import { withLock, holdsLock } from "../../src/storage/lockfile.mjs";
 import { openTxCoordinator } from "../../src/storage/tx-coordinator.mjs";
 import { createWriteCoordinator, WRITE_COORD_UNAVAILABLE_CODE } from "../../src/host/write-coordinator.mjs";
 import { openSparkStore } from "../../src/sparks/store.mjs";
+import { ensureGroupsFile, readGroups, writeGroups, deleteGroup } from "../../src/storage/groups.mjs";
 import { createAntigravityAdapter } from "../../src/host/antigravity-adapter.mjs";
 
 async function makeTmpRoot(t) {
@@ -211,7 +212,7 @@ test("Spark 写入口：dataRoot/.shiori-tx/recovery-incomplete.json 期间 save
     const beforeBytes = await fsp.readFile(dbFile);
 
     const txDir = path.join(root, ".shiori-tx");
-    await fsp.mkdir(txDir, { recursive: true });
+    await openTxCoordinator({ root });
     const marker = path.join(txDir, "recovery-incomplete.json");
     await fsp.writeFile(marker, JSON.stringify({ reason: "synthetic-test" }) + "\n", "utf8");
 
@@ -247,6 +248,132 @@ test("Spark 写入口：dataRoot/.shiori-tx/recovery-incomplete.json 期间 save
   } finally {
     store.close();
   }
+});
+
+test("C-BUG-11 & C-BUG-14 回归：spark store 只读零建目录 + .shiori-tx/state.json 缺失/损坏/recovery-incomplete/崩溃 committing 一律 fail-closed", async (t) => {
+  // 1) C-BUG-14：openSparkStore + 只读方法（listActive/listArchived/read/graph）零落盘、不建目录
+  const roRoot = await makeTmpRoot(t);
+  const roStore = await openSparkStore({ root: roRoot, scopeId: "amber" });
+  t.after(() => roStore.close());
+  assert.deepEqual(await roStore.listActive(), []);
+  assert.deepEqual(await roStore.listArchived(), []);
+  assert.equal((await roStore.graph()).nodeCount, 0);
+  await assert.rejects(() => roStore.read("missing-id"), (e) => e.code === "NOT_FOUND");
+  assert.deepEqual(await fsp.readdir(roRoot), [], "只读打开与查询不得创建 sparks/ 目录");
+
+  // 首次写入才懒创建目录并成功落盘
+  const saved = await roStore.save(cardInput());
+  assert.equal(saved.id, "meme-onion");
+  assert.equal((await fsp.readdir(roRoot)).includes("sparks"), true);
+
+  // 2) C-BUG-11：.shiori-tx/state.json 处于异常态时，spark 写入口必须 fail-closed 且绝不新建 sparks/ 目录
+  const txRoot = await makeTmpRoot(t);
+  const tx = await openTxCoordinator({ root: txRoot });
+  const statePath = path.join(txRoot, ".shiori-tx", "state.json");
+  const validState = JSON.parse(await fsp.readFile(statePath, "utf8"));
+  const sp = await openSparkStore({ root: txRoot, scopeId: "amber", lockTimeoutMs: 300, retryMs: 20 });
+  t.after(() => sp.close());
+
+  // 2a) state.json status="recovery-incomplete"
+  await fsp.writeFile(statePath, JSON.stringify({ ...validState, status: "recovery-incomplete", seq: validState.seq + 1 }, null, 2), "utf8");
+  await assert.rejects(() => sp.save(cardInput({ id: "blk-1" })), (e) => e.code === "RECOVERY_INCOMPLETE");
+  assert.equal((await fsp.readdir(txRoot)).includes("sparks"), false, "被拒写入不得留下新建 sparks/ 目录");
+
+  // 2b) state.json 损坏 JSON
+  await fsp.writeFile(statePath, '{"version": 1, "status": ', "utf8");
+  await assert.rejects(() => sp.save(cardInput({ id: "blk-2" })), (e) => e.code === "TX_COORDINATOR_UNAVAILABLE");
+
+  // 2c) state.json 缺失（空 .shiori-tx 目录）
+  await fsp.unlink(statePath);
+  await assert.rejects(() => sp.save(cardInput({ id: "blk-3" })), (e) => e.code === "TX_COORDINATOR_UNAVAILABLE" && e.details?.reason === "state-missing");
+
+  // 2d) state.json 崩溃残留 committing（无活锁持有者）
+  await fsp.writeFile(statePath, JSON.stringify({ ...validState, status: "committing", seq: validState.seq + 2 }, null, 2), "utf8");
+  await assert.rejects(() => sp.save(cardInput({ id: "blk-4" })), (e) => e.code === "RECOVERY_INCOMPLETE");
+
+  // 恢复为 idle 后可写
+  await fsp.writeFile(statePath, JSON.stringify({ ...validState, status: "idle", seq: validState.seq + 3 }, null, 2), "utf8");
+  assert.equal((await tx.readState()).status, "idle");
+  const okCard = await sp.save(cardInput({ id: "ok-after-idle" }));
+  assert.equal(okCard.id, "ok-after-idle");
+});
+
+test("C-BUG-12 回归：groups.mjs 写路径受 .shiori-tx/state.json 与恢复标记 fail-closed 保护，纯读 readGroups 不创建锁文件", async (t) => {
+  const root = await makeTmpRoot(t);
+  await openTxCoordinator({ root });
+  const ensured = await ensureGroupsFile({ dataRoot: root, scopeId: "amber" });
+  assert.equal(ensured.created, true);
+
+  // readGroups 纯读不产生 .shiori-lock
+  const g0 = await readGroups({ dataRoot: root, scopeId: "amber" });
+  assert.equal(g0.data.groups.length, 1);
+  assert.equal((await fsp.readdir(root)).some((n) => n.startsWith(".shiori-lock")), false);
+
+  const txDir = path.join(root, ".shiori-tx");
+  const statePath = path.join(txDir, "state.json");
+  const validState = JSON.parse(await fsp.readFile(statePath, "utf8"));
+
+  // 1) state.json 损坏 JSON：writeGroups / ensureGroupsFile / deleteGroup 一律 fail-closed
+  await fsp.writeFile(statePath, '{"version": 1, "status": ', "utf8");
+  await assert.rejects(
+    () => writeGroups({
+      dataRoot: root,
+      scopeId: "amber",
+      expectedRevision: g0.revision,
+      groups: [...g0.data.groups, { key: "bad-1", title: "Bad", summary: "", order: 20 }],
+    }),
+    (e) => e.code === "TX_COORDINATOR_UNAVAILABLE",
+  );
+  await assert.rejects(
+    () => ensureGroupsFile({ dataRoot: root, scopeId: "bella" }),
+    (e) => e.code === "TX_COORDINATOR_UNAVAILABLE",
+  );
+  await assert.rejects(
+    () => deleteGroup({ dataRoot: root, scopeId: "amber", key: "general", topics: [] }),
+    (e) => e.code === "TX_COORDINATOR_UNAVAILABLE",
+  );
+
+  // 2) state.json 缺失：一律 TX_COORDINATOR_UNAVAILABLE
+  await fsp.unlink(statePath);
+  await assert.rejects(
+    () => ensureGroupsFile({ dataRoot: root, scopeId: "bella" }),
+    (e) => e.code === "TX_COORDINATOR_UNAVAILABLE" && e.details?.reason === "state-missing",
+  );
+
+  // 3) state.json status="recovery-incomplete" 或 committing（持锁下即崩溃残留）：一律 RECOVERY_INCOMPLETE
+  for (const badStatus of ["recovery-incomplete", "committing"]) {
+    await fsp.writeFile(statePath, JSON.stringify({ ...validState, status: badStatus, seq: validState.seq + 1 }, null, 2), "utf8");
+    await assert.rejects(
+      () => writeGroups({
+        dataRoot: root,
+        scopeId: "amber",
+        expectedRevision: g0.revision,
+        groups: [...g0.data.groups, { key: "bad-2", title: "Bad2", summary: "", order: 20 }],
+      }),
+      (e) => e.code === "RECOVERY_INCOMPLETE",
+    );
+  }
+
+  // 4) 恢复标记文件存在：即使 state.json=idle 也一律 RECOVERY_INCOMPLETE
+  await fsp.writeFile(statePath, JSON.stringify({ ...validState, status: "idle", seq: validState.seq + 2 }, null, 2), "utf8");
+  const marker = path.join(txDir, "recovery-pending");
+  await fsp.writeFile(marker, '{"reason":"test"}\n', "utf8");
+  await assert.rejects(
+    () => ensureGroupsFile({ dataRoot: root, scopeId: "bella" }),
+    (e) => e.code === "RECOVERY_INCOMPLETE",
+  );
+
+  // 5) 清理标记恢复正常后写入成功，且 readGroups 读到最新内容
+  await fsp.unlink(marker);
+  const updated = await writeGroups({
+    dataRoot: root,
+    scopeId: "amber",
+    expectedRevision: g0.revision,
+    groups: [...g0.data.groups, { key: "dev", title: "开发", summary: "", order: 20 }],
+  });
+  assert.deepEqual(updated.data.groups.map((g) => g.key), ["general", "dev"]);
+  const g1 = await readGroups({ dataRoot: root, scopeId: "amber" });
+  assert.equal(g1.revision, updated.revision);
 });
 
 test("Antigravity adapter：未声明参数 INVALID_INPUT，特权与身份参数 FORBIDDEN 且先于授权", async (t) => {

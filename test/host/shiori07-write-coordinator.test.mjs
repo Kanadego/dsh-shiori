@@ -949,36 +949,30 @@ test("H5 回归：异步首次初始化 rename 暂停后放行，不覆盖另一
   }
 });
 
-test("H5 回归：同步首次初始化（assertWritable）在已有空 .shiori-tx 目录时排他发布，绝不覆盖并发写入的 state.json", async (t) => {
-  for (const disableLink of [false, true]) {
-    const root = await tempRoot(t, `h5-sync-excl-${disableLink ? "wx" : "link"}`);
-    const txDir = path.join(root, WRITE_COORD_DIR_NAME);
-    // 先放占位文件让构造期 fail-closed（runtime.initialized 保持 false），随后换成空目录触发同步首次初始化。
+test("H5 回归：同步首次冷启（assertWritable）经整目录原子发布，并发竞争下绝不覆盖赢家已进入 committing 的 state.json", async (t) => {
+  for (const disableRm of [false, true]) {
+    const root = await tempRoot(t, `h5-sync-cold-${disableRm ? "fallback-rm" : "rm"}`);
+    const realRoot = await fsp.realpath(root);
+    const txDir = path.join(realRoot, WRITE_COORD_DIR_NAME);
+    // 先放占位文件让构造期 fail-closed（runtime.initialized 保持 false），随后删除占位文件使 .shiori-tx 尚不存在，触发同步首次冷启。
     await fsp.writeFile(txDir, "placeholder", "utf8");
     let injected = false;
     const syncIo = new Proxy(fsSync, {
       get(target, prop) {
-        if (disableLink && prop === "linkSync") return undefined;
-        if (prop === "linkSync") {
+        if (disableRm && prop === "rmSync") return undefined;
+        if (prop === "renameSync") {
           return (src, dst) => {
-            if (!injected && path.basename(dst) === "state.json") {
+            if (!injected && path.resolve(String(dst)) === path.resolve(txDir)) {
               injected = true;
-              fsSync.writeFileSync(dst, JSON.stringify({
+              const winnerDir = path.join(realRoot, `.winner-tx-${Date.now()}`);
+              fsSync.mkdirSync(winnerDir);
+              fsSync.mkdirSync(path.join(winnerDir, "receipts"));
+              fsSync.writeFileSync(path.join(winnerDir, "state.json"), JSON.stringify({
                 version: 1, seq: 3, status: "committing", operationId: "sync-winner", updatedAt: new Date().toISOString(),
               }, null, 2) + "\n", "utf8");
+              fsSync.renameSync(winnerDir, txDir);
             }
-            return target.linkSync(src, dst);
-          };
-        }
-        if (disableLink && prop === "openSync") {
-          return (file, flags, mode) => {
-            if (!injected && path.basename(String(file)) === "state.json" && flags === "wx") {
-              injected = true;
-              fsSync.writeFileSync(file, JSON.stringify({
-                version: 1, seq: 3, status: "committing", operationId: "sync-winner", updatedAt: new Date().toISOString(),
-              }, null, 2) + "\n", "utf8");
-            }
-            return target.openSync(file, flags, mode);
+            return target.renameSync(src, dst);
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -988,8 +982,8 @@ test("H5 回归：同步首次初始化（assertWritable）在已有空 .shiori-
     const coord = await createWriteCoordinator({ dataRoot: root, syncIo });
     t.after(() => coord.stop());
     assert.equal(coord.status().writable, false);
+    assert.equal(coord.status().reason, "coord-not-directory");
     await fsp.unlink(txDir);
-    await fsp.mkdir(txDir);
 
     assert.throws(() => coord.assertWritable(), expectedUnavailable("state-not-ready"));
     assert.equal(injected, true);
@@ -997,6 +991,103 @@ test("H5 回归：同步首次初始化（assertWritable）在已有空 .shiori-
     assert.equal(onDisk.status, "committing");
     assert.equal(onDisk.operationId, "sync-winner");
     assert.equal(onDisk.seq, 3);
+    const rootEntries = await fsp.readdir(realRoot);
+    assert.equal(rootEntries.some((name) => name.startsWith(".shiori-tx.init-")), false, "同步冷启落败方必须清理临时初始化目录");
+  }
+
+  // 无竞争时：同步首次冷启应经 initCoordDirSync 原子发布 receipts + state.json 并进入 ready
+  const cleanRoot = await tempRoot(t, "h5-sync-cold-clean");
+  const cleanTxDir = path.join(cleanRoot, WRITE_COORD_DIR_NAME);
+  await fsp.writeFile(cleanTxDir, "placeholder", "utf8");
+  const cleanCoord = await createWriteCoordinator({ dataRoot: cleanRoot });
+  t.after(() => cleanCoord.stop());
+  assert.equal(cleanCoord.status().writable, false);
+  await fsp.unlink(cleanTxDir);
+  assert.doesNotThrow(() => cleanCoord.assertWritable());
+  assert.equal(cleanCoord.status().writable, true);
+  assert.equal(cleanCoord.status().state, "ready");
+  assert.equal((await fsp.readdir(cleanCoord.coordDir)).sort().join(","), "receipts,state.json");
+  assert.equal((await fsp.readdir(cleanRoot)).some((name) => name.startsWith(".shiori-tx.init-")), false);
+});
+
+test("J5 回归：已有 .shiori-tx 目录（含回执或空目录）丢失 state.json 时，新实例异步与同步路径均 fail-closed 拒写", async (t) => {
+  for (const kind of ["with-receipts", "empty-dir"]) {
+    const root = await tempRoot(t, `j5-restart-missing-${kind}`);
+    const target = path.join(root, "core.md");
+    await fsp.writeFile(target, "original-content\n", "utf8");
+    const txDir = path.join(root, WRITE_COORD_DIR_NAME);
+    const stateFile = path.join(txDir, "state.json");
+    let savedStateRaw = null;
+    let savedSeq = null;
+    let receiptName = null;
+
+    if (kind === "with-receipts") {
+      const tx = await openTxCoordinator({ root });
+      await withLock(root, { timeoutMs: 2000 }, async () => {
+        for (const [idx, opId] of ["j5-op-1", "j5-op-2"].entries()) {
+          await tx.beginCommit({ operationId: opId, scopeId: "alpha" });
+          await tx.writeReceipt({
+            version: 1,
+            operationId: opId,
+            status: "committed",
+            payloadHash: `hash-${idx + 1}`,
+            scopeId: "alpha",
+            generation: idx + 1,
+            finalizedAt: new Date().toISOString(),
+          });
+          await tx.finishIdle({ lastOperationId: opId, lastGeneration: idx + 1 });
+        }
+      });
+      savedStateRaw = await fsp.readFile(stateFile, "utf8");
+      savedSeq = JSON.parse(savedStateRaw).seq;
+      assert.ok(savedSeq >= 4, `expected seq >= 4, got ${savedSeq}`);
+      const receipts = await fsp.readdir(path.join(txDir, "receipts"));
+      assert.ok(receipts.length >= 2);
+      receiptName = receipts[0];
+      await fsp.unlink(stateFile);
+    } else {
+      await fsp.mkdir(txDir);
+    }
+
+    // 模拟进程重启后的全新 write-coordinator 实例（runtime.initialized 初始为 false）
+    const coord = await createWriteCoordinator({ dataRoot: root });
+    t.after(() => coord.stop());
+    assert.equal(coord.status().writable, false);
+    assert.equal(coord.status().reason, "state-missing");
+    assert.equal(coord.status().error.code, WRITE_COORD_UNAVAILABLE_CODE);
+    assert.equal(await exists(stateFile), false, `${kind}: 构造期 refresh 绝不得重建缺失的 state.json`);
+
+    // 同步 assertWritable 必须 fail-closed 报 state-missing 且不重建 state.json
+    assert.throws(() => coord.assertWritable(), expectedUnavailable("state-missing"));
+    assert.equal(await exists(stateFile), false, `${kind}: assertWritable 绝不得重建缺失的 state.json`);
+
+    // 异步 refresh / verify / runTransaction / completeRecovery 均必须 fail-closed 且不动业务文件
+    const refreshed = await coord.refresh();
+    assert.equal(refreshed.writable, false);
+    assert.equal(refreshed.reason, "state-missing");
+    await assert.rejects(() => coord.verify(), expectedUnavailable("state-missing"));
+    let ran = 0;
+    await assert.rejects(() => coord.runTransaction(async () => {
+      ran += 1;
+      await fsp.writeFile(target, "SHOULD NOT OVERWRITE\n", "utf8");
+    }, { timeoutMs: 2000 }), expectedUnavailable("state-missing"));
+    assert.equal(ran, 0);
+    await assert.rejects(() => coord.completeRecovery(), expectedUnavailable("state-missing"));
+    assert.equal(await exists(stateFile), false, `${kind}: 任何检查/恢复路径绝不得重建缺失的 state.json`);
+    assert.equal(await fsp.readFile(target, "utf8"), "original-content\n");
+
+    if (kind === "with-receipts") {
+      assert.equal(await exists(path.join(txDir, "receipts", receiptName)), true, "原有回执现场必须完整保留");
+      // 恢复原 state.json 后，无需重启自动恢复可写且保留原 seq（generation = seq + 1）
+      await fsp.writeFile(stateFile, savedStateRaw, "utf8");
+      assert.doesNotThrow(() => coord.assertWritable());
+      assert.equal(coord.status().writable, true);
+      assert.equal(coord.status().generation, savedSeq + 1);
+      await coord.runTransaction(async () => {
+        await fsp.appendFile(target, "after-restore\n", "utf8");
+      }, { timeoutMs: 2000 });
+      assert.equal(await fsp.readFile(target, "utf8"), "original-content\nafter-restore\n");
+    }
   }
 });
 
@@ -1054,4 +1145,108 @@ test("约束五回归：并发 createVersionGuard 首次初始化空库不争用
     await g1.stop();
     await g2.stop();
   }
+});
+
+test("C-BUG-01 回归：并发正常提交持锁且 state.json 为 committing 时，runTransaction 与 assertWritable 等待锁释放后成功", async (t) => {
+  const root = await tempRoot(t, "cbug01-live-commit");
+  const tx = await openTxCoordinator({ root });
+  assert.equal((await tx.readState()).status, "idle");
+
+  const lockUrl = pathToFileURL(path.join(HERE, "../../src/storage/lockfile.mjs")).href;
+  const txUrl = pathToFileURL(path.join(HERE, "../../src/storage/tx-coordinator.mjs")).href;
+  const holderCode = [
+    `import { withLock } from ${JSON.stringify(lockUrl)};`,
+    `import { createTxCoordinator } from ${JSON.stringify(txUrl)};`,
+    `const root = process.argv[1];`,
+    `const tx = createTxCoordinator({ root });`,
+    `await withLock(root, { timeoutMs: 10000, retryMs: 20 }, async () => {`,
+    `  await tx.beginCommit({ operationId: "op-cbug01-live", scopeId: "amber" });`,
+    `  process.stdout.write("COMMITTING\\n");`,
+    `  await new Promise((r) => setTimeout(r, 300));`,
+    `  await tx.finishIdle({ lastOperationId: "op-cbug01-live", lastGeneration: 1 });`,
+    `});`,
+  ].join("\n");
+
+  const runLiveHolder = async () => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", holderCode, root], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    await new Promise((resolve, reject) => {
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+        if (out.includes("COMMITTING")) resolve();
+      });
+      child.stderr.on("data", (d) => { err += d.toString("utf8"); });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (!out.includes("COMMITTING")) reject(new Error(`holder exited early (${code}): ${err}`));
+      });
+    });
+    return child;
+  };
+
+  // 1) runTransaction 必须排队等待锁释放后在锁内复核并执行
+  const holder1 = await runLiveHolder();
+  const wc = await createWriteCoordinator({ dataRoot: root, lockTimeoutMs: 5000, retryMs: 20 });
+  t.after(() => wc.stop());
+  let ran = false;
+  const out = await wc.runTransaction(async () => {
+    ran = true;
+    return "committed-after-wait";
+  });
+  if (holder1.exitCode === null) await once(holder1, "close");
+  assert.equal(ran, true);
+  assert.equal(out, "committed-after-wait");
+  assert.equal(wc.status().writable, true);
+
+  // 2) assertWritable 遇到他进程持锁正常 committing 时短暂等待后通过
+  const holder2 = await runLiveHolder();
+  assert.doesNotThrow(() => wc.assertWritable());
+  if (holder2.exitCode === null) await once(holder2, "close");
+  assert.equal(wc.status().writable, true);
+});
+
+test("C-BUG-01 回归：崩溃残留 committing（无活持有者）与同步 readFileSync 瞬时 EPERM/EBUSY 重试", async (t) => {
+  const root = await tempRoot(t, "cbug01-crash-and-retry");
+  const tx = await openTxCoordinator({ root });
+  await tx.beginCommit({ operationId: "op-crashed", scopeId: "amber" });
+
+  // 无活持有者（模拟提交中途 SIGKILL 崩溃）：assertWritable 与 runTransaction 必须立即 fail-closed
+  const wc = await createWriteCoordinator({ dataRoot: root, lockTimeoutMs: 2000, retryMs: 20 });
+  t.after(() => wc.stop());
+  assert.equal(wc.status().writable, false);
+  assert.throws(() => wc.assertWritable(), expectedUnavailable("state-not-ready"));
+  let ran = false;
+  await assert.rejects(() => wc.runTransaction(async () => { ran = true; }), expectedUnavailable("state-not-ready"));
+  assert.equal(ran, false);
+
+  // 恢复到 idle 后，测试 readExistingStateSync 在遇到 Windows 瞬时 EPERM/EBUSY 时自动重试成功
+  await tx.finishIdle({ lastOperationId: "op-crashed", lastGeneration: 1 });
+  let injectedErrors = 0;
+  const flakySyncIo = new Proxy(fsSync, {
+    get(target, prop) {
+      if (prop === "readFileSync") {
+        return (...args) => {
+          if (String(args[0]).endsWith("state.json") && injectedErrors < 2) {
+            injectedErrors += 1;
+            const err = new Error("transient sharing violation");
+            err.code = injectedErrors === 1 ? "EPERM" : "EBUSY";
+            throw err;
+          }
+          return target.readFileSync(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const wcRetry = await createWriteCoordinator({ dataRoot: root, syncIo: flakySyncIo });
+  t.after(() => wcRetry.stop());
+  assert.doesNotThrow(() => wcRetry.assertWritable());
+  assert.equal(injectedErrors, 2, "readExistingStateSync 应对瞬时 EPERM/EBUSY 重试直至成功");
+  assert.equal(wcRetry.status().writable, true);
 });

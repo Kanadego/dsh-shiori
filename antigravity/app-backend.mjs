@@ -182,6 +182,61 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     }
   }
 
+  function assertInitWriteAllowed(settings) {
+    const rawMode = String(settings.writeMode ?? "").trim().toLowerCase();
+    const rawFlag = String(settings.writeEnabled ?? "").trim().toLowerCase();
+    const explicitOff = (rawMode.length > 0 && !WRITE_ON.has(rawMode))
+      || (rawFlag.length > 0 && !WRITE_ON.has(rawFlag))
+      || settings.cfg?.writeEnabled === false;
+    if (explicitOff
+      || (settings.dataRootConfigured && normalizeWriteModeFlag(settings) === "read-only")
+      || (observedLibraryId !== null && normalizeWriteModeFlag(settings) === "read-only")) {
+      assertPanelWriteAllowed();
+    }
+  }
+
+  async function writeManifestExclusive(manifestPath, data) {
+    const tmpPath = path.join(path.dirname(manifestPath), `.shiori-library.json.tmp-${process.pid}-${randomUUID()}`);
+    let handle;
+    let createdTmp = false;
+    try {
+      handle = await fsp.open(tmpPath, "wx", 0o600);
+      createdTmp = true;
+      await handle.writeFile(data);
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      try {
+        await fsp.link(tmpPath, manifestPath);
+        return { created: true };
+      } catch (err) {
+        if (err?.code === "EEXIST") return { created: false };
+        if (err?.code !== "EXDEV" && err?.code !== "ENOSYS" && err?.code !== "EOPNOTSUPP" && err?.code !== "ENOTSUP") {
+          throw err;
+        }
+      }
+    } finally {
+      if (handle !== undefined) { try { await handle.close(); } catch { /* ignore */ } }
+      if (createdTmp) { try { await fsp.unlink(tmpPath); } catch { /* ignore */ } }
+    }
+    let directHandle;
+    let createdDirect = false;
+    try {
+      directHandle = await fsp.open(manifestPath, "wx", 0o600);
+      createdDirect = true;
+      await directHandle.writeFile(data);
+      await directHandle.sync();
+      return { created: true };
+    } catch (err) {
+      if (directHandle !== undefined) { try { await directHandle.close(); } catch { /* ignore */ } directHandle = undefined; }
+      if (createdDirect) { try { await fsp.unlink(manifestPath); } catch { /* ignore */ } }
+      if (err?.code === "EEXIST") return { created: false };
+      throw err;
+    } finally {
+      if (directHandle !== undefined) { try { await directHandle.close(); } catch { /* ignore */ } }
+    }
+  }
+
   async function writeConfigFile(patch) {
     const configPath = currentConfigPath();
     const existing = readAntigravityConfig(runtimeEnv);
@@ -346,36 +401,50 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   async function readAllSparksReadOnly(dataRoot, scopeId) {
     const { readFileOrNull } = await loadMod("src/storage/fsutil.mjs");
     const file = path.join(dataRoot, "sparks", "scopes", scopeId, "sparks.json");
-    const raw = await readFileOrNull(file);
-    if (raw === null) return [];
+    let raw;
+    try {
+      raw = await readFileOrNull(file);
+    } catch (err) {
+      const code = typeof err?.code === "string" ? err.code : "IO_ERROR";
+      const message = err instanceof Error ? err.message : String(err);
+      return { cards: [], error: { kind: "sparks", scopeId, code, message: `读取闪回卡数据失败：${message}` } };
+    }
+    if (raw === null) return { cards: [], error: null };
     let parsed;
     try {
       parsed = JSON.parse(raw.toString("utf8"));
-    } catch {
-      return [];
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { cards: [], error: { kind: "sparks", scopeId, code: "INVALID_STATE", message: `闪回卡数据文件损坏：${message}` } };
     }
-    const cards = parsed?.cards && typeof parsed.cards === "object" ? Object.values(parsed.cards) : [];
-    return cards
-      .filter((c) => c && typeof c === "object" && c.scopeId === scopeId)
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-      .map((card) => ({
-        id: card.id,
-        title: typeof card.title === "string" ? card.title : "",
-        summary: typeof card.summary === "string" ? card.summary : "",
-        content: typeof card.content === "string" ? card.content : "",
-        triggers: Array.isArray(card.triggers) ? [...card.triggers] : [],
-        entities: Array.isArray(card.entities) ? [...card.entities] : [],
-        vitality: card.vitality === "evergreen" ? "evergreen" : "ephemeral",
-        state: typeof card.state === "string" ? card.state : "active",
-        revision: Number.isInteger(card.revision) ? card.revision : 1,
-        hitCount: Number.isInteger(card.hitCount) ? card.hitCount : 0,
-        useCount: Number.isInteger(card.useCount) ? card.useCount : 0,
-        createdAt: typeof card.createdAt === "string" ? card.createdAt : null,
-        lastHitAt: typeof card.lastHitAt === "string" ? card.lastHitAt : null,
-        links: Array.isArray(card.links)
-          ? card.links.map((l) => ({ target: l.target, rel: l.rel }))
-          : [],
-      }));
+    if (!isPlainRecord(parsed) || (parsed.cards !== undefined && !isPlainRecord(parsed.cards))) {
+      return { cards: [], error: { kind: "sparks", scopeId, code: "INVALID_STATE", message: "闪回卡数据文件结构损坏。" } };
+    }
+    const cards = parsed.cards ? Object.values(parsed.cards) : [];
+    return {
+      cards: cards
+        .filter((c) => c && typeof c === "object" && c.scopeId === scopeId)
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((card) => ({
+          id: card.id,
+          title: typeof card.title === "string" ? card.title : "",
+          summary: typeof card.summary === "string" ? card.summary : "",
+          content: typeof card.content === "string" ? card.content : "",
+          triggers: Array.isArray(card.triggers) ? [...card.triggers] : [],
+          entities: Array.isArray(card.entities) ? [...card.entities] : [],
+          vitality: card.vitality === "evergreen" ? "evergreen" : "ephemeral",
+          state: typeof card.state === "string" ? card.state : "active",
+          revision: Number.isInteger(card.revision) ? card.revision : 1,
+          hitCount: Number.isInteger(card.hitCount) ? card.hitCount : 0,
+          useCount: Number.isInteger(card.useCount) ? card.useCount : 0,
+          createdAt: typeof card.createdAt === "string" ? card.createdAt : null,
+          lastHitAt: typeof card.lastHitAt === "string" ? card.lastHitAt : null,
+          links: Array.isArray(card.links)
+            ? card.links.map((l) => ({ target: l.target, rel: l.rel }))
+            : [],
+        })),
+      error: null,
+    };
   }
 
   async function readLiveTargetReadOnly(dataRoot, reader, scopeId, kind, target) {
@@ -521,25 +590,6 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     return { conflicts, frozenByPersona };
   }
 
-  async function seedLocalDshBaselineIfUnshared(realRoot, store, actorId, { excludePersonaId = null } = {}) {
-    const existingGrants = (await store.listGrants()) ?? {};
-    if (Object.keys(existingGrants).length > 0) {
-      return { wasUnshared: false, seeded: [] };
-    }
-    const localIds = (await listPersonaIdsReadOnly(realRoot))
-      .filter((pid) => pid.toLowerCase() !== "global" && pid !== excludePersonaId);
-    for (const pid of localIds) {
-      await store.setGrant({
-        personaId: pid,
-        granted: true,
-        hosts: ["dsh"],
-        workspaces: null,
-        actorId,
-      });
-    }
-    return { wasUnshared: true, seeded: localIds };
-  }
-
   async function readSharingReadOnly(dataRoot, libraryId, personaIds) {
     const bindingDir = path.join(dataRoot, ".shiori-binding");
     const projectUnsharedPersona = (personaId) => {
@@ -557,10 +607,13 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     };
     if (!libraryId || !existsSync(bindingDir)) {
       return {
-        authGen: 0,
-        globalDefault: null,
-        workspaceDefaults: [],
-        personas: personaIds.map(projectUnsharedPersona),
+        sharing: {
+          authGen: 0,
+          globalDefault: null,
+          workspaceDefaults: [],
+          personas: personaIds.map(projectUnsharedPersona),
+        },
+        error: null,
       };
     }
     const { createBindingStore } = await loadMod("src/storage/binding-store.mjs");
@@ -572,8 +625,23 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       grants = (await store.listGrants()) ?? {};
       agDefaults = await store.getDefaults("antigravity");
       dshDefaults = await store.getDefaults("dsh");
-    } catch {
-      // 损坏或空目录时回退安全空态
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        const message = err instanceof Error ? err.message : String(err);
+        const code = typeof err?.code === "string" ? err.code : "INVALID_STATE";
+        return {
+          sharing: {
+            authGen: 0,
+            globalDefault: null,
+            workspaceDefaults: [],
+            personas: [],
+            corrupt: true,
+            unsharedLocal: false,
+            error: message,
+          },
+          error: { kind: "sharing", scopeId: null, code, message },
+        };
+      }
     }
 
     const unsharedLocal = Object.keys(grants).length === 0;
@@ -623,10 +691,13 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     });
 
     return {
-      authGen,
-      globalDefault: agDefaults?.globalDefault ?? null,
-      workspaceDefaults,
-      personas,
+      sharing: {
+        authGen,
+        globalDefault: agDefaults?.globalDefault ?? null,
+        workspaceDefaults,
+        personas,
+      },
+      error: null,
     };
   }
 
@@ -798,6 +869,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         workspaceDefaults: [],
         personas: [],
       },
+      dataErrors: [],
       timeline: [],
       diagnostics: {
         days: 7,
@@ -899,7 +971,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const libraryId = meta.libraryId ?? null;
     observedLibraryId = libraryId;
     const personaIds = await listPersonaIdsReadOnly(dataRoot);
-    const sharing = await readSharingReadOnly(dataRoot, libraryId, personaIds);
+    const dataErrors = [];
+    const sharingResult = await readSharingReadOnly(dataRoot, libraryId, personaIds);
+    const sharing = sharingResult.sharing;
+    if (sharingResult.error) {
+      dataErrors.push(sharingResult.error);
+    }
 
     let scopeId = requestedScope;
     if (scopeId !== null) {
@@ -930,14 +1007,19 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           chars: content.length,
           frozen: frozenByPersona.get(id) === true,
         });
-      } catch {
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const code = typeof err?.code === "string" ? err.code : "INVALID_STATE";
         personas.push({
           id,
-          content: "",
+          content: null,
           revision: null,
           chars: 0,
           frozen: frozenByPersona.get(id) === true,
+          loadState: "error",
+          error: message,
         });
+        dataErrors.push({ kind: "persona", scopeId: id, code, message });
       }
     }
 
@@ -966,7 +1048,11 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       revision: t.revision ?? null,
     }));
 
-    const sparksFull = await readAllSparksReadOnly(dataRoot, scopeId);
+    const sparksResult = await readAllSparksReadOnly(dataRoot, scopeId);
+    if (sparksResult.error) {
+      dataErrors.push(sparksResult.error);
+    }
+    const sparksFull = sparksResult.cards;
     const activeSparks = sparksFull.filter((c) => c.state === "active");
     const sparks = sparksFull.map(({ useCount: _u, createdAt: _c, lastHitAt: _l, ...card }) => card);
 
@@ -1023,8 +1109,11 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       groups,
       topics,
       sparks,
+      ...(sparksResult.error ? { sparksError: sparksResult.error.message } : {}),
       conflicts,
       sharing,
+      ...(sharingResult.error ? { sharingError: sharingResult.error.message } : {}),
+      dataErrors,
       timeline,
       diagnostics,
     };
@@ -1035,13 +1124,21 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // ------------------------------------------------------------------
   async function initLibrary(payload = {}) {
     const settings = currentRuntimeSettings();
+    assertInitWriteAllowed(settings);
+
     const targetRoot = nonEmptyString(payload.dataRoot) ?? settings.dataRoot ?? currentSuggestedDataRoot();
     if (!path.isAbsolute(targetRoot)) {
       throw makeAppError("INVALID_INPUT", "记忆库路径必须是绝对路径。");
     }
 
+    const hasExpectedLib = payload.expectedLibraryId !== undefined && payload.expectedLibraryId !== null;
+    if (hasExpectedLib && (typeof payload.expectedLibraryId !== "string" || payload.expectedLibraryId.trim().length === 0)) {
+      throw makeAppError("INVALID_INPUT", "expectedLibraryId 必须是非空字符串。");
+    }
+
     const [
       versionGuard,
+      { withLock },
       { openTxCoordinator },
       { atomicReplace },
       { createPersonaAdapter },
@@ -1051,6 +1148,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       { DEFAULT_CONFIG },
     ] = await Promise.all([
       loadMod("src/storage/version-guard.mjs"),
+      loadMod("src/storage/lockfile.mjs"),
       loadMod("src/storage/tx-coordinator.mjs"),
       loadMod("src/storage/fsutil.mjs"),
       loadMod("src/plugin/persona.mjs"),
@@ -1060,6 +1158,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       loadMod("src/core/config.mjs"),
     ]);
 
+    const defaultPersona = nonEmptyString(payload.defaultPersona) ?? "amber";
+    validatePersonaId(defaultPersona);
+
     const inspected = await versionGuard.inspectLibrary(targetRoot);
     if (inspected.kind === "legacy-0.6" || inspected.kind === "upgrade-incomplete") {
       throw makeAppError(
@@ -1068,21 +1169,71 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         { root: inspected.root ?? targetRoot, kind: inspected.kind },
       );
     }
-    if (inspected.kind !== "root-missing" && inspected.kind !== "empty" && inspected.kind !== "v07") {
+    if (inspected.kind === "v07") {
+      if (hasExpectedLib) {
+        const actualLibraryId = await computeLibraryId(inspected.root);
+        if (actualLibraryId !== payload.expectedLibraryId) {
+          throw makeAppError(
+            "LIBRARY_CHANGED",
+            "目标目录对应的记忆库与预期库标识不符，已拒绝初始化。",
+            { expectedLibraryId: payload.expectedLibraryId, actualLibraryId },
+          );
+        }
+      }
+      throw makeAppError(
+        "ALREADY_EXISTS",
+        "目标目录已是已初始化的 Shiori 0.7 记忆库，不能重复初始化或覆写既有授权；如需连接已有库，请在「设置」中切换目录。",
+        { root: inspected.root ?? targetRoot, kind: inspected.kind },
+      );
+    }
+    if (inspected.kind !== "root-missing" && inspected.kind !== "empty") {
       throw makeAppError("INVALID_STATE", `目标目录状态异常（${inspected.kind}），请改选空白目录。`, {
         root: inspected.root ?? targetRoot,
         kind: inspected.kind,
       });
     }
+    if (hasExpectedLib) {
+      throw makeAppError(
+        "LIBRARY_CHANGED",
+        "目标目录尚未初始化为预期的 Shiori 0.7 记忆库，已拒绝操作。",
+        { expectedLibraryId: payload.expectedLibraryId, actualLibraryId: null },
+      );
+    }
 
-    const defaultPersona = nonEmptyString(payload.defaultPersona) ?? "amber";
-    validatePersonaId(defaultPersona);
+    // 先仅创建空根目录以承载跨进程锁；任何业务目录与清单均在持锁后再按序写入。
+    if (inspected.kind === "root-missing") {
+      await fsp.mkdir(targetRoot, { recursive: true });
+    }
 
-    await fsp.mkdir(path.join(targetRoot, "persona"), { recursive: true });
-    await fsp.mkdir(path.join(targetRoot, "scopes", defaultPersona, "topics"), { recursive: true });
+    const libraryId = await withLock(targetRoot, {
+      timeoutMs: 10_000,
+      retryMs: 50,
+      owner: { app: "shiori", host: "antigravity", workspace: "init-library" },
+    }, async () => {
+      const lockedInspected = await versionGuard.inspectLibrary(targetRoot);
+      if (lockedInspected.kind === "legacy-0.6" || lockedInspected.kind === "upgrade-incomplete") {
+        throw makeAppError(
+          versionGuard.UPGRADE_REQUIRED_CODE,
+          "该目录是 0.6 旧版记忆库，不能原地初始化；请改用「复制升级」将旧库复制到独立的新目录。",
+          { root: lockedInspected.root ?? targetRoot, kind: lockedInspected.kind },
+        );
+      }
+      if (lockedInspected.kind === "v07") {
+        throw makeAppError(
+          "ALREADY_EXISTS",
+          "目标目录已被其他进程初始化为 Shiori 0.7 记忆库，已拒绝覆写。",
+          { root: lockedInspected.root ?? targetRoot, kind: lockedInspected.kind },
+        );
+      }
+      if (lockedInspected.kind !== "empty") {
+        throw makeAppError("INVALID_STATE", `目标目录状态异常（${lockedInspected.kind}），请改选空白目录。`, {
+          root: lockedInspected.root ?? targetRoot,
+          kind: lockedInspected.kind,
+        });
+      }
 
-    const manifestPath = path.join(targetRoot, versionGuard.LIBRARY_MANIFEST_FILE);
-    if (!existsSync(manifestPath)) {
+      const realTargetRoot = lockedInspected.root;
+      const manifestPath = path.join(realTargetRoot, versionGuard.LIBRARY_MANIFEST_FILE);
       const iso = now().toISOString();
       const manifest = {
         schema: versionGuard.LIBRARY_MANIFEST_SCHEMA,
@@ -1093,60 +1244,76 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         createdAt: iso,
         updatedAt: iso,
       };
-      await atomicReplace(manifestPath, Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"));
-    }
+      // 先排他原子落盘 .shiori-library.json，再创建 persona/scopes 等业务子目录，
+      // 防止并发进程在窗口期将半成品目录误判为 legacy-0.6。
+      const published = await writeManifestExclusive(
+        manifestPath,
+        Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"),
+      );
+      if (!published.created) {
+        throw makeAppError(
+          "ALREADY_EXISTS",
+          "目标目录已存在库清单，已拒绝覆写。",
+          { root: realTargetRoot, kind: "v07" },
+        );
+      }
 
-    await openTxCoordinator({ root: targetRoot });
+      await fsp.mkdir(path.join(realTargetRoot, "persona"), { recursive: true });
+      await fsp.mkdir(path.join(realTargetRoot, "scopes", defaultPersona, "topics"), { recursive: true });
+      await openTxCoordinator({ root: realTargetRoot });
 
-    const personaAdapter = createPersonaAdapter({
-      dir: path.join(targetRoot, "persona"),
-      scopeId: defaultPersona,
-      maxChars: resolveEffectivePersonaCap(settings, DEFAULT_CONFIG.persona.maxChars),
-    }, { nowIso: () => now().toISOString() });
-    const existingPersona = await personaAdapter.read();
-    if (existingPersona.revision === null) {
-      const initialPersonaText = `# ${defaultPersona}\n\n这里记录 ${defaultPersona} 的性格设定、表达风格与长期约定。\n`;
-      await personaAdapter.commit({
-        operationId: nextOpId("ag-init-persona"),
-        changes: [{ kind: "persona", text: initialPersonaText, expectedRevision: null }],
+      const personaAdapter = createPersonaAdapter({
+        dir: path.join(realTargetRoot, "persona"),
+        scopeId: defaultPersona,
+        maxChars: resolveEffectivePersonaCap(settings, DEFAULT_CONFIG.persona.maxChars),
+      }, { nowIso: () => now().toISOString() });
+      const existingPersona = await personaAdapter.read();
+      if (existingPersona.revision === null) {
+        const initialPersonaText = `# ${defaultPersona}\n\n这里记录 ${defaultPersona} 的性格设定、表达风格与长期约定。\n`;
+        await personaAdapter.commit({
+          operationId: nextOpId("ag-init-persona"),
+          changes: [{ kind: "persona", text: initialPersonaText, expectedRevision: null }],
+        });
+      }
+
+      const coreFile = path.join(realTargetRoot, "scopes", defaultPersona, "core.md");
+      if (!existsSync(coreFile)) {
+        await atomicReplace(coreFile, Buffer.from("# 核心记忆\n\n- （待补充长期偏好与关键事实）\n", "utf8"));
+      }
+
+      await ensureGroupsFile({ dataRoot: realTargetRoot, scopeId: defaultPersona });
+
+      const createdLibId = await computeLibraryId(realTargetRoot);
+      const bindingStore = createBindingStore({ libraryId: createdLibId, dataRoot: realTargetRoot, nowIso: () => now().toISOString() });
+      const actorId = "antigravity-panel";
+      await bindingStore.setGrant({
+        personaId: defaultPersona,
+        granted: true,
+        hosts: ["antigravity", "dsh"],
+        workspaces: null,
+        actorId,
       });
-    }
-
-    const coreFile = path.join(targetRoot, "scopes", defaultPersona, "core.md");
-    if (!existsSync(coreFile)) {
-      await atomicReplace(coreFile, Buffer.from("# 核心记忆\n\n- （待补充长期偏好与关键事实）\n", "utf8"));
-    }
-
-    await ensureGroupsFile({ dataRoot: targetRoot, scopeId: defaultPersona });
-
-    const libraryId = await computeLibraryId(targetRoot);
-    observedLibraryId = libraryId;
-    const bindingStore = createBindingStore({ libraryId, dataRoot: targetRoot, nowIso: () => now().toISOString() });
-    const actorId = "antigravity-panel";
-    await bindingStore.setGrant({
-      personaId: defaultPersona,
-      granted: true,
-      hosts: ["antigravity", "dsh"],
-      workspaces: null,
-      actorId,
-    });
-    await bindingStore.setGlobalDefault({
-      host: "antigravity",
-      personaId: defaultPersona,
-      actorId,
-    });
-    if (Array.isArray(payload.workspacePaths)) {
-      for (const ws of payload.workspacePaths) {
-        if (typeof ws === "string" && ws.trim().length > 0 && path.isAbsolute(ws.trim())) {
-          await bindingStore.setWorkspaceDefault({
-            host: "antigravity",
-            workspacePath: ws.trim(),
-            personaId: defaultPersona,
-            actorId,
-          });
+      await bindingStore.setGlobalDefault({
+        host: "antigravity",
+        personaId: defaultPersona,
+        actorId,
+      });
+      if (Array.isArray(payload.workspacePaths)) {
+        for (const ws of payload.workspacePaths) {
+          if (typeof ws === "string" && ws.trim().length > 0 && path.isAbsolute(ws.trim())) {
+            await bindingStore.setWorkspaceDefault({
+              host: "antigravity",
+              workspacePath: ws.trim(),
+              personaId: defaultPersona,
+              actorId,
+            });
+          }
         }
       }
-    }
+      return createdLibId;
+    });
+
+    observedLibraryId = libraryId;
 
     const writeMode = payload.writeMode === "read-only" ? "read-only" : "controlled";
     const toolMode = TOOL_MODES.has(payload.toolMode) ? payload.toolMode : (TOOL_MODES.has(settings.toolMode) ? settings.toolMode : "standard");
@@ -1176,18 +1343,63 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     if (!targetRoot || !path.isAbsolute(targetRoot)) {
       throw makeAppError("INVALID_INPUT", "请提供有效的新 0.7 目标库绝对路径。");
     }
+    if (payload.sharedPersonas !== undefined && !Array.isArray(payload.sharedPersonas)) {
+      throw makeAppError("INVALID_INPUT", "sharedPersonas 必须是人设 ID 数组。");
+    }
+    if (payload.defaultPersona !== undefined && payload.defaultPersona !== null && typeof payload.defaultPersona !== "string") {
+      throw makeAppError("INVALID_INPUT", "defaultPersona 必须是字符串或 null。");
+    }
 
     const [
-      { upgradeLibraryCopy },
+      { inspectLibrary, upgradeLibraryCopy },
       { openTxCoordinator },
       { computeLibraryId },
-      { createBindingStore },
+      { createBindingStore, normalizeWorkspacePath },
     ] = await Promise.all([
       loadMod("src/storage/version-guard.mjs"),
       loadMod("src/storage/tx-coordinator.mjs"),
       loadMod("src/host/dsh-access.mjs"),
       loadMod("src/storage/binding-store.mjs"),
     ]);
+
+    if (payload.workspaces !== undefined && payload.workspaces !== null) {
+      if (!Array.isArray(payload.workspaces)) {
+        throw makeAppError("INVALID_INPUT", "workspaces 必须是 null 或绝对路径数组。");
+      }
+      for (let i = 0; i < payload.workspaces.length; i += 1) {
+        normalizeWorkspacePath(payload.workspaces[i], `workspaces[${i}]`);
+      }
+    }
+
+    // 复制发布目标目录前先只读扫描源库人设并完整校验参数，避免非法参数留下空壳 targetRoot。
+    const sourceInspected = await inspectLibrary(sourceRoot);
+    if (sourceInspected.kind === "legacy-0.6" || sourceInspected.kind === "empty") {
+      const sourcePersonaIds = await listPersonaIdsReadOnly(sourceInspected.root);
+      const sourceNonGlobal = sourcePersonaIds.filter((id) => id.toLowerCase() !== "global");
+      const preShared = [];
+      if (Array.isArray(payload.sharedPersonas)) {
+        for (const item of payload.sharedPersonas) {
+          if (typeof item !== "string" || item.trim().length === 0) {
+            throw makeAppError("INVALID_INPUT", "sharedPersonas 中的每项必须是非空人设 ID。");
+          }
+          const trimmed = item.trim();
+          if (!sourceNonGlobal.includes(trimmed)) {
+            throw makeAppError("INVALID_INPUT", `待共享人设「${trimmed}」不存在于待升级的记忆库中。`);
+          }
+          preShared.push(trimmed);
+        }
+      }
+      const preSharedSet = new Set(preShared);
+      const preChosenDefault = nonEmptyString(payload.defaultPersona);
+      if (preChosenDefault !== null) {
+        if (!sourceNonGlobal.includes(preChosenDefault)) {
+          throw makeAppError("INVALID_INPUT", `默认人设「${preChosenDefault}」不存在于待升级的记忆库中。`);
+        }
+        if (!preSharedSet.has(preChosenDefault)) {
+          throw makeAppError("INVALID_INPUT", "默认人设必须先勾选共享给 Antigravity。");
+        }
+      }
+    }
 
     const upgraded = await upgradeLibraryCopy({
       sourceRoot,
@@ -1202,9 +1414,6 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const personaIds = await listPersonaIdsReadOnly(upgraded.targetRoot);
     const nonGlobalPersonas = personaIds.filter((id) => id.toLowerCase() !== "global");
 
-    if (payload.sharedPersonas !== undefined && !Array.isArray(payload.sharedPersonas)) {
-      throw makeAppError("INVALID_INPUT", "sharedPersonas 必须是人设 ID 数组。");
-    }
     const requestedShared = Array.isArray(payload.sharedPersonas)
       ? payload.sharedPersonas.filter((id) => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
       : [];
@@ -1293,7 +1502,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     }
 
     const [
-      { validatePersonaId, createBindingStore, VALID_HOSTS },
+      { validatePersonaId, validateHostName, normalizeWorkspacePath, createBindingStore },
       { createPersonaAdapter },
       { ensureGroupsFile },
       { atomicReplace },
@@ -1309,6 +1518,32 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     ]);
 
     validatePersonaId(personaId);
+
+    // 新建人设卡落盘前先完整校验 hosts 与 workspaces，避免参数非法导致残留孤儿文件。
+    let grantHosts = ["antigravity"];
+    let grantWorkspaces = null;
+    if (createOnly) {
+      if (payload.hosts !== undefined && payload.hosts !== null) {
+        if (!Array.isArray(payload.hosts)) {
+          throw makeAppError("INVALID_INPUT", "hosts 必须是宿主名称数组。");
+        }
+        const validatedHosts = [];
+        for (const h of payload.hosts) {
+          validateHostName(h);
+          if (!validatedHosts.includes(h)) validatedHosts.push(h);
+        }
+        if (validatedHosts.length > 0) grantHosts = validatedHosts;
+      }
+      if (payload.workspaces !== undefined && payload.workspaces !== null) {
+        if (!Array.isArray(payload.workspaces)) {
+          throw makeAppError("INVALID_INPUT", "workspaces 必须是 null 或绝对路径数组。");
+        }
+        for (let i = 0; i < payload.workspaces.length; i += 1) {
+          normalizeWorkspacePath(payload.workspaces[i], `workspaces[${i}]`);
+        }
+        grantWorkspaces = payload.workspaces;
+      }
+    }
 
     const revision = await runShortTx(dataRoot, async (realRoot) => {
       const conflictStore = await createPanelConflictStore(realRoot);
@@ -1335,36 +1570,69 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         ? null
         : resolveStrictExpectedRevision(payload.expectedRevision, { allowServiceToken: false });
 
+      const scopeDir = path.join(realRoot, "scopes", personaId);
+      const coreFile = path.join(scopeDir, "core.md");
+      const groupsFile = path.join(scopeDir, "groups.json");
+      const opsScopeDir = path.join(realRoot, "persona", ".ops", personaId);
+      const scopeDirExisted = createOnly ? existsSync(scopeDir) : true;
+      const coreExisted = createOnly ? existsSync(coreFile) : true;
+      const groupsExisted = createOnly ? existsSync(groupsFile) : true;
+      const opsDirExisted = createOnly ? existsSync(opsScopeDir) : true;
+      const opId = nextOpId(createOnly ? "ag-persona-create" : "ag-persona-save");
+
       const committed = await personaAdapter.commit({
-        operationId: nextOpId(createOnly ? "ag-persona-create" : "ag-persona-save"),
+        operationId: opId,
         changes: [{ kind: "persona", text: payload.content, expectedRevision }],
       });
 
       if (createOnly) {
-        const coreFile = path.join(realRoot, "scopes", personaId, "core.md");
-        if (!existsSync(coreFile)) {
-          await fsp.mkdir(path.dirname(coreFile), { recursive: true });
-          await atomicReplace(coreFile, Buffer.from("# 核心记忆\n\n- （待补充长期偏好与关键事实）\n", "utf8"));
+        try {
+          if (!existsSync(coreFile)) {
+            await fsp.mkdir(path.dirname(coreFile), { recursive: true });
+            await atomicReplace(coreFile, Buffer.from("# 核心记忆\n\n- （待补充长期偏好与关键事实）\n", "utf8"));
+          }
+          await ensureGroupsFile({ dataRoot: realRoot, scopeId: personaId });
+          const libraryId = await computeLibraryId(realRoot);
+          const bindingStore = createBindingStore({
+            libraryId,
+            dataRoot: realRoot,
+            nowIso: () => now().toISOString(),
+          });
+          const localIds = (await listPersonaIdsReadOnly(realRoot))
+            .filter((pid) => pid.toLowerCase() !== "global" && pid !== personaId);
+          await bindingStore.mutateGrantsAtomic({
+            seedLocalPersonas: localIds,
+            seedHost: "dsh",
+            operations: [{
+              op: "set",
+              personaId,
+              granted: true,
+              hosts: grantHosts,
+              workspaces: grantWorkspaces,
+            }],
+            actorId: "antigravity-panel",
+          });
+        } catch (err) {
+          // 授权或初始化附属文件失败：彻底回滚新建人设与附属痕迹，确保重试不卡在 ALREADY_EXISTS。
+          const cleanupTargets = [
+            path.join(realRoot, "persona", `${personaId}.md`),
+            path.join(realRoot, "persona", ".state", `${personaId}.lastvalid.json`),
+            path.join(opsScopeDir, `${opId}.json`),
+          ];
+          for (const file of cleanupTargets) {
+            await fsp.rm(file, { force: true }).catch(() => {});
+          }
+          if (!opsDirExisted) {
+            await fsp.rm(opsScopeDir, { recursive: true, force: true }).catch(() => {});
+          }
+          if (!scopeDirExisted) {
+            await fsp.rm(scopeDir, { recursive: true, force: true }).catch(() => {});
+          } else {
+            if (!coreExisted) await fsp.rm(coreFile, { force: true }).catch(() => {});
+            if (!groupsExisted) await fsp.rm(groupsFile, { force: true }).catch(() => {});
+          }
+          throw err;
         }
-        await ensureGroupsFile({ dataRoot: realRoot, scopeId: personaId });
-        const libraryId = await computeLibraryId(realRoot);
-        const bindingStore = createBindingStore({
-          libraryId,
-          dataRoot: realRoot,
-          nowIso: () => now().toISOString(),
-        });
-        await seedLocalDshBaselineIfUnshared(realRoot, bindingStore, "antigravity-panel", { excludePersonaId: personaId });
-        const requestedHosts = Array.isArray(payload.hosts)
-          ? payload.hosts.filter((h) => VALID_HOSTS.includes(h))
-          : [];
-        const grantHosts = requestedHosts.length > 0 ? requestedHosts : ["antigravity"];
-        await bindingStore.setGrant({
-          personaId,
-          granted: true,
-          hosts: grantHosts,
-          workspaces: Array.isArray(payload.workspaces) ? payload.workspaces : null,
-          actorId: "antigravity-panel",
-        });
       }
 
       return committed.changes?.[0]?.afterRevision ?? null;
@@ -1803,9 +2071,17 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
     const { openSparkStore } = await loadMod("src/sparks/store.mjs");
     await runShortTx(dataRoot, async (realRoot) => {
+      if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) {
+        throw makeAppError("INVALID_INPUT", "缺少有效的 expectedRevision，请刷新页面获取最新修订号后再操作。");
+      }
       const store = await openSparkStore({ root: realRoot, scopeId });
       try {
-        await store.link(sourceId, { target: targetId, rel, operationId: nextOpId("ag-spark-link") });
+        await store.link(sourceId, {
+          target: targetId,
+          rel,
+          expectedRevision: payload.expectedRevision,
+          operationId: nextOpId("ag-spark-link"),
+        });
       } finally {
         store.close();
       }
@@ -1826,6 +2102,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
 
     const { openSparkStore } = await loadMod("src/sparks/store.mjs");
     await runShortTx(dataRoot, async (realRoot) => {
+      if (!Number.isInteger(payload.expectedRevision) || payload.expectedRevision < 1) {
+        throw makeAppError("INVALID_INPUT", "缺少有效的 expectedRevision，请刷新页面获取最新修订号后再操作。");
+      }
       const store = await openSparkStore({ root: realRoot, scopeId });
       try {
         let rel = nonEmptyString(payload.rel);
@@ -1834,7 +2113,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           const existingEdge = (card.links ?? []).find((l) => l.target === targetId && !String(l.rel).startsWith("auto:"));
           rel = existingEdge?.rel ?? "related";
         }
-        await store.unlink(sourceId, { target: targetId, rel, operationId: nextOpId("ag-spark-unlink") });
+        await store.unlink(sourceId, {
+          target: targetId,
+          rel,
+          expectedRevision: payload.expectedRevision,
+          operationId: nextOpId("ag-spark-unlink"),
+        });
       } finally {
         store.close();
       }
@@ -1862,11 +2146,52 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       throw makeAppError("INVALID_INPUT", "手动合并必须提供合并后的正文 manualBody。");
     }
 
-    const [{ createPersonaAdapter }, { createShioriService }, { DEFAULT_CONFIG }] = await Promise.all([
+    const [
+      { createPersonaAdapter },
+      { createShioriService },
+      { DEFAULT_CONFIG },
+      { resolveConflict: computeConflictResolution },
+      { readFileOrNull },
+      { listJournals },
+    ] = await Promise.all([
       loadMod("src/plugin/persona.mjs"),
       loadMod("src/service/index.mjs"),
       loadMod("src/core/config.mjs"),
+      loadMod("src/core/conflict-merge.mjs"),
+      loadMod("src/storage/fsutil.mjs"),
+      loadMod("src/storage/journal.mjs"),
     ]);
+
+    async function hasAppliedConflictOp(realRoot, { scopeId: sid, kind, ownerScope, applyOpId, liveComparableRev }) {
+      if (kind === "persona") {
+        const opFile = path.join(realRoot, "persona", ".ops", sid, `${applyOpId}.json`);
+        const bytes = await readFileOrNull(opFile);
+        if (bytes === null) return false;
+        try {
+          const parsed = JSON.parse(bytes.toString("utf8"));
+          return parsed?.phase === "committed"
+            || (parsed?.phase === "prepared" && parsed?.newHash === liveComparableRev);
+        } catch {
+          return true;
+        }
+      }
+      try {
+        const journals = await listJournals(realRoot);
+        if (journals.some((j) => !j.corrupted && j.operationId === applyOpId && j.phase === "committed")) {
+          return true;
+        }
+      } catch {
+        // 忽略扫描异常，继续查 .tx-receipts
+      }
+      const scopesToCheck = ownerScope && ownerScope !== sid ? [sid, ownerScope] : [sid];
+      const encOp = Buffer.from(String(applyOpId), "utf8").toString("base64url");
+      for (const targetScope of scopesToCheck) {
+        const encScope = Buffer.from(String(targetScope), "utf8").toString("base64url");
+        const receiptFile = path.join(realRoot, ".tx-receipts", encScope, "receipts", `${encOp}.json`);
+        if ((await readFileOrNull(receiptFile)) !== null) return true;
+      }
+      return false;
+    }
 
     const result = await runShortTx(dataRoot, async (realRoot) => {
       const conflictStore = await createPanelConflictStore(realRoot);
@@ -1959,33 +2284,79 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         throw makeAppError("INVALID_STATE", `不支持的冲突目标类型：${String(detail.kind)}`);
       }
 
-      // 2) 校验调用方核对时的版本是否仍与真实磁盘版本一致
+      // 2) 校验调用方核对时的版本是否仍与真实磁盘版本一致；同时检测同 operationId 崩溃恢复场景
+      const explicitOpId = nonEmptyString(payload.operationId);
+      const operationId = explicitOpId ?? nextOpId("ag-conflict-resolve");
+      const safeOp = operationId.replace(/[^\x21-\x7e]/g, "_");
+      const applyOpId = `ag-conflict-apply-${safeOp}`.slice(0, 128);
+      const shouldApplyWrite = storeResolution !== "keep-current" && storeResolution !== "defer";
+
       const originalComparable = extractComparableRevision(detail.currentRevision ?? null);
       const driftedSinceConflict = live.comparableRevision !== originalComparable;
-      if (payload.expectedRev !== undefined) {
-        const expectedComparable = extractComparableRevision(payload.expectedRev);
-        if (live.comparableRevision !== expectedComparable) {
+
+      // 崩溃恢复检测：若正文已由同 operationId 对应的 applyOpId 成功落盘但在写冲突账本前中断，
+      // 无论重试携带的是原 expectedRev 还是刷新后的 expectedRev，均识别为已落盘并跳过重复写盘。
+      let alreadyAppliedOnDisk = false;
+      if (shouldApplyWrite && explicitOpId !== null) {
+        const applied = await hasAppliedConflictOp(realRoot, {
+          scopeId,
+          kind: detail.kind,
+          ownerScope: detail.kind === "topic" ? live.existing?.ownerScope : scopeId,
+          applyOpId,
+          liveComparableRev: live.comparableRevision,
+        });
+        if (applied) {
+          let planned = null;
+          try {
+            planned = computeConflictResolution({
+              kind: detail.kind,
+              base: detail.base ?? null,
+              current: detail.current ?? "",
+              proposed: detail.proposed ?? "",
+              latestCurrent: detail.current ?? "",
+              maxChars: live.maxChars ?? null,
+              resolution: storeResolution,
+              ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
+            });
+          } catch {
+            planned = null;
+          }
+          const expectedMerged = planned?.status === "resolved" && typeof planned.merged === "string"
+            ? planned.merged
+            : (storeResolution === "manual"
+                ? payload.manualBody
+                : (storeResolution === "accept-proposed" ? (detail.proposed ?? "") : null));
+          if (typeof expectedMerged === "string" && live.body === expectedMerged) {
+            alreadyAppliedOnDisk = true;
+          }
+        }
+      }
+
+      if (!alreadyAppliedOnDisk) {
+        if (payload.expectedRev !== undefined) {
+          const expectedComparable = extractComparableRevision(payload.expectedRev);
+          if (live.comparableRevision !== expectedComparable) {
+            throw makeAppError(
+              "REVISION_CONFLICT",
+              "内容在您确认期间已有更新，请刷新后重新核对再裁决。",
+              { currentRevision: live.revision, latestCurrent: live.body },
+            );
+          }
+        } else if (driftedSinceConflict) {
           throw makeAppError(
             "REVISION_CONFLICT",
-            "内容在您确认期间已有更新，请刷新后重新核对再裁决。",
+            "内容在冲突记录之后已有新写入，请刷新并携带最新修订号确认后再裁决。",
             { currentRevision: live.revision, latestCurrent: live.body },
           );
         }
-      } else if (driftedSinceConflict) {
-        throw makeAppError(
-          "REVISION_CONFLICT",
-          "内容在冲突记录之后已有新写入，请刷新并携带最新修订号确认后再裁决。",
-          { currentRevision: live.revision, latestCurrent: live.body },
-        );
       }
-
-      const operationId = nonEmptyString(payload.operationId) ?? nextOpId("ag-conflict-resolve");
-      const applyOpId = `ag-conflict-apply-${operationId}`.slice(0, 128);
-      const shouldApplyWrite = storeResolution !== "keep-current" && storeResolution !== "defer";
 
       // 3) 通过 applyWrite 回调在 conflictStore 标记 resolved/解冻之前先执行 CAS 正文落盘
       const applyWrite = shouldApplyWrite
         ? async (merged) => {
+            if (alreadyAppliedOnDisk) {
+              return live.revision ?? null;
+            }
             if (detail.kind === "persona") {
               try {
                 const committed = await live.personaAdapter.commit({
@@ -2053,14 +2424,16 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           }
         : undefined;
 
+      const resolvedLatestCurrent = alreadyAppliedOnDisk ? (detail.current ?? "") : live.body;
+      const resolvedLatestRev = alreadyAppliedOnDisk ? originalComparable : live.comparableRevision;
       const resolved = await conflictStore.resolveCandidate({
         scopeId,
         candidateId,
         resolution: storeResolution,
         ...(storeResolution === "manual" ? { manualBody: payload.manualBody } : {}),
-        latestCurrent: live.body,
-        latestRevision: live.comparableRevision,
-        ...(driftedSinceConflict && live.comparableRevision !== null ? {
+        latestCurrent: resolvedLatestCurrent,
+        latestRevision: resolvedLatestRev,
+        ...(!alreadyAppliedOnDisk && driftedSinceConflict && live.comparableRevision !== null ? {
           reviewedRevision: live.comparableRevision,
           reviewedCurrent: live.body,
         } : {}),
@@ -2140,98 +2513,81 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const expectedEpoch = Number.isInteger(payload.expectedEpoch) ? payload.expectedEpoch : null;
         const targetHost = VALID_HOSTS.includes(payload.host) ? payload.host : null;
         const targetWorkspace = nonEmptyString(payload.workspacePath);
-
-        const { wasUnshared, seeded } = await seedLocalDshBaselineIfUnshared(realRoot, store, actorId);
-        let lockExpectedEpoch = expectedEpoch;
-        if (expectedEpoch !== null && wasUnshared) {
-          if (expectedEpoch !== 0) {
-            throw makeAppError("REVISION_CONFLICT", "授权状态已变更，请刷新后重试。", {
-              expectedEpoch,
-              actualEpoch: 0,
-            });
-          }
-          lockExpectedEpoch = null;
+        const hasHostTarget = targetHost !== null || (Array.isArray(payload.hosts) && payload.hosts.length > 0);
+        if (!payload.granted && hasHostTarget && targetWorkspace !== null) {
+          throw makeAppError(
+            "INVALID_INPUT",
+            "存储授权模型不支持同时撤销单个宿主与单个工作区，请分别撤销宿主授权或工作区授权。",
+          );
         }
-        const epochOpt = lockExpectedEpoch !== null ? { expectedEpoch: lockExpectedEpoch } : {};
+        const localIds = (await listPersonaIdsReadOnly(realRoot))
+          .filter((pid) => pid.toLowerCase() !== "global");
+        const epochOpt = expectedEpoch !== null ? { expectedEpoch } : {};
+        const operations = [];
 
         if (targetHost !== null) {
           // 局部单宿主增量语义：锁内仅修改目标宿主，完整保留另一宿主、workspaces 白名单与 revokedWorkspaces
           if (payload.granted) {
-            await store.patchGrant({
+            operations.push({
+              op: "patch",
               personaId,
               addHosts: [targetHost],
               ...epochOpt,
-              actorId,
             });
           } else {
-            await store.revokeGrant({
+            operations.push({
+              op: "revoke",
               personaId,
               host: targetHost,
               ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
               ...epochOpt,
-              actorId,
             });
           }
         } else if (payload.granted) {
-          const prev = await store.getGrant(personaId);
           const hosts = Array.isArray(payload.hosts) && payload.hosts.length > 0
             ? [...new Set(payload.hosts.filter((h) => VALID_HOSTS.includes(h)))]
             : [...VALID_HOSTS];
           const resolvedHosts = hosts.length > 0 ? hosts : [...VALID_HOSTS];
-          // 纯本地 0.7 库首次通过 Antigravity 授权单卡时，保留该本地卡原有的 DSH 访问权
-          if (wasUnshared && seeded.includes(personaId) && !resolvedHosts.includes("dsh")) {
-            resolvedHosts.unshift("dsh");
-          }
-          const prevHosts = Array.isArray(prev?.hosts) ? prev.hosts : [];
-          const removedHosts = prevHosts.filter((h) => !resolvedHosts.includes(h));
-          const addedHosts = resolvedHosts.filter((h) => !prevHosts.includes(h));
-
-          if (payload.workspaces === undefined && prev?.granted === true && removedHosts.length > 0 && addedHosts.length === 0) {
-            // 仅收缩宿主时逐个调用 revokeGrant，锁内完整保留 workspaces 与 revokedWorkspaces
-            for (let ri = 0; ri < removedHosts.length; ri += 1) {
-              await store.revokeGrant({
-                personaId,
-                host: removedHosts[ri],
-                ...(ri === 0 ? epochOpt : {}),
-                actorId,
-              });
-            }
-          } else {
-            const nextWorkspaces = payload.workspaces !== undefined
-              ? payload.workspaces
-              : (prev?.workspaces ?? null);
-            await store.setGrant({
-              personaId,
-              granted: true,
-              hosts: resolvedHosts,
-              workspaces: nextWorkspaces,
-              ...(payload.workspaces === undefined ? { preserveWorkspaces: true } : {}),
-              ...epochOpt,
-              actorId,
-            });
-          }
+          operations.push({
+            op: "set",
+            personaId,
+            granted: true,
+            hosts: resolvedHosts,
+            ...(payload.workspaces !== undefined
+              ? { workspaces: payload.workspaces }
+              : { preserveWorkspaces: true }),
+            preserveSeedHostWhenWasEmpty: true,
+            ...epochOpt,
+          });
         } else if (Array.isArray(payload.hosts) && payload.hosts.length > 0) {
           const revokeHosts = [...new Set(payload.hosts.filter((h) => VALID_HOSTS.includes(h)))];
           if (revokeHosts.length === 0) {
             throw makeAppError("INVALID_INPUT", "hosts 包含无效的宿主标识。");
           }
           for (let ri = 0; ri < revokeHosts.length; ri += 1) {
-            await store.revokeGrant({
+            operations.push({
+              op: "revoke",
               personaId,
               host: revokeHosts[ri],
               ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
               ...(ri === 0 ? epochOpt : {}),
-              actorId,
             });
           }
         } else {
-          await store.revokeGrant({
+          operations.push({
+            op: "revoke",
             personaId,
             ...(targetWorkspace !== null ? { workspacePath: targetWorkspace } : {}),
             ...epochOpt,
-            actorId,
           });
         }
+
+        await store.mutateGrantsAtomic({
+          seedLocalPersonas: localIds,
+          seedHost: "dsh",
+          operations,
+          actorId,
+        });
       } else if (action === "set-workspace-default") {
         const host = VALID_HOSTS.includes(payload.host) ? payload.host : "antigravity";
         const workspacePath = nonEmptyString(payload.workspacePath);
@@ -2346,34 +2702,33 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     };
     const rootChanged = patch.dataRoot !== undefined && !samePath(effectiveSettings.dataRoot, patch.dataRoot);
 
-    // 核对当前来源库身份：防止旧面板或跨窗口配置已被切换时盲目切库或改写设置。
-    if (effectiveSettings.dataRoot) {
-      const [{ inspectLibrary }, { computeLibraryId }] = await Promise.all([
-        loadMod("src/storage/version-guard.mjs"),
-        loadMod("src/host/dsh-access.mjs"),
-      ]);
-      let inspectedCurrent = null;
-      try { inspectedCurrent = await inspectLibrary(effectiveSettings.dataRoot); } catch { inspectedCurrent = null; }
-      if (inspectedCurrent?.kind === "v07") {
-        const currentLibId = await computeLibraryId(inspectedCurrent.root);
-        if (payload.expectedLibraryId !== undefined && payload.expectedLibraryId !== null) {
-          if (typeof payload.expectedLibraryId !== "string" || payload.expectedLibraryId.trim().length === 0) {
-            throw makeAppError("INVALID_INPUT", "expectedLibraryId 必须是非空字符串。");
-          }
-          if (currentLibId !== payload.expectedLibraryId) {
-            throw makeAppError(
-              "LIBRARY_CHANGED",
-              "当前连接的记忆库已切换为另一份库，本次设置修改已拦截；请刷新面板核对当前库后再操作。",
-              { expectedLibraryId: payload.expectedLibraryId, actualLibraryId: currentLibId },
-            );
-          }
-        } else if (observedLibraryId !== null && currentLibId !== observedLibraryId) {
-          throw makeAppError(
-            "LIBRARY_CHANGED",
-            "当前连接的记忆库已被其他窗口切换，本次设置修改已拦截；请刷新面板核对当前库后再操作。",
-            { expectedLibraryId: observedLibraryId, actualLibraryId: currentLibId },
-          );
+    // 核对当前来源库身份：防止旧面板或跨窗口配置已被切换（含切到空目录/0.6旧库/缺失目录）时盲目切库或改写设置。
+    const hasExpectedLib = payload.expectedLibraryId !== undefined && payload.expectedLibraryId !== null;
+    if (hasExpectedLib && (typeof payload.expectedLibraryId !== "string" || payload.expectedLibraryId.trim().length === 0)) {
+      throw makeAppError("INVALID_INPUT", "expectedLibraryId 必须是非空字符串。");
+    }
+    const guardExpectedLib = hasExpectedLib ? payload.expectedLibraryId : observedLibraryId;
+    if (guardExpectedLib !== null) {
+      let currentLibId = null;
+      if (effectiveSettings.dataRoot) {
+        const [{ inspectLibrary }, { computeLibraryId }] = await Promise.all([
+          loadMod("src/storage/version-guard.mjs"),
+          loadMod("src/host/dsh-access.mjs"),
+        ]);
+        let inspectedCurrent = null;
+        try { inspectedCurrent = await inspectLibrary(effectiveSettings.dataRoot); } catch { inspectedCurrent = null; }
+        if (inspectedCurrent?.kind === "v07") {
+          currentLibId = await computeLibraryId(inspectedCurrent.root);
         }
+      }
+      if (currentLibId !== guardExpectedLib) {
+        throw makeAppError(
+          "LIBRARY_CHANGED",
+          hasExpectedLib
+            ? "当前连接的记忆库已切换为另一份库，本次设置修改已拦截；请刷新面板核对当前库后再操作。"
+            : "当前连接的记忆库已被其他窗口切换，本次设置修改已拦截；请刷新面板核对当前库后再操作。",
+          { expectedLibraryId: guardExpectedLib, actualLibraryId: currentLibId },
+        );
       }
     }
 
@@ -2468,8 +2823,6 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }
     }
 
-    const saved = await writeConfigFile(patch);
-
     if (needSyncGlobalDefault && inspectedTarget?.kind === "v07") {
       const [{ computeLibraryId }, { createBindingStore }] = await Promise.all([
         loadMod("src/host/dsh-access.mjs"),
@@ -2490,6 +2843,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       });
     }
 
+    const saved = await writeConfigFile(patch);
     await triggerReload(changedKeys);
 
     return { ok: true, snapshot: await getSnapshot({ scopeId: saved.defaultPersona ?? undefined }) };

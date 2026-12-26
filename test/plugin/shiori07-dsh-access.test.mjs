@@ -1317,3 +1317,50 @@ test('真机联调回归：接受 DSH 0.3.0-rc.4 Session/Agent/Principal 类实�
   assert.ok(badId.forgedReasons.includes('malformed-agent'));
   assert.ok(badId.forgedReasons.includes('malformed-session'));
 });
+
+test('Track B 回归（A-BUG-3）：bindingPolicy 模式下 resolveCard 校验跨卡 cardRef 权限，拒绝越权读取其他卡', async () => {
+  const base = await makeTempDir('shiori-abug3-policy-');
+  const dataRoot = path.join(base, 'data');
+  const stateRoot = path.join(base, 'state');
+  await mkdir(path.join(dataRoot, 'persona'), { recursive: true });
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(path.join(dataRoot, 'persona', 'jia.md'), '# 甲\nJIA-SECRET\n', 'utf8');
+  await writeFile(path.join(dataRoot, 'persona', 'yi.md'), '# 乙\nYI-SECRET\n', 'utf8');
+  await writeFile(path.join(dataRoot, '.shiori-library.json'), `${JSON.stringify({
+    schema: 'shiori-library', productVersion: '0.7', formatVersion: 2,
+    state: 'ready', origin: 'fresh', createdAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:00:00.000Z',
+  }, null, 2)}\n`, 'utf8');
+
+  const worktreeMap = new Map([['m-card-1', base]]);
+  const host = createRealDshTestHost({ worktreeMap });
+  const policy = createTestBindingPolicy({ defaultScope: 'jia' });
+  const ctrl = await createShioriPluginController(
+    host.ctx,
+    { mode: 'active', allowActive: true, toolMode: 'full', dataRoot, stateRoot, defaultPersona: 'jia' },
+    { bindingPolicy: policy, storeId: 'store-card' },
+  );
+  await ctrl.start();
+  cleanups.push(() => ctrl.stop());
+
+  const mainAgent = { session: { id: 'm-card-1', storeId: 'store-card', header: { origin: 'main' } } };
+  const ownerRpc = { session: mainAgent.session, agent: mainAgent, source: 'panel-rpc', principal: { kind: 'owner' } };
+  const st = await ctrl.management.getStatus(ownerRpc, {});
+  assert.equal(st.scope, 'jia');
+  const jiaRef = st.diagnostics.cards.find((c) => c.name === 'jia')?.ref;
+  const yiRef = st.diagnostics.cards.find((c) => c.name === 'yi')?.ref;
+  assert.ok(jiaRef && yiRef);
+
+  // 同卡 jiaRef 放行
+  const jiaView = await ctrl.management.getMemoryView(ownerRpc, { cardRef: jiaRef });
+  assert.match(jiaView.l0.text, /JIA-SECRET/);
+
+  // 跨卡 yiRef 在 bindingPolicy 模式下必须拒绝 UNAUTHORIZED，绝不泄露 YI-SECRET
+  await assert.rejects(
+    () => ctrl.management.getMemoryView(ownerRpc, { cardRef: yiRef }),
+    (e) => e.code === 'UNAUTHORIZED',
+  );
+  await assert.rejects(
+    () => ctrl.management.getGraph(ownerRpc, { cardRef: yiRef }),
+    (e) => e.code === 'UNAUTHORIZED',
+  );
+});
