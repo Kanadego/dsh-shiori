@@ -20,11 +20,14 @@ import { atomicReplace, readFileOrNull } from "../storage/fsutil.mjs";
 import { modelToolAllowed, projectHostTools, TOOL_MODES } from "../plugin/tool-surface.mjs";
 import { planSparkDelivery } from "./read-context.mjs";
 import { resolveTopicArg, createCompatTools, createTopicCreateTool } from "./tools.mjs";
+import { readCoreBudget } from "../storage/core-budget.mjs";
 import { createShioriService } from "../service/index.mjs";
 import { createPersonaAdapter } from "../plugin/persona.mjs";
 import { createConflictStore } from "../storage/conflict-store.mjs";
 import { createSparkTools } from "../sparks/tools.mjs";
 import { openSparkStore } from "../sparks/store.mjs";
+import { createColdSearch } from "../forgetting/cold-search.mjs";
+import { createEditBaselineTracker } from "./edit-baseline.mjs";
 
 export const HOST_NAME = "antigravity";
 
@@ -470,6 +473,117 @@ function createSessionStateStore({ stateDir }) {
   return { read, write };
 }
 
+const MAX_TRANSCRIPT_SCAN_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 增量扫描 Antigravity transcript.jsonl，检测是否出现了新的上下文压缩 CHECKPOINT。
+ * 仅读取上次记录偏移量之后的新增字节；文件不存在或不可读时安全降级为未压缩。
+ */
+async function scanTranscriptCompaction(transcriptPath, prevState) {
+  const prevStep = Number.isInteger(prevState?.lastCompactionStep) ? prevState.lastCompactionStep : -1;
+  const prevOffset = Number.isInteger(prevState?.lastTranscriptOffset) && prevState.lastTranscriptOffset >= 0
+    ? prevState.lastTranscriptOffset
+    : 0;
+  if (typeof transcriptPath !== "string" || transcriptPath.trim().length === 0) {
+    return { compacted: false, checkpointStep: prevStep, nextOffset: prevOffset };
+  }
+  const filePath = transcriptPath.trim();
+  let st;
+  try {
+    st = await fsp.stat(filePath);
+  } catch {
+    return { compacted: false, checkpointStep: prevStep, nextOffset: prevOffset };
+  }
+  if (!st.isFile()) {
+    return { compacted: false, checkpointStep: prevStep, nextOffset: prevOffset };
+  }
+  if (st.size === prevOffset) {
+    return { compacted: false, checkpointStep: prevStep, nextOffset: prevOffset };
+  }
+  let startOffset = st.size < prevOffset ? 0 : prevOffset;
+  let skippedHeadPartialLine = false;
+  if (st.size - startOffset > MAX_TRANSCRIPT_SCAN_BYTES) {
+    startOffset = st.size - MAX_TRANSCRIPT_SCAN_BYTES;
+    skippedHeadPartialLine = true;
+  }
+  const readLen = st.size - startOffset;
+  if (readLen <= 0) {
+    return { compacted: false, checkpointStep: prevStep, nextOffset: st.size };
+  }
+  let fh = null;
+  let buf;
+  try {
+    fh = await fsp.open(filePath, "r");
+    buf = Buffer.allocUnsafe(readLen);
+    let totalRead = 0;
+    while (totalRead < readLen) {
+      const { bytesRead } = await fh.read(buf, totalRead, readLen - totalRead, startOffset + totalRead);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+    }
+    if (totalRead < readLen) {
+      buf = buf.subarray(0, totalRead);
+    }
+  } catch {
+    return { compacted: false, checkpointStep: prevStep, nextOffset: prevOffset };
+  } finally {
+    if (fh !== null) {
+      await fh.close().catch(() => {});
+    }
+  }
+
+  let scanBuf = buf;
+  let nextOffset = startOffset + buf.length;
+  const lastNewlineIdx = buf.lastIndexOf(0x0a);
+  if (lastNewlineIdx >= 0) {
+    scanBuf = buf.subarray(0, lastNewlineIdx);
+    nextOffset = startOffset + lastNewlineIdx + 1;
+  } else {
+    // 尚未写完换行符：若是合法单行 JSON 仍解析并推进，否则保守不推进偏移量。
+    try {
+      JSON.parse(buf.toString("utf8"));
+    } catch {
+      return { compacted: false, checkpointStep: prevStep, nextOffset: startOffset };
+    }
+  }
+
+  let text = scanBuf.toString("utf8");
+  if (skippedHeadPartialLine) {
+    const firstNl = text.indexOf("\n");
+    text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+  }
+
+  let maxStep = prevStep;
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (!rawLine || !rawLine.includes("CHECKPOINT")) continue;
+    let rec;
+    try {
+      rec = JSON.parse(rawLine);
+    } catch {
+      continue;
+    }
+    if (rec?.type !== "CHECKPOINT") continue;
+    const step = Number.isInteger(rec.step_index)
+      ? rec.step_index
+      : (Number.isInteger(rec.stepIndex) ? rec.stepIndex : maxStep + 1);
+    if (step > maxStep) {
+      maxStep = step;
+    }
+  }
+
+  return {
+    compacted: maxStep > prevStep,
+    checkpointStep: maxStep,
+    nextOffset,
+  };
+}
+
+function coreDigestOf(core) {
+  if (!core || typeof core.text !== "string") return null;
+  const trimmed = core.text.trimEnd();
+  return trimmed.trim().length > 0 ? digestText(trimmed) : null;
+}
+
 function buildInjectedText({ persona, core, sparkPlan }) {
   const parts = [];
   if (persona && typeof persona.text === "string" && persona.text.trim().length > 0) {
@@ -578,6 +692,7 @@ export function createAntigravityAdapter({
   personaMaxChars = null,
   writeCoordinator = null,
   writeMode = undefined,
+  editSession = {},
   now = () => new Date(),
 } = {}) {
   if (!TOOL_MODES.includes(toolMode)) {
@@ -628,6 +743,7 @@ export function createAntigravityAdapter({
         ...existing,
         boundWorkspace: null,
         pendingFirstTurnDedup: false,
+        baselineInjected: false,
       });
     }
   }
@@ -764,6 +880,24 @@ export function createAntigravityAdapter({
   // ── T29: controlled dual-write support (only active when writeEnabled) ──
   const editorContext = new AsyncLocalStorage();
   const scopeContexts = new Map();
+  // 同一个 MCP 进程重载工具时只继承受限的编辑记录。切库或关闭写入即丢弃，
+  // 不复用旧策略、服务、授权判定或模型工具。
+  const identity = JSON.stringify([reader?.dataRoot, libraryId, storeId, stateDir]);
+  if (!writeEnabled || !editSession.tracker || editSession.identity !== identity) {
+    editSession.identity = identity;
+    editSession.tracker = writeEnabled ? createEditBaselineTracker({ now }) : null;
+  }
+  const tracker = editSession.tracker;
+  function editorFor(ctx, binding) {
+    return { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: binding.scopeId };
+  }
+
+  async function canSearchArchived(ctx, binding) {
+    const check = await authorize(ctx, { action: "search", expectedEpoch: binding.epoch,
+      resource: { kind: "spark", key: null, visibility: "private" } });
+    return check.allowed && check.binding?.scopeId === binding.scopeId
+      && check.binding.personaId === binding.personaId && check.binding.epoch === binding.epoch;
+  }
   let metadataTools = null;
 
   function metadataHostTools() {
@@ -817,29 +951,56 @@ export function createAntigravityAdapter({
   }
 
   async function getScopeContext(scopeId) {
-    if (scopeContexts.has(scopeId)) return scopeContexts.get(scopeId);
+    const r = requireReader();
+    const dataRoot = nonEmptyString(r.dataRoot) ? r.dataRoot : null;
+    if (dataRoot === null) throw makeError("UNSUPPORTED", "Antigravity reader does not expose dataRoot for write mode", {});
+    // MCP 进程可跨 DSH 重启。更新服务配置时保留此前阅读得到的编辑基准。
+    const { core } = await readCoreBudget(dataRoot);
+    const key = JSON.stringify(core);
+    const previous = scopeContexts.get(scopeId);
+    if (previous?.key === key) return previous.pending;
     const pending = (async () => {
-      const r = requireReader();
-      const dataRoot = nonEmptyString(r.dataRoot) ? r.dataRoot : null;
-      if (dataRoot === null) throw makeError("UNSUPPORTED", "Antigravity reader does not expose dataRoot for write mode", {});
       const clockNow = () => now();
       const conflictStore = createConflictStore({ dataRoot, now: () => clockNow().toISOString() });
       const personaAdapter = createPersonaAdapter({ dir: path.join(dataRoot, "persona"), scopeId, maxChars: effectivePersonaMaxChars }, { nowIso: () => clockNow().toISOString() });
-      const service = await createShioriService({ root: dataRoot, activeScopeId: scopeId, personaAdapter, now: clockNow, txMode: true, conflictMode: true, conflictStore });
+      const base = await createShioriService({ root: dataRoot, activeScopeId: scopeId, personaAdapter, now: clockNow, createdByHost: "Antigravity",
+        config: { core, persona: { maxChars: effectivePersonaMaxChars } },
+        txMode: true, conflictMode: true, conflictStore, editBaselineTracker: tracker,
+        getToolIntent: () => editorContext.getStore()?.intent });
       const getSessionInfo = () => editorContext.getStore() ?? { actor: null, sessionId: null, scopeId };
+      const sparkStore = await openSparkStore({ root: dataRoot, scopeId });
+      const coldSearch = createColdSearch({ store: sparkStore, scopeId });
+      const service = {
+        ...base,
+        async searchArchived(query) {
+          const { items } = await coldSearch.search({ query, limit: 20 });
+          return items.map(({ id, title, summary }) => ({
+            key: id, title, summary, scopeId, score: null, scoreKind: "spark-cold", state: "archived",
+          }));
+        },
+        async mutate(...args) {
+          const result = await base.mutate(...args);
+          if (result.committed && !result.replayed) {
+            for (const change of result.changes ?? []) {
+              // 写入已完成。读回失败时保留原基准，由后续 CAS 检查，不能谎报写入失败。
+              await base.captureCommittedBaseline(getSessionInfo(), change).catch(() => null);
+            }
+          }
+          return result;
+        },
+      };
       const compat = createCompatTools({ service, getSessionInfo, config: { persona: { maxChars: effectivePersonaMaxChars } }, now: clockNow, editBaselineTracker: service.editBaselineTracker });
       const topicTool = createTopicCreateTool({ service, getSessionInfo, now: clockNow });
-      const sparkStore = await openSparkStore({ root: dataRoot, scopeId });
       const sparkTools = createSparkTools({ scopeId, store: sparkStore }).tools;
       const toolMap = new Map();
       for (const tool of [...compat, topicTool, ...sparkTools]) toolMap.set(tool.name, tool);
       return { scopeId, dataRoot, service, personaAdapter, conflictStore, toolMap };
     })();
-    scopeContexts.set(scopeId, pending);
+    scopeContexts.set(scopeId, { key, pending });
     try {
       return await pending;
     } catch (error) {
-      scopeContexts.delete(scopeId);
+      if (scopeContexts.get(scopeId)?.pending === pending) scopeContexts.delete(scopeId);
       throw error;
     }
   }
@@ -879,6 +1040,11 @@ export function createAntigravityAdapter({
     };
     for (const field of ["conflictStatus", "candidateId", "frozen", "hint", "reason", "mergeAttempts", "autoRetries", "actualChars", "maxChars", "kind", "target"]) {
       if (raw[field] !== undefined) receipt[field] = raw[field];
+    }
+    if (name.startsWith("spark_")) {
+      for (const field of ["id", "state", "vitality"]) {
+        if (typeof raw[field] === "string" || raw[field] === null) receipt[field] = raw[field];
+      }
     }
     if (Array.isArray(raw.changes)) {
       receipt.changes = raw.changes.map(change => ({
@@ -938,8 +1104,12 @@ export function createAntigravityAdapter({
               throw makeError("INVALID_INPUT", name + ": arguments must be a plain object", { tool: name });
             }
             assertCleanToolArgs(args, name, allowedKeysFor(def), "FORBIDDEN");
-            const editor = { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: auth.binding.scopeId };
-            return await editorContext.run(editor, () => tool.execute(args ?? {}));
+            const editor = editorFor(ctx, auth.binding);
+            const input = { ...args };
+            if (name === "memory_search" && input.includeArchived === true) {
+              input.includeArchived = await canSearchArchived(ctx, auth.binding);
+            }
+            return await editorContext.run(editor, () => tool.execute(input));
           }
         }
       }
@@ -973,7 +1143,7 @@ export function createAntigravityAdapter({
     } else if (effectiveArgs.operationId.length === 0) {
       effectiveArgs.operationId = randomUUID();
     }
-    const editor = { actor: ctx.sessionId, sessionId: ctx.sessionId, scopeId: firstAuth.binding.scopeId };
+    const editor = editorFor(ctx, firstAuth.binding);
     const result = await writeCoordinator.runTransaction(async () => {
       const reauth = await authorize(ctx, { action: "write", resource: { ...resource, visibility: "private" }, expectedEpoch });
       const bindingValid = isValidPrivateBinding(reauth.binding);
@@ -988,7 +1158,8 @@ export function createAntigravityAdapter({
         const reason = reauth.allowed === true ? "authorization-changed" : (reauth.reason ?? "authorization-changed");
         throw makeError("UNAUTHORIZED", name + " denied during commit re-check (" + reason + ")", { tool: name, reason });
       }
-      return await editorContext.run(editor, () => tool.execute(effectiveArgs));
+      const intent = { name, sessionId: editor.sessionId, args: effectiveArgs };
+      return await editorContext.run({ ...editor, intent }, () => tool.execute(effectiveArgs));
     }, { operationId: effectiveArgs.operationId });
     return sanitizedWriteReceipt(name, firstAuth.binding, effectiveArgs.operationId, result);
   }
@@ -1240,7 +1411,7 @@ export function createAntigravityAdapter({
         const matches = await r.searchTopics(authPrivate.binding.scopeId, a.query, {
           limit,
           publicOnly: false,
-          includeArchived,
+          includeArchived: includeArchived && await canSearchArchived(ctx, authPrivate.binding),
         });
         const readAt = clockIso();
         recordTiming({ op: "tool:memory_search:private", sessionId: ctx.sessionId, readAt, count: matches.length });
@@ -1435,23 +1606,30 @@ export function createAntigravityAdapter({
     }
 
     const core = await r.readCoreView(auth.binding.scopeId);
+    const coreDigest = coreDigestOf(core);
     const readAt = clockIso();
     const messageText = buildInjectedText({ persona: adoptedPersona, core, sparkPlan: null });
     const digest = messageText.length > 0 ? digestText(messageText) : null;
+    const transcriptScan = await scanTranscriptCompaction(payload?.transcriptPath, existing);
 
     const alreadyInjected = existing !== null && existing.lastInjectedDigest === digest && digest !== null;
     const didInject = !alreadyInjected && messageText.length > 0;
     const injectedAt = didInject ? clockIso() : (existing?.timings?.lastInjectedAt ?? null);
+    const nextBaselineInjected = didInject || alreadyInjected ? true : (existing?.baselineInjected ?? false);
 
     await sessions.write(owner, {
       sessionId: ctx.sessionId,
       bindingScope: { scopeId: auth.binding.scopeId, personaId: auth.binding.personaId },
       boundWorkspace: ctx.workspace,
       adoptedPersona,
+      baselineInjected: nextBaselineInjected,
       lastTurnKey: existing?.lastTurnKey ?? null,
       lastSessionStartDigest: digest,
       pendingFirstTurnDedup: didInject ? true : (existing?.pendingFirstTurnDedup ?? false),
       lastInjectedDigest: digest ?? existing?.lastInjectedDigest ?? null,
+      lastInjectedCoreDigest: didInject || alreadyInjected ? coreDigest : (existing?.lastInjectedCoreDigest ?? null),
+      lastCompactionStep: transcriptScan.checkpointStep,
+      lastTranscriptOffset: transcriptScan.nextOffset,
       turnSeenSparks: Array.isArray(existing?.turnSeenSparks) ? existing.turnSeenSparks : [],
       timings: {
         boundAt: existing?.timings?.boundAt ?? readAt,
@@ -1482,19 +1660,46 @@ export function createAntigravityAdapter({
 
   /**
    * 处理 PreInvocation 生命周期钩子（支持 turn / resume / compact）。
-   * 权限复核优先于缓存；同轮不重复注入；新人设仅新会话采用。
+   * - 权限复核优先于缓存；同轮不重复注入；新人设仅新会话采用；
+   * - Antigravity injectSteps 会累积进对话轨迹：正常轮次绝不重复全量注入人设或未变更的 Core，
+   *   仅在 L1 Core 实际变更时增量注入 Core、命中 L2 Spark 时增量注入 Spark；
+   * - 仅在首次基线尚未注入、或检测到上下文压缩（lifecycle==="compact" 或 transcript CHECKPOINT）时
+   *   重新全量注入已锁存 L0 人设与最新 L1 Core，避免撑爆上下文与破坏前缀缓存。
    */
   async function handlePreInvocation(payload, { expectedEpoch = null } = {}) {
     const resolvedLib = await resolveLibraryId();
     let ctx = extractHookContext(payload, hostConfigWith({ libraryId: resolvedLib }));
+    const owner = ownershipOf(ctx);
+    let existingRawLoaded = false;
+    let existingRaw = null;
+    const loadExistingRaw = async () => {
+      if (!existingRawLoaded) {
+        existingRaw = await sessions.read(owner);
+        existingRawLoaded = true;
+      }
+      return existingRaw;
+    };
+
     // 压缩/恢复后 payload 可能不带 workspace：从已绑定会话状态回填，保留绑定（只读与受控模式均生效）。
     if (ctx.workspace.kind === "unknown" && ctx.role === "main" && ctx.sessionId !== null && ctx.rootSessionId !== null) {
-      const boundState = await sessions.read(ownershipOf(ctx));
+      const boundState = await loadExistingRaw();
       const trustedWorkspace = normalizeTrustedBoundWorkspace(boundState?.boundWorkspace);
       if (trustedWorkspace !== null) ctx = Object.freeze({ ...ctx, workspace: trustedWorkspace });
     }
+
+    let transcriptScan = null;
     if (Number.isInteger(payload?.invocationNum) && payload.invocationNum > 0) {
-      return { hookResult: {}, decision: "dedup-same-turn", reason: "followup-invocation" };
+      const hasTranscriptPath = typeof payload?.transcriptPath === "string" && payload.transcriptPath.trim().length > 0;
+      if (ctx.event !== "compact" && !hasTranscriptPath) {
+        return { hookResult: {}, decision: "dedup-same-turn", reason: "followup-invocation" };
+      }
+      if (ctx.event !== "compact") {
+        const prevForScan = await loadExistingRaw();
+        transcriptScan = await scanTranscriptCompaction(payload.transcriptPath, prevForScan);
+        if (!transcriptScan.compacted) {
+          return { hookResult: {}, decision: "dedup-same-turn", reason: "followup-invocation" };
+        }
+      }
     }
     if (ctx.role !== "main" || ctx.sessionId === null || ctx.rootSessionId === null) {
       return { hookResult: {}, decision: "skipped", reason: "non-main-or-missing-identity" };
@@ -1503,8 +1708,7 @@ export function createAntigravityAdapter({
       return { hookResult: {}, decision: "skipped", reason: `workspace-${ctx.workspace.kind}` };
     }
 
-    const owner = ownershipOf(ctx);
-    const existingRaw = await sessions.read(owner);
+    await loadExistingRaw();
 
     // 权限检查优先于缓存：即使会话以前绑定过，也必须实时复核授权。
     const auth = await authorize(ctx, {
@@ -1518,7 +1722,13 @@ export function createAntigravityAdapter({
     }
 
     const existing = matchingBindingState(existingRaw, auth.binding);
-    if (ctx.turnId !== null && existing?.lastTurnKey === ctx.turnId) {
+    if (transcriptScan === null) {
+      transcriptScan = await scanTranscriptCompaction(payload?.transcriptPath, existing);
+    }
+    const isTranscriptCompacted = transcriptScan.compacted === true;
+    const isCompaction = ctx.event === "compact" || isTranscriptCompacted;
+
+    if (ctx.turnId !== null && existing?.lastTurnKey === ctx.turnId && !isTranscriptCompacted) {
       return { hookResult: {}, decision: "dedup-same-turn", reason: "same-turn-id" };
     }
 
@@ -1536,11 +1746,14 @@ export function createAntigravityAdapter({
     }
 
     const core = await r.readCoreView(auth.binding.scopeId);
+    const coreDigest = coreDigestOf(core);
     let sparkPlan = null;
     const userText = typeof payload?.lastUserInput === "string" ? payload.lastUserInput.trim() : "";
     if (l2Enabled && userText.length > 0) {
       const sparks = await r.listActiveSparks(auth.binding.scopeId);
-      const seenKeys = Array.isArray(existing?.turnSeenSparks) ? existing.turnSeenSparks : [];
+      const seenKeys = isCompaction
+        ? []
+        : (Array.isArray(existing?.turnSeenSparks) ? existing.turnSeenSparks : []);
       const plan = planSparkDelivery({
         scopeId: auth.binding.scopeId,
         sessionId: ctx.sessionId,
@@ -1558,31 +1771,47 @@ export function createAntigravityAdapter({
     }
 
     const readAt = clockIso();
-    const messageText = buildInjectedText({ persona: adoptedPersona, core, sparkPlan });
-    const digest = messageText.length > 0 ? digestText(messageText) : null;
+    // 兼容旧版会话状态文件（无 baselineInjected 字段但已有 lastInjectedDigest 与有效绑定）。
+    const baselineAlreadyInContext = existing?.baselineInjected === true
+      || (existing?.baselineInjected === undefined && existing?.lastInjectedDigest != null && existing?.boundWorkspace != null);
+    const needsFullReinject = isCompaction || !baselineAlreadyInContext;
 
-    // 紧接 SessionStart 的首个正常轮次（真实观测 initialNumSteps 常为 1，也可能为 0）若与
-    // SessionStart 已注入完全一致且无新 Spark，避免重复注入；消费后后续用户轮次照常注入。
+    let coreChanged = false;
+    if (!needsFullReinject && coreDigest !== null) {
+      if (existing?.lastInjectedCoreDigest !== undefined) {
+        coreChanged = coreDigest !== existing.lastInjectedCoreDigest;
+      } else {
+        const legacyFullText = buildInjectedText({ persona: adoptedPersona, core, sparkPlan: null });
+        const legacyFullDigest = legacyFullText.length > 0 ? digestText(legacyFullText) : null;
+        coreChanged = legacyFullDigest !== existing?.lastInjectedDigest;
+      }
+    }
+
+    const personaToInject = needsFullReinject ? adoptedPersona : null;
+    const coreToInject = (needsFullReinject || coreChanged) ? core : null;
+    const messageText = buildInjectedText({ persona: personaToInject, core: coreToInject, sparkPlan });
+    const digest = messageText.length > 0 ? digestText(messageText) : null;
     const isInitialTurnCandidate = existing?.pendingFirstTurnDedup === true && ctx.event === "turn";
-    const sameAsInitialStep = isInitialTurnCandidate
-      && existing?.lastSessionStartDigest != null
-      && existing.lastSessionStartDigest === digest
-      && sparkPlan === null;
 
     const deliveredIds = sparkPlan?.delivered?.map((d) => `${d.id}@${d.revision}`) ?? [];
-    const nextSeen = [...new Set([...(existing?.turnSeenSparks ?? []), ...deliveredIds])];
+    const baseSeen = isCompaction ? [] : (existing?.turnSeenSparks ?? []);
+    const nextSeen = [...new Set([...baseSeen, ...deliveredIds])];
     const boundWorkspace = ctx.workspace;
 
-    if (sameAsInitialStep || messageText.length === 0) {
+    if (messageText.length === 0) {
       await sessions.write(owner, {
         sessionId: ctx.sessionId,
         bindingScope: { scopeId: auth.binding.scopeId, personaId: auth.binding.personaId },
         boundWorkspace,
         adoptedPersona,
+        baselineInjected: baselineAlreadyInContext,
         lastTurnKey: ctx.turnId,
         lastSessionStartDigest: existing?.lastSessionStartDigest ?? null,
         pendingFirstTurnDedup: false,
-        lastInjectedDigest: digest ?? existing?.lastInjectedDigest ?? null,
+        lastInjectedDigest: existing?.lastInjectedDigest ?? null,
+        lastInjectedCoreDigest: baselineAlreadyInContext ? coreDigest : (existing?.lastInjectedCoreDigest ?? null),
+        lastCompactionStep: transcriptScan.checkpointStep,
+        lastTranscriptOffset: transcriptScan.nextOffset,
         turnSeenSparks: nextSeen,
         timings: {
           boundAt: existing?.timings?.boundAt ?? readAt,
@@ -1590,24 +1819,36 @@ export function createAntigravityAdapter({
           lastInjectedAt: existing?.timings?.lastInjectedAt ?? null,
         },
       });
+      const decision = !baselineAlreadyInContext
+        ? "empty"
+        : (isInitialTurnCandidate ? "dedup-session-start" : "dedup-unchanged");
       return {
         hookResult: {},
-        decision: messageText.length === 0 ? "empty" : "dedup-session-start",
+        decision,
         reason: auth.reason,
         timing: { readAt, injectedAt: existing?.timings?.lastInjectedAt ?? null },
       };
     }
 
     const injectedAt = clockIso();
+    const nextBaselineInjected = needsFullReinject ? true : baselineAlreadyInContext;
+    const nextCoreDigest = (needsFullReinject || coreChanged)
+      ? coreDigest
+      : (existing?.lastInjectedCoreDigest ?? coreDigest);
+
     await sessions.write(owner, {
       sessionId: ctx.sessionId,
       bindingScope: { scopeId: auth.binding.scopeId, personaId: auth.binding.personaId },
       boundWorkspace,
       adoptedPersona,
+      baselineInjected: nextBaselineInjected,
       lastTurnKey: ctx.turnId,
       lastSessionStartDigest: existing?.lastSessionStartDigest ?? null,
       pendingFirstTurnDedup: false,
       lastInjectedDigest: digest,
+      lastInjectedCoreDigest: nextCoreDigest,
+      lastCompactionStep: transcriptScan.checkpointStep,
+      lastTranscriptOffset: transcriptScan.nextOffset,
       turnSeenSparks: nextSeen,
       timings: {
         boundAt: existing?.timings?.boundAt ?? readAt,

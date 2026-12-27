@@ -5,12 +5,12 @@ import { once } from "node:events";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createScheduler } from "./scheduler.mjs";
-import { checkTimeout, createFrameDecoder, encodeFrame, modelSignature, normalizeConfig, rpcError } from "./protocol.mjs";
+import { checkTimeout, createFrameDecoder, encodeFrame, modelSignature, runnerConfig, rpcError } from "./protocol.mjs";
 
 // 独立子进程入口。runnerPath 只来自本机启动参数，不允许任何 RPC 指定模块路径。
 async function serve(options) {
   const { runtimeDir, runnerPath, launcherPid, idleGraceMs = 120_000 } = options;
-  const config = normalizeConfig(options.config);
+  const config = runnerConfig(options.config);
   const signature = modelSignature(config);
   const scheduler = createScheduler(options);
   const token = randomBytes(32).toString("hex");

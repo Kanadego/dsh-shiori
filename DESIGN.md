@@ -13,7 +13,7 @@
 | 维护问题 | 调用链（除 `antigravity/` 与 `client/` 外均相对 `src/`） |
 | --- | --- |
 | 启动无工具或能力裁剪不对 | `index.mjs` -> `plugin/config.mjs` -> `plugin/controller.mjs` -> `plugin/tool-surface.mjs`（DSH 走 `projectTools`，Antigravity 由 `host/antigravity-adapter.mjs` 调 `projectHostTools`） |
-| 双端共享、撤权或工作区绑定异常 | `storage/binding-store.mjs` -> `host/binding.mjs` -> `host/access-policy.mjs` -> `host/dsh-access.mjs` / `host/antigravity-adapter.mjs` |
+| 双端共享、撤权、核心预算或工作区绑定异常 | `storage/binding-store.mjs` / `storage/core-budget.mjs` -> `host/binding.mjs` -> `host/access-policy.mjs` -> `host/dsh-access.mjs` / `host/antigravity-adapter.mjs` |
 | 面板入口越权或旧页面仍可管理 | `host/panel-trust.mjs` -> `plugin/panel-v07.mjs` -> `plugin/client-rpc.mjs` (wire 28) |
 | 并发写入被拒、锁超时或崩溃恢复 | `host/write-coordinator.mjs` -> `storage/tx-coordinator.mjs` -> `storage/store.mjs` / `storage/journal.mjs` / `storage/lockfile.mjs` |
 | 合并、人设冻结或人工裁决异常 | `core/conflict-merge.mjs` -> `storage/conflict-store.mjs` -> `service/conflict-pipeline.mjs` -> `plugin/panel-v07.mjs` |
@@ -89,6 +89,8 @@ flowchart TB
 
 经 `path-canon` 解析真实链接（覆盖 Windows 大小写与 Junction）后，两根路径不得相同或互相嵌套。
 
+核心记忆预算由 DSH 的生效配置提供。可写的 active 实例在 transaction 模式启动完成前，通过写协调器原子发布 `dataRoot/.shiori-core-budget.json`。仅保存硬顶、目标字数和两个水位比例。面板读写、专题变更、冲突裁决及 MCP 工具按目标库读取。MCP 若发现预算更新，重建服务并保留编辑基准。占用按含专题目录的完整投影计算。缺文件时使用原默认值，数据无效时拒绝按默认预算写入，重载 DSH 可重新发布。
+
 ### 2.2 工具表面与宿主裁剪
 
 工具声明保持三档基线：**完整 `full` 19 个、标准 `standard` 12 个、精简 `lite` 10 个**。`src/plugin/tool-surface.mjs` 的 `projectHostTools` 在三档基线上再做确定性裁剪，并输出每个被裁工具的原因：
@@ -107,9 +109,9 @@ flowchart TB
 `antigravity/` 目录提供完整原生插件清单，支持与 DSH 双端互通，也支持仅安装 Antigravity 时独立运行：
 
 - `plugin.json`：声明插件 `shiori`（版本字段为 `0.7.0`），提供生命周期钩子、stdio MCP 与原生 MCP App 管理面板。
-- `hooks.json` / `hook.mjs`：挂载 `SessionStart` 与 `PreInvocation`，从 stdin 读取宿主 JSON，stdout 严格输出单个 JSON 对象（`{}` 或 `{ injectSteps: [...] }`）。配置解析优先级为环境变量 > 本地配置文件 `shiori-antigravity.json`（位于 `SHIORI_AG_CONFIG`、`PLUGIN_DATA` 或插件目录）；当 `<dataRoot>/.shiori-binding/` 存在时自动挂载真实 `createBindingStore` / `createBindingPolicy`，缺策略或凭据时 fail-closed 输出 `{}`。
-- `mcp_config.json` / `server.mjs`：以 stdio JSON-RPC 2.0 提供工具与 MCP App 服务。无独立面板后端时缺省为只读模式；显式配置 `SHIORI_WRITE_MODE=controlled`（或在独立面板中初始化启用）时，先经 `version-guard.mjs` 的 `inspectLibrary` 拦截未升级 0.6 库（抛 `UPGRADE_REQUIRED`），再装配短事务写协调器，锁与状态统一收敛在 `<dataRoot>/.shiori-tx/` 与 `<dataRoot>/.shiori-lock`（依托 `src/storage/lockfile.mjs` 的多锁路径 `AsyncLocalStorage` 重入栈避免嵌套死等；`.shiori-ag-tx` 仅保留空目录兼容旧诊断，不再用于持锁）。
-- `app-backend.mjs` / `panel.html`：遵循 SEP-1865 MCP Apps 与 Antigravity UI 扩展协议暴露 `ui://shiori/panel.html`（MIME `text/html;profile=mcp-app`）、入口工具 `shiori_open_panel`（挂载 `aux_pane` 侧边栏与 `global` 左侧全局栏，标题「Shiori 记忆」），以及声明 `visibility: ["app"]` 对模型完全不可见的管理通道 `shiori_app_rpc`。面板为单文件自包含 HTML（零外部资源、零 `innerHTML`/`eval`/`localStorage`，兼容严苛 CSP），支持零 DSH 首次初始化（持 `.shiori-lock` 锁并排他发布 `.shiori-library.json`，禁止只读模式调用或覆写已有 0.7 库授权）、0.6 副本复制升级、全量记忆/人设/闪回/冲突/授权/设置管理及实时适配器热重载；遇到损坏文件显式暴露错误态而不伪装为空数据，建卡失败自动回滚并支持冲突裁决崩溃恢复幂等。
+- `hooks.json` / `hook.mjs`：挂载 `SessionStart` 与 `PreInvocation`，从 stdin 读取宿主 JSON，stdout 严格输出单个 JSON 对象（`{}` 或 `{ injectSteps: [...] }`）。配置解析优先级为环境变量 > 本地配置文件 `shiori-antigravity.json`（位于 `SHIORI_AG_CONFIG`、`PLUGIN_DATA` 或插件目录），并通过 `sparkBudgetSettings` 将每轮闪回预算（种子数、关联数、字数上限）有界透传至钩子；当 `<dataRoot>/.shiori-binding/` 存在时自动挂载真实 `createBindingStore` / `createBindingPolicy`，缺策略或凭据时 fail-closed 输出 `{}`。由于 Antigravity 的 `injectSteps` 会累积进对话轨迹，`SessionStart` 一次性注入 L0 人设与 L1 核心后，`PreInvocation` 正常轮次在未变更时返回 `{}`（不重复注入人设或未改动的核心，保护前缀 KV 缓存并防止上下文膨胀），仅在 L1 核心变更或命中 L2 Spark 时增量注入，并在 `lifecycle==="compact"` 或 `transcriptPath` 出现新 `CHECKPOINT` 压缩记录时按锁存人设重注完整基线。
+- `mcp_config.json` / `server.mjs`：以 stdio JSON-RPC 2.0 提供工具与 MCP App 服务。无独立面板后端时缺省为只读模式；显式配置 `SHIORI_WRITE_MODE=controlled`（或在独立面板中初始化启用）时，先经 `version-guard.mjs` 的 `inspectLibrary` 拦截未升级 0.6 库（抛 `UPGRADE_REQUIRED`），再装配短事务写协调器，锁与状态统一收敛在 `<dataRoot>/.shiori-tx/` 与 `<dataRoot>/.shiori-lock`（依托 `src/storage/lockfile.mjs` 的多锁路径 `AsyncLocalStorage` 重入栈避免嵌套死等；`.shiori-ag-tx` 仅保留空目录兼容旧诊断，不再用于持锁）。独立运行与热重载期间共享同一 `editSession`，确保跨重载保留编辑基准；在 Antigravity 端创建专题时正确记录来源宿主 `createdByHost: "Antigravity"`。
+- `app-backend.mjs` / `panel.html`：遵循 SEP-1865 MCP Apps 与 Antigravity UI 扩展协议暴露 `ui://shiori/panel.html`（MIME `text/html;profile=mcp-app`）、入口工具 `shiori_open_panel`（挂载 `aux_pane` 侧边栏与 `global` 左侧全局栏，标题「Shiori 记忆」），以及声明 `visibility: ["app"]` 对模型完全不可见的管理通道 `shiori_app_rpc`。面板为单文件自包含 HTML（零外部资源、零 `innerHTML`/`eval`/`localStorage`，兼容严苛 CSP），首次引导提供「接入已有库」（经 `discoverLibraries` 只读探测本机已知 DSH 目录下的 0.7 与 0.6 候选库）与「新建独立库」（持 `.shiori-lock` 锁并排他发布 `.shiori-library.json`，禁止只读模式调用或覆写已有 0.7 库授权）两条路径，并支持 0.6 副本复制升级、全量记忆/人设/闪回/冲突/授权/设置管理及实时适配器热重载；闪回图谱复用与 DSH 相同的实体归一、别名表与单卡覆写分簇规则，跨库切卡时自动校正失效 `scopeId` 并在保存默认人设时校验目标卡存在性；遇到损坏文件显式暴露错误态而不伪装为空数据，建卡失败自动回滚并支持冲突裁决崩溃恢复幂等。
 
 ### 3.2 工作区绑定与 `authGen` 撤权机制
 
@@ -142,7 +144,7 @@ flowchart TB
 
 ### 4.2 wire 28 管理 RPC
 
-`src/plugin/client-rpc.mjs`（`CONTRACT_METHODS`）与 `src/plugin/protocol.mjs`（`MANAGEMENT_METHODS`）共同冻结 **28 个管理 RPC**，在原有 21 个方法后追加 `src/plugin/panel-v07.mjs` 提供的 7 项 0.7 接口：
+`src/plugin/client-rpc.mjs`（`CONTRACT_METHODS`，Cordis 服务键 `shiori-panel`，wire 命名空间 `shiori`，兼容 DSH `0.2.1-rc.2` – `0.4.x`）与 `src/plugin/protocol.mjs`（`MANAGEMENT_METHODS`）共同冻结 **28 个管理 RPC**，在原有 21 个方法后追加 `src/plugin/panel-v07.mjs` 提供的 7 项 0.7 接口：
 
 | 新增端点 | 用途 | 闭合校验要点 |
 | --- | --- | --- |
@@ -156,9 +158,9 @@ flowchart TB
 
 所有 `panel-v07.mjs` 入参均执行闭合键校验，拒绝未知键并向用户返回中文可读错误，不将裸工程字段名直接暴露给普通用户。
 
-### 4.3 双端 4 组合亮暗色主题隔离
+### 4.3 双端 4 组合亮暗色主题隔离与同源闪回图谱
 
-DSH 面板（`client/index.js`）与 Antigravity 原生 MCP App 面板（`antigravity/panel.html`）均将全部样式限定在 `.si-v07.si-theme-scope` 作用域内，通过显式 `data-theme="light"` 与 `data-theme="dark"` 定义完整色彩变量，确保无论 DSH 还是 Antigravity 宿主本身处于亮色或暗色，4 种「宿主主题 x 面板主题」组合都能保持独立对比度、表单可读性和状态提示色一致。Antigravity 面板额外适配 `<= 760px` 窄侧边栏（`aux_pane`）自动折叠为紧凑横向导航栏。
+DSH 面板（`client/index.js`）与 Antigravity 原生 MCP App 面板（`antigravity/panel.html`）均将全部样式限定在 `.si-v07.si-theme-scope` 作用域内，通过显式 `data-theme="light"` 与 `data-theme="dark"` 定义完整色彩变量，确保无论 DSH 还是 Antigravity 宿主本身处于亮色或暗色，4 种「宿主主题 x 面板主题」组合都能保持独立对比度、表单可读性和状态提示色一致。Antigravity 面板额外适配 `<= 760px` 窄侧边栏（`aux_pane`）自动折叠为紧凑横向导航栏。两端面板内嵌同一份无重叠布局的 `sparkMap` 图谱渲染与交互逻辑（支持拖拽平移、缩放、悬停完整标题提示与复位）及同一份 `SHIORI_ICON_URL` 图标资源。
 
 ---
 
@@ -175,8 +177,9 @@ DSH 面板（`client/index.js`）与 Antigravity 原生 MCP App 面板（`antigr
 
 配套的写入与恢复原语：
 
-- **编辑基准（`src/host/edit-baseline.mjs`）**：读取、注入或打开编辑时记录内容摘要与目标标识；缺失基准时拒绝盲目覆盖（`BASELINE_REQUIRED`）。
-- **两阶段日志与回执（`src/storage/tx-coordinator.mjs` + `src/service/tx-receipt.mjs`）**：`tx-coordinator` 在 `state.json` 维护单调 `seq` 与状态机（`idle` / `committing` / `recovering` / `recovery-incomplete`），回执落在 `.shiori-tx/receipts/`。同 `operationId` 同载荷安全重放，异载荷拒绝（`OPERATION_CONFLICT`）。
+- **编辑基准（`src/host/edit-baseline.mjs`）**：读取、注入、提交后回捕（`captureCommittedBaseline`）或打开编辑时记录内容摘要与目标标识；缺失基准时拒绝盲目覆盖（`BASELINE_REQUIRED`）。
+- **两阶段日志与回执（`src/storage/tx-coordinator.mjs` + `src/service/tx-receipt.mjs`）**：`tx-coordinator` 在 `state.json` 维护单调 `seq` 与状态机（`idle` / `committing` / `recovering` / `recovery-incomplete`），回执落在 `.shiori-tx/receipts/`。`service` 支持按可信宿主原始工具意图（`getToolIntent` 推导 `intentHash`）识别同 `operationId` 重试并安全重放（`replayed: true`），异载荷拒绝（`OPERATION_CONFLICT`）；未提交回执显式落 `generation: null` 以满足宿主 lossless JSON 输出校验（对齐 `src/plugin/tool-schemas.mjs`）。
+- **原子替换容错（`src/storage/fsutil.mjs`）**：`atomicReplace` 在 Windows 平台遇到并发只读句柄引起的瞬时 `EPERM`/`EBUSY`/`EACCES` 改名冲突时，仅对同一临时文件做有限次指数退避重试，绝不删除目标文件或重放业务写入。
 - **提交与刷新分离**：已提交但刷新装配失败时分开回报，避免把刷新异常伪装成写入失败，也避免重试重复落盘。
 - **撤销守卫（`src/host/undo-guard.mjs`）**：撤销记录存放在 `.shiori-undo/`，执行撤销前核对目标当前版本，防止抹掉他人后续改动。
 
@@ -228,6 +231,7 @@ flowchart LR
 | 检索总预算 | `DEFAULT_SEMANTIC_BUDGET_MS = 150` 毫秒（覆盖等待与通信）；超时或中断保留关键词结果，迟到向量直接丢弃且不补投 | `src/sparks/budget-recall.mjs` |
 | 四态投递账 | `matched` -> `handed_to_host` -> `confirmed` 或 `unknown`；仅首次 `confirm` 返回生效写入，重复回调幂等不重放，失败转 `unknown` 禁止盲目重试 | `src/sparks/delivery-ledger.mjs` |
 | 共享向量守护进程 | 监听 `127.0.0.1` 动态端口，按模型签名（模型、维度、精度、池化、归一化）复用单进程与单份模型；前台优先、后台队列有界（默认 `maxBackgroundQueue = 64`）；最后客户端断开后默认 **`idleGraceMs = 120_000`**（120 秒）自动回收 | `src/semantic/daemon/{protocol,scheduler,server,client}.mjs` |
+| 模型加载路径 | 启动子进程与加载模型时均用 `runnerConfig` 保留本地目录和镜像地址。这两个参数不参与模型签名，已有索引可复用。 | `src/semantic/daemon/protocol.mjs` |
 | 模型切换提示 | `compareModelConfigs` 比较签名差异，切换模型/维度/精度/池化/归一化时提示会产生额外实例与加载开销 | `src/semantic/daemon/protocol.mjs`、`src/semantic/index.mjs` |
 
 ---

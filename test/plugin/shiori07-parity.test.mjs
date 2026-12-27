@@ -41,12 +41,12 @@ const GOLDEN = {
   "assemblies": [
     {
       "key": "main",
-      "entryPersona": "GOLDEN-PERSONA-AMBER：你是琥珀。",
-      "entryCore": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
+      "entryPersona": "GOLDEN-PERSONA-AMBER：你是小满。",
+      "entryCore": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
       "result": {
         "host:context": "HOST-CTX",
-        "shiori:persona": "GOLDEN-PERSONA-AMBER：你是琥珀。",
-        "shiori:core": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要"
+        "shiori:persona": "GOLDEN-PERSONA-AMBER：你是小满。",
+        "shiori:core": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要"
       },
       "names": [
         "host:context",
@@ -68,12 +68,12 @@ const GOLDEN = {
     },
     {
       "key": "main",
-      "entryPersona": "GOLDEN-PERSONA-AMBER：你是琥珀。",
-      "entryCore": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
+      "entryPersona": "GOLDEN-PERSONA-AMBER：你是小满。",
+      "entryCore": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
       "result": {
         "host:context": "HOST-CTX",
-        "shiori:persona": "GOLDEN-PERSONA-AMBER：你是琥珀。",
-        "shiori:core": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要"
+        "shiori:persona": "GOLDEN-PERSONA-AMBER：你是小满。",
+        "shiori:core": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要"
       },
       "names": [
         "host:context",
@@ -149,12 +149,12 @@ const GOLDEN = {
     },
     {
       "key": "fork",
-      "entryPersona": "GOLDEN-PERSONA-AMBER：你是琥珀。",
-      "entryCore": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
+      "entryPersona": "GOLDEN-PERSONA-AMBER：你是小满。",
+      "entryCore": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
       "result": {
         "host:context": "HOST-CTX",
-        "shiori:persona": "GOLDEN-PERSONA-AMBER：你是琥珀。",
-        "shiori:core": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要"
+        "shiori:persona": "GOLDEN-PERSONA-AMBER：你是小满。",
+        "shiori:core": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要"
       },
       "names": [
         "host:context",
@@ -544,12 +544,12 @@ const GOLDEN = {
     "amber": {
       "scope": "amber",
       "l0": {
-        "text": "GOLDEN-PERSONA-AMBER：你是琥珀。",
+        "text": "GOLDEN-PERSONA-AMBER：你是小满。",
         "chars": 26
       },
       "l1": {
-        "text": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
-        "body": "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n",
+        "text": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n\n\n## 主题记忆索引 / Topic memory index\n- ta [amber] — 甲摘要\n- tb [amber] — 乙摘要\n- tc [amber] — 丙摘要",
+        "body": "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n",
         "chars": 123
       }
     },
@@ -643,7 +643,7 @@ const GOLDEN = {
     },
     "liteSoulRead": {
       "ok": true,
-      "value": "{\"exists\":true,\"persona\":\"amber\",\"content\":\"GOLDEN-PERSONA-AMBER：你是琥珀。\",\"revision\":\"d300a2465a7f040360f1e9e8992676fea477a4402c8e43a7f0ce3e8a4aec30b6\"}"
+      "value": "{\"exists\":true,\"persona\":\"amber\",\"content\":\"GOLDEN-PERSONA-AMBER：你是小满。\",\"revision\":\"be15a53853293ef5583c43e42cf7f2332973135b219db961cb65ca1198da3eae\"}"
     },
     "afterStop": {
       "ok": false,
@@ -654,9 +654,9 @@ const GOLDEN = {
 };
 
 const ALL_NAMES = GOLDEN.toolModes.full.names;
-const PERSONA_AMBER = "GOLDEN-PERSONA-AMBER：你是琥珀。";
+const PERSONA_AMBER = "GOLDEN-PERSONA-AMBER：你是小满。";
 const PERSONA_COBALT = "GOLDEN-PERSONA-COBALT：钴蓝人格卡。";
-const CORE_AMBER = "GOLDEN-AMBER-CORE：琥珀核心规则。\n- 回答简短。\n";
+const CORE_AMBER = "GOLDEN-AMBER-CORE：小满核心规则。\n- 回答简短。\n";
 const CORE_COBALT = "GOLDEN-COBALT-CORE：钴蓝核心规则。\n";
 const MSG = "我上次出差报账需要哪些票据？";
 const humanMessage = (id, text) => ({ id, role: "user", source: { kind: "user" }, content: [{ type: "text", text }] });

@@ -8,7 +8,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { fail, requireObject } from "../../core/errors.mjs";
 import {
-  checkTimeout, createFrameDecoder, encodeFrame, modelSignature, normalizeConfig, rpcError,
+  checkTimeout, createFrameDecoder, encodeFrame, modelSignature, runnerConfig, rpcError,
 } from "./protocol.mjs";
 
 const unavailable = () => rpcError("SEMANTIC_UNAVAILABLE");
@@ -191,7 +191,7 @@ export function createDaemonEmbeddingProvider(input) {
     config: raw, runtimeDir, runnerPath, timeoutMs = 30_000, startupMs = 10_000,
     idleGraceMs = 120_000, maxBackgroundQueue = 64, concurrency = 1, autoRestart = true,
   } = input;
-  const config = normalizeConfig(raw);
+  const config = runnerConfig(raw);
   if (![runtimeDir, runnerPath].every(p => typeof p === "string" && p.trim())
     || !Number.isSafeInteger(maxBackgroundQueue) || maxBackgroundQueue < 0
     || !Number.isSafeInteger(concurrency) || concurrency < 1 || typeof autoRestart !== "boolean") {

@@ -36,7 +36,7 @@ const DSH_HOME_TMP = await mkdtemp(path.join(tmpdir(), "shiori-sg2-reg-dsh-"));
 process.env.DSH_HOME = DSH_HOME_TMP;
 test.after(() => rm(DSH_HOME_TMP, { recursive: true, force: true }));
 
-const PERSONA_TEXT = "你是琥珀，顶层会话的常驻人设卡。";
+const PERSONA_TEXT = "你是小满，顶层会话的常驻人设卡。";
 const CORE_SNIPPET = "顶层核心规则：回答保持简短。";
 
 /**

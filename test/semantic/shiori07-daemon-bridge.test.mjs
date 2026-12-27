@@ -50,6 +50,7 @@ const FAKE_RUNNER = [
   'import { setTimeout as wait } from "node:timers/promises";',
   'const record = (line) => appendFileSync(new URL("./events.txt", import.meta.url), line + "\\n");',
   'export async function load(config) {',
+  '  if (config.cacheDir) record(JSON.stringify([config.cacheDir, config.mirror]));',
   '  record(`load ${process.pid} ${config.model} ${config.dtype} ${config.dims} ${config.pooling} ${config.normalize}`);',
   '  await wait(config.model === "fake/slow-load" ? 80 : 40);',
   '  return {',
@@ -133,6 +134,15 @@ async function makeFixture(t, options = {}) {
   });
   return { runtimeDir, runnerPath, baseLocal, baseDaemon, clients, children, events, eventsText, endpoints, livePids, open };
 }
+
+test("共享进程实际收到模型目录和镜像，两者不改变模型签名", async t => {
+  const fx = await makeFixture(t);
+  const local = { cacheDir: join(fx.runtimeDir, "模型 缓存"), mirror: "https://mirror.invalid/" };
+  const provider = fx.open({ local });
+  await provider.embed("桥接测试");
+  assert.deepEqual(JSON.parse((await fx.events())[0]), [local.cacheDir, local.mirror]);
+  assert.equal(provider.signature, modelSignature(fx.baseLocal));
+});
 
 // ── local-runner 直接单测（注入假运行时，零网络） ────────────────────────────
 

@@ -365,7 +365,7 @@ export function createMcpHandler({
   return { processMessage, handleMethod };
 }
 
-export async function createServerAdapterFromEnv(env = process.env) {
+export async function createServerAdapterFromEnv(env = process.env, editSession = {}) {
   const hookMod = await import(pathToFileURL(path.join(HERE, "hook.mjs")).href);
   const settings = hookMod.resolveRuntimeSettings(env);
   const resolveMod = (relPath) => hookMod.resolveHostModule(relPath, env, settings.cfg);
@@ -452,6 +452,7 @@ export async function createServerAdapterFromEnv(env = process.env) {
     await mkdir(path.join(dataRoot, ".shiori-ag-tx"), { recursive: true });
   }
   return createAntigravityAdapter({
+    editSession,
     bindingPolicy,
     reader,
     toolMode,
@@ -464,9 +465,9 @@ export async function createServerAdapterFromEnv(env = process.env) {
   });
 }
 
-async function createSafeAdapterForAppServer(env) {
+async function createSafeAdapterForAppServer(env, editSession) {
   try {
-    return await createServerAdapterFromEnv(env);
+    return await createServerAdapterFromEnv(env, editSession);
   } catch (error) {
     // 独立 MCP App 模式遇到 0.6 旧库或待升级目录时，降级为只读 adapter 保持服务可启动，
     // 让管理面板顺利弹出 0.6 复制升级向导，同时绝不开放受控写入。
@@ -475,7 +476,7 @@ async function createSafeAdapterForAppServer(env) {
         ...env,
         SHIORI_WRITE_MODE: "read-only",
         SHIORI_WRITE_ENABLED: "false",
-      });
+      }, editSession);
     }
     throw error;
   }
@@ -487,11 +488,12 @@ async function createSafeAdapterForAppServer(env) {
 export async function createStandaloneMcpRuntime({ env = process.env, panelHtmlPath = null } = {}) {
   const appBackendPath = path.join(HERE, "app-backend.mjs");
   const { createAppBackend } = await import(pathToFileURL(appBackendPath).href);
-  let liveAdapter = await createSafeAdapterForAppServer(env);
+  const editSession = {};
+  let liveAdapter = await createSafeAdapterForAppServer(env, editSession);
   const appBackend = createAppBackend({
     env,
     onReload: async (nextEnv) => {
-      liveAdapter = await createSafeAdapterForAppServer(nextEnv);
+      liveAdapter = await createSafeAdapterForAppServer(nextEnv, editSession);
     },
   });
   const handler = createMcpHandler({
@@ -523,8 +525,9 @@ export async function startMcpServer({
     ? appBackend !== null
     : (!appDisabled && existsSync(appBackendFile));
 
+  const editSession = {};
   let liveAdapter = adapter ?? (shouldAttachApp
-    ? await createSafeAdapterForAppServer(env)
+    ? await createSafeAdapterForAppServer(env, editSession)
     : await createServerAdapterFromEnv(env));
 
   let resolvedAppBackend = null;
@@ -535,7 +538,7 @@ export async function startMcpServer({
     resolvedAppBackend = createAppBackend({
       env,
       onReload: async (nextEnv) => {
-        liveAdapter = await createSafeAdapterForAppServer(nextEnv);
+        liveAdapter = await createSafeAdapterForAppServer(nextEnv, editSession);
       },
     });
   }

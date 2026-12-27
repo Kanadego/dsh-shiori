@@ -380,7 +380,7 @@ export function createBindingPolicy(cfg) {
     }, env);
     assert.match(hookStart.injectSteps[0].systemMessage.systemMessage, /Alpha Cross-Process/);
 
-    // 2) 首轮 PreInvocation(invocationNum=0, initialNumSteps=1) 不重复注入；下一轮(initialNumSteps=3)正常注入
+    // 2) 首轮 PreInvocation(invocationNum=0, initialNumSteps=1) 与未变更的后续正常轮均不重复注入；压缩时才重注完整基线
     const hookTurn1Step1 = runHookProcess(pluginDir, {
       hookEventName: "PreInvocation",
       conversationId: "xproc-s1",
@@ -399,7 +399,18 @@ export function createBindingPolicy(cfg) {
       invocationNum: 0,
       initialNumSteps: 3,
     }, env);
-    assert.match(hookTurn2.injectSteps[0].systemMessage.systemMessage, /Alpha Cross-Process/);
+    assert.deepEqual(hookTurn2, {});
+
+    const hookCompact = runHookProcess(pluginDir, {
+      hookEventName: "PreInvocation",
+      lifecycle: "compact",
+      conversationId: "xproc-s1",
+      rootConversationId: "xproc-s1",
+      workspacePaths: [projA],
+      invocationNum: 0,
+      initialNumSteps: 4,
+    }, env);
+    assert.match(hookCompact.injectSteps[0].systemMessage.systemMessage, /Alpha Cross-Process/);
 
     // 3) 独立 MCP 子进程跨进程复用已绑定可信 workspace，通过实时复查并读取全套私有资源
     const mcp = spawnMcpProcess(pluginDir, env);
@@ -671,13 +682,24 @@ export function createBindingPolicy(cfg) {
     }, envLib2Store2);
     assert.match(h2Store2.injectSteps[0].systemMessage.systemMessage, /CARD-SECOND-V2/);
 
-    const h2Store1Next = runHookProcess(pluginDir, {
+    const h2Store1Steady = runHookProcess(pluginDir, {
       hookEventName: "PreInvocation",
       conversationId: "s-shared",
       rootConversationId: "s-shared",
       workspacePaths: [projA],
       invocationNum: 0,
       initialNumSteps: 3,
+    }, envLib2);
+    assert.deepEqual(h2Store1Steady, {});
+
+    const h2Store1Next = runHookProcess(pluginDir, {
+      hookEventName: "PreInvocation",
+      lifecycle: "compact",
+      conversationId: "s-shared",
+      rootConversationId: "s-shared",
+      workspacePaths: [projA],
+      invocationNum: 0,
+      initialNumSteps: 4,
     }, envLib2);
     assert.match(h2Store1Next.injectSteps[0].systemMessage.systemMessage, /CARD-SECOND-LIB/);
   } finally {

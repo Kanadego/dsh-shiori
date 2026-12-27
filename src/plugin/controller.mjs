@@ -57,6 +57,7 @@ import { buildIndexProjection } from "../core/index-projection.mjs";
 import { createTopicActivityLedger } from "../storage/topic-activity.mjs";
 // 0.5 批次 4 · B 线：热度参数热读（liveRefs.temperature → normalize；失败回落冻结快照）。
 import { normalizeTemperatureParams, validateTemperatureParams } from "../forgetting/params.mjs";
+import { publishCoreBudget } from "../storage/core-budget.mjs";
 import { createSeatGuard } from "../host/seat.mjs";
 import { createVersionGuard } from "../storage/version-guard.mjs";
 import { createSparkTools } from "../sparks/tools.mjs";
@@ -4675,9 +4676,18 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       };
     })();
 
-    ctrl.startingPromise = run;
+    const startup = run.then(async result => {
+      const coordinator = ctrl.seatGuard?.coordinator;
+      if (result?.degraded !== true && settings.mode === "active" && settings.writeMode === "transaction"
+          && coordinator?.status().writable === true) {
+        checkNotStopped("core-budget");
+        await publishCoreBudget(settings.dataRoot, settings.budgets.core, coordinator);
+      }
+      return result;
+    });
+    ctrl.startingPromise = startup;
     try {
-      const result = await run;
+      const result = await startup;
       if (ctrl.stopRequested) {
         // B4：start 期间收到 stop——本 promise 已注册完整，但不宣布 started；
         // 清理交给 stop()（其正在 await 本 promise）。这里直接以失败收场。
@@ -4699,7 +4709,7 @@ export async function createShioriPluginController(ctx, rawSettings, dependencie
       throw error;
     } finally {
       ctrl.starting = false;
-      if (ctrl.startingPromise === run) ctrl.startingPromise = null;
+      if (ctrl.startingPromise === startup) ctrl.startingPromise = null;
     }
   }
 

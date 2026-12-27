@@ -2,7 +2,7 @@
 
 > DeepSeek Harness（DSH）与 Antigravity 同机按授权共享长期记忆的记忆插件：把记忆从对话流里搬出来，按「常驻核心 / 闪回卡片 / 按需长文」分层存放，满了下沉、旧了归档。
 
-[![host](https://img.shields.io/badge/DSH-0.2.1--rc.2%20%E2%80%93%200.3.x-blue)](https://github.com/deepseek-ai/deepseek-harness)
+[![host](https://img.shields.io/badge/DSH-0.2.1--rc.2%20%E2%80%93%200.4.x-blue)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-shiori)](https://www.npmjs.com/package/dsh-shiori)
 [![downloads](https://img.shields.io/npm/dm/dsh-shiori)](https://www.npmjs.com/package/dsh-shiori)
 [![license](https://img.shields.io/badge/license-CC%20BY--NC--SA%204.0-green)](LICENSE)
@@ -38,8 +38,8 @@ dsh --profile web --dump-config
 两个根目录也可以省略，默认分别落到 `<DSH_HOME>/shiori-data` 与 `<DSH_HOME>/shiori-state`（`DSH_HOME` 未设置时为 `~/.dsh`），且必须是两个互不嵌套的绝对路径。
 
 支持两种上手方式：
-- **DSH 接入或双端共享**：按上述步骤在 DSH 启用后，将仓库中的 `antigravity/` 原生插件接入 Antigravity，即可在两边共享已勾选授权的人设与记忆。
-- **仅用 Antigravity 独立运行**：无需安装或启动 DSH，直接接入 `antigravity/` 原生插件，从 Antigravity 左侧栏或侧边栏打开「Shiori 记忆」原生面板，按初始化引导一键建库或复制升级旧库即可完整使用。
+- **DSH 接入或双端共享**：按上述步骤在 DSH 启用后，将仓库中的 `antigravity/` 原生插件接入 Antigravity；首次打开「Shiori 记忆」面板时选择「接入已有库」，向导会自动发现本机 DSH 记忆库，确认并勾选共享人设卡即可双端互通。
+- **仅用 Antigravity 独立运行**：无需安装或启动 DSH，直接接入 `antigravity/` 原生插件，从 Antigravity 左侧栏或侧边栏打开「Shiori 记忆」原生面板，选择「新建独立库」一键建库或按引导复制升级旧库即可完整使用。
 
 完整操作步骤见 [使用指南](docs/USAGE-GUIDE.md)。
 
@@ -77,8 +77,8 @@ dsh --profile web --dump-config
 <details open>
 <summary><b>v0.7.0</b></summary>
 
-- **双宿主按授权共享与 Antigravity 独立可用**：新增 Antigravity 原生插件（钩子、stdio MCP 与「Shiori 记忆」原生 MCP App 管理面板），既可与 DSH 同机按授权共享同一记忆库，也可不装 DSH 独立完成初始化、管理与双向受控写入；支持多根工作区一致授权核验、首次勾选共享人设卡、按工作区与宿主分别设置默认人设与实时撤权。Antigravity 已有对话禁止中途换卡。
-- **管理面板与主题隔离**：DSH 管理面板（wire 28）与 Antigravity 原生 MCP App 面板均支持全量记忆、冲突、共享与设置管理，同时把授权/裁决等管理通道与模型工具严格隔离；新增双端亮暗色四组合主题隔离、三栏冲突对照与原地编辑合并、闪回图谱跨簇连线与撤销，以及大白话召回诊断。
+- **双宿主按授权共享与 Antigravity 独立可用**：新增 Antigravity 原生插件（钩子、stdio MCP 与「Shiori 记忆」原生 MCP App 管理面板），既可与 DSH 同机按授权共享同一记忆库（首次启动支持自动发现本机 DSH 记忆库一键接入，并共享核心记忆预算），也可不装 DSH 独立完成初始化、管理与双向受控写入；支持多根工作区一致授权核验、首次勾选共享人设卡、按工作区与宿主分别设置默认人设与实时撤权。Antigravity 已有对话禁止中途换卡，且采用首注 + 正常轮次稳态零重注 / 增量注入 + 压缩后按锁存人设重注机制，避免重复注入人设与核心记忆。
+- **管理面板、DSH 0.4 兼容与主题隔离**：兼容范围扩展至 DSH `0.2.1-rc.2` – `0.4.x`；DSH 管理面板（wire 28）与 Antigravity 原生 MCP App 面板均支持全量记忆、冲突、共享与设置管理，同时把授权/裁决等管理通道与模型工具严格隔离；新增双端亮暗色四组合主题隔离、三栏冲突对照与原地编辑合并、支持平移/缩放/复位/跨簇连线与撤销的同源闪回图谱，以及大白话召回诊断。
 - **短事务并发与崩溃恢复**：默认写入协调切为短事务模式（保留旧版座位模式回退），支持多端并发写不同目标、崩溃后恢复核验、独立于状态目录的物理库锁与版本守卫。
 - **冲突合并与后台任期租约**：专题与核心支持安全三方合并与五种人工裁决；人设卡出现不同并发修改时同事务冻结该卡。多实例按存储来源隔离，后台整理任务通过递增任期租约防止重复生效。
 - **闪回检索与共享向量进程**：未配置时默认语义阈值调整为 0.60（保留用户显式值），长消息裁剪为至多 192 个码点并排除引用、代码围栏与日志块；新增 150ms 总预算与关键词兜底、四态投递账及多端共享本地向量进程（空闲 120 秒回收）。

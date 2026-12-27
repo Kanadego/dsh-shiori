@@ -387,8 +387,8 @@ function s1StatusDto(configurationState, extra = {}) {
       ownerId: "local",
       generation: 1,
       started: true,
-      dataRoot: String.raw`C:\Users\tester\.dsh\shiori-data`,
-      stateRoot: String.raw`C:\Users\tester\.dsh\shiori-state`,
+      dataRoot: String.raw`C:\fixture\tester\.dsh\shiori-data`,
+      stateRoot: String.raw`C:\fixture\tester\.dsh\shiori-state`,
       // rootsSource 是对象 {dataRoot, stateRoot}（服务端校验在 src/plugin/scope.mjs）。
       // 曾经用字符串冒充，恰好把 client 端 String(obj) → [object Object] 的
       // P0#1 回显 bug 掩住了——桩必须是真实对象形态。
@@ -449,8 +449,8 @@ test("S1 needs-persona：「完成配置并启用」一次写 mode/allowActive/d
   const card = enableCardOf(tree);
   assert.ok(card, "needs-persona 渲染初始化卡");
   const text = collectText(tree);
-  assert.ok(text.includes(String.raw`C:\Users\tester\.dsh\shiori-data`), "dataRoot 回显确认");
-  assert.ok(text.includes(String.raw`C:\Users\tester\.dsh\shiori-state`), "stateRoot 回显确认");
+  assert.ok(text.includes(String.raw`C:\fixture\tester\.dsh\shiori-data`), "dataRoot 回显确认");
+  assert.ok(text.includes(String.raw`C:\fixture\tester\.dsh\shiori-state`), "stateRoot 回显确认");
   // rootsSource 回显（0.4 审查 P0#1）：桩是对象形态，渲染必须按字段拼出两个值，
   // 不得出现 [object Object]（String(对象) 的退化产物）。
   assert.ok(!text.includes("[object Object]"), "rootsSource 回显不得出现 [object Object]");
@@ -1385,7 +1385,7 @@ function destroyCardOf(tree) {
 
 test("S6 危险按钮：dataRoot 已知时渲染「卸载并清除数据」卡，文案写清只删 dataRoot", async () => {
   const calls = [];
-  const dto = s1StatusDto("configured", { dataRoot: String.raw`C:\Users\tester\.dsh\shiori-data`, stateRoot: String.raw`C:\Users\tester\.dsh\shiori-state` });
+  const dto = s1StatusDto("configured", { dataRoot: String.raw`C:\fixture\tester\.dsh\shiori-data`, stateRoot: String.raw`C:\fixture\tester\.dsh\shiori-state` });
   const { render } = await mountS1Status(dto, null, calls, undefined, "danger");
   const tree = render();
   const card = destroyCardOf(tree);
@@ -1399,8 +1399,8 @@ test("S6 危险按钮：dataRoot 已知时渲染「卸载并清除数据」卡�
 
 test("S6 二次确认：输入与 dataRoot 原文不一致 → 不发 RPC（按钮禁用 + 处理函数硬闸）", async () => {
   const calls = [];
-  const dataRoot = String.raw`C:\Users\tester\.dsh\shiori-data`;
-  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\Users\tester\.dsh\shiori-state` });
+  const dataRoot = String.raw`C:\fixture\tester\.dsh\shiori-data`;
+  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\fixture\tester\.dsh\shiori-state` });
   const { render } = await mountS1Status(dto, null, calls, undefined, "danger");
   let tree = render();
   findButton(tree, "卸载并清除数据").props.onClick();
@@ -1432,8 +1432,8 @@ test("S6 二次确认：输入与 dataRoot 原文不一致 → 不发 RPC（按�
 // 中间字符不同仍禁用；确认 RPC 仍回传服务端原文。
 test("S2-6 二次确认：输入完整 dataRoot（前后带空白）→ 按钮启用并发 destroyData；错误输入仍禁用", async () => {
   const calls = [];
-  const dataRoot = String.raw`C:\Users\tester\.dsh\shiori-data`;
-  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\Users\tester\.dsh\shiori-state` });
+  const dataRoot = String.raw`C:\fixture\tester\.dsh\shiori-data`;
+  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\fixture\tester\.dsh\shiori-state` });
   const { render } = await mountS1Status(dto, null, calls, undefined, "danger");
   let tree = render();
   findButton(tree, "卸载并清除数据").props.onClick();
@@ -1469,8 +1469,8 @@ test("S2-6 二次确认：输入完整 dataRoot（前后带空白）→ 按钮�
 
 test("S6 二次确认：输入 dataRoot 原文 → 发 destroyData（confirm=原文）、成功后刷新状态并提示", async () => {
   const calls = [];
-  const dataRoot = String.raw`C:\Users\tester\.dsh\shiori-data`;
-  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\Users\tester\.dsh\shiori-state` });
+  const dataRoot = String.raw`C:\fixture\tester\.dsh\shiori-data`;
+  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\fixture\tester\.dsh\shiori-state` });
   const { render, dsh } = await mountS1Status(dto, null, calls, undefined, "danger");
   let tree = render();
   findButton(tree, "卸载并清除数据").props.onClick();
@@ -1492,8 +1492,8 @@ test("S6 二次确认：输入 dataRoot 原文 → 发 destroyData（confirm=原
 
 test("S6 失败显示错误码：destroyData 被拒时错误码如实可见", async () => {
   const calls = [];
-  const dataRoot = String.raw`C:\Users\tester\.dsh\shiori-data`;
-  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\Users\tester\.dsh\shiori-state` });
+  const dataRoot = String.raw`C:\fixture\tester\.dsh\shiori-data`;
+  const dto = s1StatusDto("configured", { dataRoot, stateRoot: String.raw`C:\fixture\tester\.dsh\shiori-state` });
   const failingDto = { ...dto };
   const { render } = await mountS1Status(dto, null, calls, (n) => {
     if (n === 1) throw Object.assign(new Error("destroyData requires active mode"), { code: "UNSUPPORTED" });

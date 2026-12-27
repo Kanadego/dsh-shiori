@@ -23,7 +23,7 @@ const DSH_HOME_TMP = await mkdtemp(path.join(tmpdir(), "shiori-subagent-gate-dsh
 process.env.DSH_HOME = DSH_HOME_TMP;
 test.after(() => rm(DSH_HOME_TMP, { recursive: true, force: true }));
 
-const PERSONA_TEXT = "你是琥珀，一位温和的记录助手。";
+const PERSONA_TEXT = "你是小满，一位温和的记录助手。";
 
 /** 可编程合成 bindings：保留 section def 全量（供直接调用 text provider）。 */
 function fakeBindingsFactory() {

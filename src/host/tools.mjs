@@ -154,6 +154,7 @@ function writeReceipt(mutateResult, scopeFallback) {
   // 0.7-03 事务回执字段只在受保护服务返回时透出；legacy 路径形状保持不变。
   if (mutateResult.status !== undefined) receipt.status = mutateResult.status;
   if (mutateResult.committed !== undefined) receipt.committed = mutateResult.committed;
+  if (mutateResult.replayed === true) receipt.replayed = true;
   if (mutateResult.error !== undefined) receipt.error = mutateResult.error;
   if (mutateResult.refresh !== undefined) receipt.refresh = mutateResult.refresh;
   if (mutateResult.baseline !== undefined) receipt.baseline = mutateResult.baseline;

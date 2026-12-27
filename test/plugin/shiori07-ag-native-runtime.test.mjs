@@ -31,7 +31,7 @@ async function seedV07Library(base) {
     schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
     state: "ready", origin: "fresh", createdAt: "2026-12-25T00:00:00.000Z", updatedAt: "2026-12-25T00:00:00.000Z",
   }, null, 2)}\n`, "utf8");
-  await writeFile(path.join(dataRoot, "persona", "amber.md"), "# 琥珀\n\n暗号：AG-NATIVE-TEST\n", "utf8");
+  await writeFile(path.join(dataRoot, "persona", "amber.md"), "# 小满\n\n暗号：AG-NATIVE-TEST\n", "utf8");
   await writeFile(path.join(dataRoot, "scopes", "amber", "core.md"), "# Core\n- 初始核心\n", "utf8");
   return dataRoot;
 }
@@ -160,7 +160,7 @@ test("0.7 四轮复审回归（F6a/F6b）：只读 hook.mjs Compact/Resume 回�
     schema: "shiori-library", productVersion: "0.7", formatVersion: 2,
     state: "ready", origin: "fresh", createdAt: "2026-12-26T00:00:00.000Z", updatedAt: "2026-12-26T00:00:00.000Z",
   }, null, 2)}\n`, "utf8");
-  await writeFile(path.join(suggestedRoot, "persona", "amber.md"), "# 琥珀\n\nF6-COMPACT-OK\n", "utf8");
+  await writeFile(path.join(suggestedRoot, "persona", "amber.md"), "# 小满\n\nF6-COMPACT-OK\n", "utf8");
   await writeFile(path.join(suggestedRoot, "scopes", "amber", "core.md"), "# Core\n- F6 核心\n", "utf8");
 
   const libraryId = await computeLibraryId(suggestedRoot);
@@ -206,7 +206,21 @@ test("0.7 四轮复审回归（F6a/F6b）：只读 hook.mjs Compact/Resume 回�
     rootConversationId: "conv-f6-1",
     turnId: "turn-resume-2",
   });
-  assert.equal(resume.decision, "injected");
+  assert.equal(resume.decision, "dedup-unchanged", "Resume 缺 workspacePaths 仍回填绑定并通过鉴权，内容未变不重复注入");
+  assert.deepEqual(resume.hookResult, {});
+
+  await writeFile(path.join(suggestedRoot, "scopes", "amber", "core.md"), "# Core\n- F6 核心\n- F6-RESUME-CORE-DELTA\n", "utf8");
+  const hook4 = await createHookRuntimeFromEnv(freshEnv);
+  const resumeDelta = await hook4.handleHook({
+    hookEventName: "Resume",
+    conversationId: "conv-f6-1",
+    rootConversationId: "conv-f6-1",
+    turnId: "turn-resume-3",
+  });
+  assert.equal(resumeDelta.decision, "injected", "Resume 回填工作区后在 Core 变更时仅增量注入 Core");
+  const resumeMsg = resumeDelta.hookResult.injectSteps[0].systemMessage.systemMessage;
+  assert.match(resumeMsg, /F6-RESUME-CORE-DELTA/);
+  assert.doesNotMatch(resumeMsg, /F6-COMPACT-OK/);
 });
 
 test("0.7 五轮复审回归（G2 原生 Hook 实测）：DSH 撤销 AG 后旧 AG 面板关闭 DSH 不复活 AG，反向亦然", async (t) => {

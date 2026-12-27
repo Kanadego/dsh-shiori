@@ -13,6 +13,7 @@ import { promises as fsp } from "node:fs";
 import path from "node:path";
 
 import {
+  sparkBudgetSettings,
   readAntigravityConfig,
   resolveConfigPath,
   resolveHostModule,
@@ -805,7 +806,37 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     };
   }
 
+  // Only inspect known Shiori locations. Never search unrelated directories or open a
+  // candidate for writing. Selecting one is a separate, explicit saveSettings action.
+  async function discoverLibraries() {
+    const home = runtimeEnv.USERPROFILE || runtimeEnv.HOME;
+    const dir = runtimeEnv.DSH_HOME || (home && path.join(home, ".dsh"));
+    if (!dir || !path.isAbsolute(dir)) return [];
+    const { inspectLibrary } = await loadMod("src/storage/version-guard.mjs");
+    const names = new Set(["shiori-data-v07", "shiori-data"]);
+    try {
+      const entries = await fsp.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (names.size >= 16) break;
+        if (entry.isDirectory() && /^shiori-data[-_.]/i.test(entry.name)) names.add(entry.name);
+      }
+    } catch { return []; }
+    const found = [];
+    for (const name of names) {
+      try {
+        const root = path.join(dir, name);
+        if (!(await fsp.lstat(root)).isDirectory()) continue;
+        const meta = await inspectLibrary(root);
+        if (meta.kind === "v07" || meta.kind === "legacy-0.6") {
+          found.push({ dataRoot: meta.root, kind: meta.kind });
+        }
+      } catch { /* Unreadable candidates are not offered. */ }
+    }
+    return found.sort((a, b) => Number(b.kind === "v07") - Number(a.kind === "v07"));
+  }
+
   function buildEmptySnapshot({
+    libraryCandidates = [],
     needsInit,
     upgradeRequired,
     libraryKind,
@@ -825,6 +856,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     return {
       ok: true,
       host: "antigravity",
+      libraryCandidates,
       needsInit,
       upgradeRequired,
       libraryKind,
@@ -888,11 +920,18 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
   // ------------------------------------------------------------------
   // Action 1: getSnapshot
   // ------------------------------------------------------------------
+  async function libraryBudget(root) {
+    const { readCoreBudget } = await loadMod("src/storage/core-budget.mjs");
+    return readCoreBudget(root);
+  }
+
   async function getSnapshot(payload = {}) {
     const { DEFAULT_CONFIG } = await loadMod("src/core/config.mjs");
     const { inspectLibrary } = await loadMod("src/storage/version-guard.mjs");
-    const coreHardCap = DEFAULT_CONFIG.core.hardCapChars;
-    const coreSoftAt = Math.floor(coreHardCap * DEFAULT_CONFIG.core.softRatio);
+    const emptyBudget = {
+      coreCap: DEFAULT_CONFIG.core.hardCapChars,
+      coreSoftAt: Math.floor(DEFAULT_CONFIG.core.hardCapChars * DEFAULT_CONFIG.core.softRatio),
+    };
 
     const { dataRoot, suggestedDataRoot, settings } = await resolveActiveDataRoot();
     const personaCap = resolveEffectivePersonaCap(settings, DEFAULT_CONFIG.persona.maxChars);
@@ -911,6 +950,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         suggestedKind = "root-missing";
       }
       return buildEmptySnapshot({
+        libraryCandidates: await discoverLibraries(),
         needsInit: true,
         upgradeRequired: false,
         libraryKind: suggestedKind === "empty" ? "empty" : "root-missing",
@@ -920,8 +960,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         settings,
         cfg,
         defaultPersona: fallbackPersona,
-        coreCap: coreHardCap,
-        coreSoftAt,
+        ...emptyBudget,
         personaCap,
       });
     }
@@ -945,6 +984,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         }
       }
       return buildEmptySnapshot({
+        libraryCandidates: !upgradeRequired ? await discoverLibraries() : [],
         needsInit: libraryKind === "empty" || libraryKind === "root-missing",
         upgradeRequired,
         libraryKind,
@@ -955,8 +995,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         cfg,
         defaultPersona: fallbackPersona,
         legacyPersonas,
-        coreCap: coreHardCap,
-        coreSoftAt,
+        ...emptyBudget,
         personaCap,
       });
     }
@@ -982,15 +1021,18 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     if (scopeId !== null) {
       try {
         validateScopeId(scopeId);
+        if (personaIds.length > 0 && !personaIds.includes(scopeId)) {
+          scopeId = null;
+        }
       } catch {
         scopeId = null;
       }
     }
     if (scopeId === null) {
-      scopeId = sharing.globalDefault
-        ?? settings.defaultPersona
-        ?? personaIds[0]
-        ?? "amber";
+      const candidateDefault = sharing.globalDefault ?? settings.defaultPersona ?? null;
+      scopeId = (candidateDefault && (personaIds.length === 0 || personaIds.includes(candidateDefault)))
+        ? candidateDefault
+        : (personaIds[0] ?? "amber");
     }
 
     const { conflicts, frozenByPersona } = await readConflictsReadOnly(dataRoot, scopeId, personaIds, reader);
@@ -1023,6 +1065,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       }
     }
 
+    const { core: budget, shared } = await libraryBudget(dataRoot);
     const coreView = await reader.readCoreView(scopeId);
     const coreBody = coreView.body ?? "";
     const coreRendered = coreView.text ?? "";
@@ -1053,6 +1096,17 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       dataErrors.push(sparksResult.error);
     }
     const sparksFull = sparksResult.cards;
+    if (sparksFull.length) {
+      // Use DSH's entity normalization, aliases and per-card overrides for the same library.
+      const { projectGraph } = await loadMod("src/sparks/graph.mjs");
+      const { loadAliasTable, loadClusterOverrides } = await loadMod("src/sparks/aliases.mjs");
+      const [alias, custom] = await Promise.all([loadAliasTable(dataRoot), loadClusterOverrides(dataRoot, scopeId)]);
+      const graph = projectGraph({ scopeId, records: sparksFull.map(card => ({ ...card, scopeId })), aliases: alias.table });
+      const clusterById = new Map(graph.nodes.map(n => [n.id, custom.overrides?.get(n.id) || n.entities[0] || "__unclustered__"]));
+      for (const card of sparksFull) {
+        if (clusterById.has(card.id)) card.cluster = clusterById.get(card.id);
+      }
+    }
     const activeSparks = sparksFull.filter((c) => c.state === "active");
     const sparks = sparksFull.map(({ useCount: _u, createdAt: _c, lastHitAt: _l, ...card }) => card);
 
@@ -1073,6 +1127,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       dataRoot,
       suggestedDataRoot,
       configPath,
+      ...(payload.discover === true ? { libraryCandidates: await discoverLibraries() } : {}),
       libraryId,
       scopeId,
       legacyPersonas: [],
@@ -1081,11 +1136,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         writeMode,
         toolMode: TOOL_MODES.has(settings.toolMode) ? settings.toolMode : "standard",
         l2Enabled: settings.l2Enabled === true,
+        sparkBudgets: sparkBudgetSettings(cfg),
         defaultPersona,
         minSimilarity: typeof cfg?.minSimilarity === "number" ? cfg.minSimilarity : 0.60,
       },
       features: {
-        sparks: true,
+        sparks: settings.l2Enabled === true,
         curation: true,
         forgetting: cfg?.forgetting === true,
         semantic: semanticOn,
@@ -1095,9 +1151,11 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       occupancy: {
         personaChars: activePersona?.chars ?? 0,
         personaCap,
-        coreChars: coreBody.length,
-        coreSoftAt,
-        coreHardCap,
+        coreChars: coreRendered.length,
+        coreSoftAt: Math.floor(budget.hardCapChars * budget.softRatio),
+        coreHardAt: Math.floor(budget.hardCapChars * budget.hardRatio),
+        coreHardCap: budget.hardCapChars,
+        sharedCoreBudget: shared,
       },
       personas,
       core: {
@@ -1660,7 +1718,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     validateScopeId(scopeId);
 
     const revision = await runShortTx(dataRoot, async (realRoot) => {
-      const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, now });
+      const { core } = await libraryBudget(realRoot);
+      const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, config: { core }, now });
       const expectedRevision = resolveStrictExpectedRevision(payload.expectedRevision, {
         allowServiceToken: true,
         extractRawHex: false,
@@ -1687,7 +1746,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     return createFileStore({
       root: realRoot,
       activeScopeId: scopeId,
-      config: validateConfig({}),
+      config: validateConfig({ core: (await libraryBudget(realRoot)).core }),
       renderL1,
       policy: evaluateMutation,
     });
@@ -2197,6 +2256,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       const conflictStore = await createPanelConflictStore(realRoot);
       const access = adminAccess();
       const detail = await conflictStore.readCandidateDetail({ scopeId, candidateId, access });
+      const core = detail.kind === "core" ? (await libraryBudget(realRoot)).core : null;
 
       const personaMaxChars = resolveEffectivePersonaCap(currentRuntimeSettings(), DEFAULT_CONFIG.persona.maxChars);
 
@@ -2209,7 +2269,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           && (expectedComp === null || expectedComp === reviewedComp);
         const replayMaxChars = detail.kind === "persona"
           ? personaMaxChars
-          : (detail.kind === "core" ? DEFAULT_CONFIG.core.hardCapChars : null);
+          : (detail.kind === "core" ? core.hardCapChars : null);
         return conflictStore.resolveCandidate({
           scopeId,
           candidateId,
@@ -2249,7 +2309,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           personaAdapter,
         };
       } else if (detail.kind === "core") {
-        const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, now });
+        const service = await createShioriService({ root: realRoot, activeScopeId: scopeId, config: { core }, now });
         const cur = await service.readCore();
         const rawRev = extractComparableRevision(cur.revision ?? null);
         live = {
@@ -2257,7 +2317,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
           body: cur.text ?? "",
           revision: cur.revision ?? null,
           comparableRevision: rawRev,
-          maxChars: DEFAULT_CONFIG.core.hardCapChars,
+          maxChars: core.hardCapChars,
           service,
         };
       } else if (detail.kind === "topic") {
@@ -2593,6 +2653,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         const workspacePath = nonEmptyString(payload.workspacePath);
         if (!workspacePath) throw makeAppError("INVALID_INPUT", "缺少工作区路径 workspacePath。");
         const personaId = payload.personaId === null ? null : nonEmptyString(payload.personaId);
+        if (personaId !== null) {
+          const existingPersonas = await listPersonaIdsReadOnly(dataRoot);
+          if (existingPersonas.length > 0 && !existingPersonas.includes(personaId)) {
+            throw makeAppError("NOT_FOUND", `人设卡「${personaId}」在当前记忆库中不存在，请刷新页面后重新选择。`, { personaId });
+          }
+        }
         await store.setWorkspaceDefault({ host, workspacePath, personaId, actorId });
       } else if (action === "remove-workspace-default") {
         const host = VALID_HOSTS.includes(payload.host) ? payload.host : "antigravity";
@@ -2602,6 +2668,12 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       } else if (action === "set-global-default") {
         const host = VALID_HOSTS.includes(payload.host) ? payload.host : "antigravity";
         const personaId = payload.personaId === null || payload.personaId === "" ? null : nonEmptyString(payload.personaId);
+        if (personaId !== null) {
+          const existingPersonas = await listPersonaIdsReadOnly(dataRoot);
+          if (existingPersonas.length > 0 && !existingPersonas.includes(personaId)) {
+            throw makeAppError("NOT_FOUND", `人设卡「${personaId}」在当前记忆库中不存在，请刷新页面后重新选择。`, { personaId });
+          }
+        }
         await store.setGlobalDefault({ host, personaId, actorId });
         if (host === "antigravity") {
           syncedDefaultPersona = personaId;
@@ -2639,6 +2711,8 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         throw makeAppError("INVALID_INPUT", "writeMode 仅支持 controlled 或 read-only。");
       }
       patch.writeMode = payload.writeMode;
+      // Older configs may carry the boolean alias, which otherwise overrides read-only.
+      if (payload.writeMode === "read-only") patch.writeEnabled = false;
       changedKeys.push("writeMode");
     }
 
@@ -2679,6 +2753,16 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
       patch.minSimilarity = payload.minSimilarity;
     }
 
+    if (payload.sparkBudgets !== undefined) {
+      const input = payload.sparkBudgets;
+      if (!isPlainRecord(input)) throw makeAppError("INVALID_INPUT", "请检查闪回预算。");
+      const budgets = sparkBudgetSettings(payload);
+      if (Object.keys(budgets).some(key => budgets[key] !== input[key])) {
+        throw makeAppError("INVALID_INPUT", "闪回预算超出范围，请检查卡片数量和字数。");
+      }
+      patch.sparkBudgets = budgets;
+      changedKeys.push("sparkBudgets");
+    }
     if (payload.personaMaxChars !== undefined) {
       if (payload.personaMaxChars === null) {
         patch.personaMaxChars = null;
@@ -2748,7 +2832,9 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
         );
       }
     }
-
+    if (payload.connectExisting === true && !["v07", "legacy-0.6"].includes(inspectedTarget?.kind)) {
+      throw makeAppError("INVALID_INPUT", "这里没有找到可用的 Shiori 记忆库。请核对目录，或选择新建独立库。");
+    }
     // R4 保护：
     // 1) 切换记忆库目录（rootChanged）时，绝不把旧库表单里的 defaultPersona 写入目标库，
     //    改为只读读取目标库自身的 antigravity globalDefault 供本端配置与面板展示；
@@ -2846,7 +2932,7 @@ export function createAppBackend({ env = process.env, onReload = null, now = () 
     const saved = await writeConfigFile(patch);
     await triggerReload(changedKeys);
 
-    return { ok: true, snapshot: await getSnapshot({ scopeId: saved.defaultPersona ?? undefined }) };
+    return { ok: true, snapshot: await getSnapshot({ scopeId: nonEmptyString(payload.scopeId) ?? saved.defaultPersona ?? undefined }) };
   }
 
   // ------------------------------------------------------------------

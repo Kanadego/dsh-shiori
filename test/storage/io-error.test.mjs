@@ -59,6 +59,27 @@ describe('A4 fsutil IO 错误包装', () => {
     );
   });
 
+  it('Windows 原子替换遇短暂占用可恢复，持续占用时保留旧内容并清理临时文件', { skip: process.platform !== 'win32' }, async t => {
+    const { dir } = await blockedPath(t);
+    const file = path.join(dir, 'budget.json');
+    await fsp.writeFile(file, 'old');
+    const rename = fsp.rename;
+    let attempts = 0;
+    const denied = Object.assign(new Error('busy'), { code: 'EPERM' });
+    t.mock.method(fsp, 'rename', async (src, dst) => {
+      if (dst === file && ++attempts !== 2) throw denied;
+      return rename(src, dst);
+    });
+    await atomicReplace(file, 'updated');
+    assert.equal(attempts, 2);
+    assert.equal(await fsp.readFile(file, 'utf8'), 'updated');
+    await assert.rejects(atomicReplace(file, 'discard'), err =>
+      err instanceof StorageError && err.code === 'IO_ERROR' && err.cause === denied);
+    assert.equal(attempts, 7);
+    assert.equal(await fsp.readFile(file, 'utf8'), 'updated');
+    assert.deepEqual((await fsp.readdir(dir)).sort(), ['blocker', 'budget.json']);
+  });
+
   it('atomicReplace rename 失败 → StorageError/IO_ERROR', async (t) => {
     const { blocked } = await blockedPath(t);
     await assert.rejects(

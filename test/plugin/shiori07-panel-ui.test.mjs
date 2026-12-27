@@ -77,8 +77,8 @@ function fixture() {
     personas: [
       { id: "global", name: "通用助手", initial: "通", sharedToAg: false, frozen: false, body: "全局助手正文", coreBody: "全局助手核心", revision: "rev-g", coreRevision: "rev-gc", grants: [] },
       {
-        id: "amber", name: "琥珀", initial: "琥", sharedToAg: true, frozen: false, revision: "rev-amber", coreRevision: "rev-amberc",
-        body: "琥珀的完整人设正文（当前保存的正文）", coreBody: "琥珀的核心内容：诚实、直接、记得验收。",
+        id: "amber", name: "小满", initial: "小", sharedToAg: true, frozen: false, revision: "rev-amber", coreRevision: "rev-amberc",
+        body: "小满的完整人设正文（当前保存的正文）", coreBody: "小满的核心内容：诚实、直接、记得验收。",
         grants: [
           { host: "DSH 端", workspace: "D:/AI", status: "active" },
           { host: "Antigravity 端", workspace: "D:/AI", status: "active" },
@@ -103,7 +103,7 @@ function fixture() {
     ],
     conflicts: [
       {
-        id: "cf1", kind: "persona", targetId: "amber", targetLabel: "琥珀 人设卡", status: "pending", frozen: true,
+        id: "cf1", kind: "persona", targetId: "amber", targetLabel: "小满 人设卡", status: "pending", frozen: true,
         sourceA: "DSH 端", sourceB: "Antigravity 端", summary: "两端同时修改了人设语气",
         current: "目前保存的内容ABC", proposed: "另一端发来的修改XYZ", rejectBothResult: "两边都不要，只还原冲突句。",
         manualDraft: "", highlightCurrent: "ABC", highlightUnrelated: "目前", highlightProposed: "XYZ", resolutionLabel: "",
@@ -128,7 +128,7 @@ function fixture() {
       { id: "sg3", kind: "merge", category: "duplicate", targetGroupId: "", targetGroupName: "", delta: 40, status: "pending", title: "疑似重复卡片", groupDesc: "", items: [] },
     ],
     history: [
-      { id: "h1", time: "2026-12-24 21:10", host: "DSH 端", kind: "人设与核心", target: "琥珀 人设卡", detail: "更新了一句正文", status: "已生效", canUndo: true, undone: false, runId: "run-h1" },
+      { id: "h1", time: "2026-12-24 21:10", host: "DSH 端", kind: "人设与核心", target: "小满 人设卡", detail: "更新了一句正文", status: "已生效", canUndo: true, undone: false, runId: "run-h1" },
       { id: "h2", time: "2026-12-24 21:05", host: "Antigravity 端", kind: "专题记忆", target: "验收流程", detail: "更新简介", status: "已生效", canUndo: true, undone: false, runId: "run-h2" },
       { id: "h3", time: "2026-12-24 20:55", host: "DSH 端", kind: "闪回卡片", target: "验收节奏", detail: "新增触发词", status: "已生效", canUndo: true, undone: false },
       { id: "h4", time: "2026-12-24 20:40", host: "DSH 端", kind: "冲突与授权", target: "Antigravity 授权", detail: "调整共享范围", status: "已生效", canUndo: false, undone: false },
@@ -223,7 +223,7 @@ function makeDsh(ctx, options = {}) {
     if (method === "getAutoStatus") return autoStatusDto(configState);
     if (method === "executeTool") {
       const p = payload || {}, tool = p.name, a = p.args || {};
-      if (tool === "soul_update") return { card: { id: p.createCard || a.cardRef || ctx.scope || "amber", name: p.createCard || "琥珀", revision: "rev-new" } };
+      if (tool === "soul_update") return { card: { id: p.createCard || a.cardRef || ctx.scope || "amber", name: p.createCard || "小满", revision: "rev-new" } };
       if (tool === "core_write") return { ok: true };
       if (tool === "group_manage") return { group: { key: "grp-test", name: a.title || "新分组" } };
       if (tool === "spark_link" || tool === "spark_unlink" || tool === "spark_update") return { ok: true };
@@ -277,7 +277,7 @@ async function mountPanel(t, ctx, options = {}) {
   panel.render();
   await settle(panel, options.rounds || 8);
   t.after(() => { try { panel.unmount(); } catch (e) {} });
-  return { panel, ...state, ctx };
+  return { panel, ...state, ctx, timers: harness.timers };
 }
 
 async function tap(panel, selector, rounds = 4) {
@@ -323,7 +323,7 @@ test("概览/顶栏 v5 结构、六格开关与四组合主题隔离（含内嵌
   assert.match(t0, /0\.7/);
   assert.match(t0, /DSH 端/);
   assert.match(t0, /AI 工作区/);
-  assert.match(t0, /当前人设 · 琥珀/);
+  assert.match(t0, /当前人设 · 小满/);
   assert.match(t0, /运行中/);
   assert.match(t0, /闪回记忆/);
   assert.match(t0, /候选整理/);
@@ -336,7 +336,7 @@ test("概览/顶栏 v5 结构、六格开关与四组合主题隔离（含内嵌
   assert.match(t0, /当前可见 · 2 篇/);
   assert.match(t0, /3 条建议/);
   assert.ok(!t0.includes("有待处理冲突") && !t0.includes("冲突待处理"), "概览不重复放冲突提醒");
-  assert.ok(!panel.find(".si-ribbon") || panel.textOf(".si-ribbon").includes("琥珀"));
+  assert.ok(!panel.find(".si-ribbon") || panel.textOf(".si-ribbon").includes("小满"));
   const brandLogo = panel.find(".si-brand-logo");
   assert.ok(brandLogo, "顶栏应有官方透明底书签 Logo");
   const logoSrc = String(brandLogo.getAttribute("src") || "");
@@ -407,11 +407,11 @@ test("人设卡：预览/工作区默认/当前对话三态、默认弹窗、二
   const { panel, requests, configRequests, configState } = await mountPanel(t, ctx);
   await tap(panel, "[data-goto=\"persona\"]");
   assert.ok(panel.find(".si-deck-scroll"));
-  assert.match(panel.textOf(".si-deck-scroll"), /琥珀/);
+  assert.match(panel.textOf(".si-deck-scroll"), /小满/);
   assert.match(textOf(panel), /工作区默认人设/);
   assert.match(textOf(panel), /选择对话/);
   assert.equal(panel.find("#btnSwitchSessionPersona").getAttribute("disabled"), "true");
-  assert.match(panel.textOf("#btnSwitchSessionPersona"), /当前已使用 琥珀/);
+  assert.match(panel.textOf("#btnSwitchSessionPersona"), /当前已使用 小满/);
 
   await tap(panel, "#btnOpenDefaultsDialog");
   const dlg = panel.find(".si-dialog");
@@ -435,20 +435,20 @@ test("人设卡：预览/工作区默认/当前对话三态、默认弹窗、二
   assert.equal(configState.value.defaultPersona, "amber");
   await fill(panel, "#selWorkspace", "all");
   assert.match(textOf(panel), /全局默认人设/);
-  assert.match(textOf(panel), /琥珀/);
+  assert.match(textOf(panel), /小满/);
   await fill(panel, "#selWorkspace", "D:/AI");
 
   await fill(panel, "#selSession", "s2");
   assert.notEqual(panel.find("#btnSwitchSessionPersona").getAttribute("disabled"), "true");
-  assert.match(panel.textOf("#btnSwitchSessionPersona"), /切换为 琥珀/);
+  assert.match(panel.textOf("#btnSwitchSessionPersona"), /切换为 小满/);
   await tap(panel, "#btnSwitchSessionPersona");
   assert.ok(panel.find(".si-dialog"));
   assert.match(panel.textOf(".si-dialog"), /确认切换对话人设/);
-  assert.match(panel.textOf(".si-dialog"), /下一轮对话起将使用「琥珀」/);
+  assert.match(panel.textOf(".si-dialog"), /下一轮对话起将使用「小满」/);
   assert.match(panel.textOf(".si-dialog"), /原有记忆完整保留/);
   await tap(panel, "#dlgConfirmSwitch");
   assert.ok(!panel.find(".si-dialog"));
-  assert.match(textOf(panel), /琥珀/);
+  assert.match(textOf(panel), /小满/);
   assert.equal(configRequests.at(-1).ops[0].path.join("."), "sessionPersonas");
   assert.equal(configState.value.sessionPersonas.find(s => s.sessionId === "s2").persona, "amber");
   assert.equal(requests.filter(r => r.method === "executeTool" && r.payload.name === "soul_update").filter(r => r.payload.createCard).length, 0);
@@ -481,7 +481,7 @@ test("人设卡：预览/工作区默认/当前对话三态、默认弹窗、二
   assert.match(textOf(r.panel), /授权已停用/);
   assert.ok(r.panel.find("#v07HostNotice"));
   assert.match(r.panel.textOf("#v07HostNotice"), /访问权限已被停用。打开页面时已重新核对：私人记忆读写与冲突处理已停止。/);
-  assert.ok(!textOf(r.panel).includes("琥珀"), "撤权人设页不得展示私人卡名");
+  assert.ok(!textOf(r.panel).includes("小满"), "撤权人设页不得展示私人卡名");
   assert.equal(r.configRequests.length, 0);
   assert.match(r.panel.find("#v07HostNotice").getAttribute("class"), /si-banner danger/);
   const ta = r.panel.find("#txtPersonaBody");
@@ -494,15 +494,15 @@ test("人设卡：预览/工作区默认/当前对话三态、默认弹窗、二
   assert.ok(!r.panel.find("[data-pick-topic=\"t1\"]"), "撤权后不显示私人专题");
   await tap(r.panel, "[data-goto=\"overview\"]");
   assert.match(textOf(r.panel), /授权已停用/);
-  assert.ok(!textOf(r.panel).includes("琥珀"));
+  assert.ok(!textOf(r.panel).includes("小满"));
   assert.ok(!textOf(r.panel).includes("3 张卡片"));
 });
 
 test("核心记忆分段 tab：正文编辑与专题目录预览互不挤占", async t => {
   const { panel } = await mountPanel(t, fixture(), { tab: "core" });
-  assert.match(textOf(panel), /核心记忆 · 琥珀/);
+  assert.match(textOf(panel), /核心记忆 · 小满/);
   assert.ok(panel.find("#txtCoreBody"));
-  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "琥珀的核心内容：诚实、直接、记得验收。");
+  assert.equal(panel.find("#txtCoreBody").getAttribute("value"), "小满的核心内容：诚实、直接、记得验收。");
   await tap(panel, "[data-core-tab=\"index\"]");
   assert.ok(!panel.find("#txtCoreBody"));
   const pre = panel.find("pre");
@@ -673,11 +673,11 @@ test("冲突处理：直达三栏、五方案、手工就地编辑、半屏切�
   assert.match(textOf(panel), /第 2 \/ 2 条/);
   assert.match(textOf(panel), /专题 · 验收流程/);
   await tap(panel, "#btnPrevConflict");
-  assert.match(textOf(panel), /琥珀 人设卡/);
+  assert.match(textOf(panel), /小满 人设卡/);
   await fill(panel, "#selConflictTop", "cf2");
   assert.match(textOf(panel), /专题 · 验收流程/);
   await fill(panel, "#selConflictTop", "cf1");
-  assert.match(textOf(panel), /琥珀 人设卡/);
+  assert.match(textOf(panel), /小满 人设卡/);
 
   await tap(panel, "[data-choose-plan=\"accept-proposed\"]");
   assert.match(panel.textOf(".diff-result"), /另一种|另一端发来的修改XYZ/);
@@ -763,12 +763,12 @@ test("共享与授权：首次接入勾选弹窗、共享说明、按文件夹�
   assert.match(panel.textOf(toggleSel), /停用授权/);
   await tap(panel, toggleSel);
   assert.match(panel.textOf(toggleSel), /重新允许/);
-  assert.match(textOf(panel), /已停用「琥珀」在 D:\/AI 的授权/);
+  assert.match(textOf(panel), /已停用「小满」在 D:\/AI 的授权/);
   const revokeCall = requests.filter(r => r.method === "updateSharingAccess").at(-1);
   assert.deepEqual(revokeCall.payload, { action: "toggle-grant", personaId: "amber", granted: false, hosts: ["dsh"], workspaces: ["D:/AI"] });
   await tap(panel, toggleSel);
   assert.match(panel.textOf(toggleSel), /停用授权/);
-  assert.match(textOf(panel), /已重新允许「琥珀」在 D:\/AI 的授权/);
+  assert.match(textOf(panel), /已重新允许「小满」在 D:\/AI 的授权/);
   const grantCall = requests.filter(r => r.method === "updateSharingAccess").at(-1);
   assert.deepEqual(grantCall.payload, { action: "toggle-grant", personaId: "amber", granted: true, hosts: ["dsh"], workspaces: ["D:/AI"] });
 
@@ -789,7 +789,7 @@ test("共享与授权：首次接入勾选弹窗、共享说明、按文件夹�
   assert.match(textOf(panel), /已保存共享选择/);
   assert.match(panel.textOf("[data-toggle-grant=\"amber:1\"]"), /重新允许/);
   const amberRows = panel.findAll("tr").map(r => panel.textOfEl(r));
-  assert.ok(amberRows.some(r => /琥珀.*Antigravity 端.*D:\/AI.*已停用.*重新允许/.test(r)), "取消勾选后该人设卡对 Antigravity 的私人文件夹授权应全部停用");
+  assert.ok(amberRows.some(r => /小满.*Antigravity 端.*D:\/AI.*已停用.*重新允许/.test(r)), "取消勾选后该人设卡对 Antigravity 的私人文件夹授权应全部停用");
 
   await tap(panel, "#btnOpenWizardInline");
   assert.notEqual(panel.find("[data-wiz-card=\"amber\"]").getAttribute("checked"), "true");
@@ -803,6 +803,45 @@ test("共享与授权：首次接入勾选弹窗、共享说明、按文件夹�
   assert.equal(panel.findAll("tr").length - 1, 2, "第二页剩余 2 条");
   assert.match(panel.textOf(".si-pager"), /第 2 \/ 2 页（每页 10 条）/);
   assertNoRawTerms(panel, "共享页");
+});
+
+test("右下角提示：移入与忽略分别到期，手动关闭不会影响其他提示", async t => {
+  const { panel, timers } = await mountPanel(t, fixture(), { tab: "curation" });
+  async function advance(ms) {
+    await timers.advance(ms);
+    await settle(panel, 1);
+  }
+  await tap(panel, '[data-sg-confirm-move="sg1"]');
+  await tap(panel, "#dlgDoMove");
+  await advance(1000);
+  await tap(panel, '[data-sg-act="ignored:sg3"]');
+  await advance(1999);
+  assert.equal(panel.findAll(".si-toast").length, 2);
+  await advance(1);
+  assert.equal(panel.findAll(".si-toast").length, 1);
+  assert.match(panel.textOf(".si-toast"), /已忽略/);
+  await advance(1000);
+  assert.ok(!panel.find(".si-toasts"));
+
+  const pending = timers.pendingCount();
+  await tap(panel, '[data-sg-act="later:sg2"]');
+  await tap(panel, ".dshi_toastClose");
+  assert.ok(!panel.find(".si-toasts"));
+  assert.equal(timers.pendingCount(), pending);
+});
+
+test("右下角提示：错误保留六秒，连续重试最多保留四条", async t => {
+  const { panel, timers } = await mountPanel(t, fixture(), {
+    tab: "curation", handlers: { previewPlan: () => { throw new Error("test failure"); } },
+  });
+  await tap(panel, '[data-sg-confirm-move="sg1"]');
+  for (let i = 0; i < 5; i++) await tap(panel, "#dlgDoMove");
+  await timers.advance(5999);
+  await settle(panel, 1);
+  assert.equal(panel.findAll(".si-toast").length, 4);
+  await timers.advance(1);
+  await settle(panel, 1);
+  assert.ok(!panel.find(".si-toasts"));
 });
 
 test("整理建议：去系统证据、候选勾选、确认移入分组、简介真实编辑与稍后/忽略流转", async t => {
@@ -967,7 +1006,7 @@ test("最近变更：全部/人设与核心/专题/闪回/冲突授权筛选、8
 
   assert.ok(panel.find("[data-undo=\"h1\"]"));
   await tap(panel, "[data-undo=\"h1\"]");
-  assert.match(textOf(panel), /已撤销「琥珀 人设卡」的改动/);
+  assert.match(textOf(panel), /已撤销「小满 人设卡」的改动/);
   assert.match(textOf(panel), /已撤销/);
   assert.ok(!panel.find("[data-undo=\"h1\"]"), "撤销后不再提供撤销按钮");
 
@@ -977,7 +1016,7 @@ test("最近变更：全部/人设与核心/专题/闪回/冲突授权筛选、8
   assert.match(panel.textOf(".si-pager"), /共 4 条/);
   await tap(panel, "[data-history-tab=\"persona\"]");
   assert.equal(panel.findAll("tr").length - 1, 4);
-  assert.match(textOf(panel), /琥珀 人设卡/);
+  assert.match(textOf(panel), /小满 人设卡/);
   assert.ok(!panel.find("[data-undo=\"h1\"]"), "已撤销记录不能再撤销");
   await tap(panel, "[data-history-tab=\"all\"]");
   await tapText(panel, "下一页");
@@ -1007,11 +1046,11 @@ test("召回诊断：近7天运行体检三格、三小 tab、5/8 条分页、�
   assert.ok(panel.find("[data-add-trig=\"nv1\"]"));
   await tap(panel, "[data-add-trig=\"nv1\"]");
   assert.match(textOf(panel), /请先输入一两个你平时会说的关键词/);
-  await fill(panel, "[data-trig-draft=\"nv1\"]", "琥珀");
+  await fill(panel, "[data-trig-draft=\"nv1\"]", "小满");
   await tap(panel, "[data-add-trig=\"nv1\"]");
-  assert.match(textOf(panel), /已为「未被触发的卡片」补充触发词：琥珀/);
+  assert.match(textOf(panel), /已为「未被触发的卡片」补充触发词：小满/);
   assert.ok(!panel.find("[data-trig-draft=\"nv1\"]"), "补充后不再列为没识别出来");
-  assert.match(textOf(panel), /已补充触发词：琥珀/);
+  assert.match(textOf(panel), /已补充触发词：小满/);
 
   await tap(panel, "[data-diag-tab=\"lowUse\"]");
   assert.match(panel.textOf(".si-pager"), /共 6 条 · 第 1 \/ 2 页（每页 5 条）/);
@@ -1058,7 +1097,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
     await settle(panel, rounds);
   }
   assert.equal(panel.findAll("[data-settings-tab]").length, 7);
-  assert.equal(panel.textOf(".si-settings-head").trim(), "常规");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "常规");
   assert.ok(panel.find("[data-role=\"settings-page-general\"]"), "常规页应挂载原生组件");
   assert.ok(panel.find("[data-role=\"tool-mode\"]"), "应复用原生工具模式组件");
   assert.match(textOf(panel), /运行中 · 完整 · 19 个/);
@@ -1079,7 +1118,10 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.match(panel.textOf("[data-role=\"sidebar-entry-done\"]"), /已关闭：侧边栏「记忆」入口已移除。/);
 
   await switchSettingsTab("budget");
-  assert.equal(panel.textOf(".si-settings-head").trim(), "预算");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "预算");
+  assert.ok(panel.find(".si-v07").getAttribute("class").split(" ").includes("dshi_root"));
+  assert.equal(panel.findAll(".dshi_settingsHead").length, 1);
+  assert.equal(panel.findAll(".si-settings-head").length, 0);
   assert.ok(panel.find("[data-role=\"settings-page-budget\"]"), "预算页应挂载原生组件");
   assert.match(textOf(panel), /记忆预算/);
   assert.match(textOf(panel), /记忆核心/);
@@ -1102,7 +1144,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.ok(!("softRatio" in configState.value.budgets.core), "保存时应收敛旧 ratio 字段");
 
   await switchSettingsTab("auto");
-  assert.equal(panel.textOf(".si-settings-head").trim(), "自动整理");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "自动整理");
   assert.ok(panel.find("[data-role=\"settings-page-auto\"]"));
   assert.ok(panel.find("[data-role=\"auto-mode-suggest\"]"));
   assert.match(textOf(panel), /先查看建议，确认后才会应用。/);
@@ -1113,7 +1155,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.ok(panel.find("[data-role=\"auto-mode-auto\"]").getAttribute("class").includes("dshi_btnPrimary"));
 
   await switchSettingsTab("temp");
-  assert.equal(panel.textOf(".si-settings-head").trim(), "温度");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "热度参数");
   assert.ok(panel.find("[data-role=\"settings-page-temp\"]"));
   assert.ok(panel.find("[data-role=\"temperature-settings\"]"), "温度页应挂载原生 12 项热度参数表单");
   assert.equal(panel.findAll("[data-temp-key]").length, 12);
@@ -1131,7 +1173,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.match(textOf(panel), /已保存并记录审计（1 项变更）。/);
 
   await switchSettingsTab("spark");
-  assert.equal(panel.textOf(".si-settings-head").trim(), "闪回卡片");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "闪回卡片");
   assert.ok(panel.find("[data-role=\"settings-page-spark\"]"));
   assert.ok(panel.find("[data-role=\"settings-spark\"]"), "应保留每轮投递限制表单");
   assert.ok(panel.find("[data-role=\"spark-toggle\"]"), "应复用原生闪回总开关");
@@ -1156,7 +1198,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.deepEqual(configRequests.at(-1).ops[0].path, ["budgets"]);
 
   await switchSettingsTab("recall", 20);
-  assert.equal(panel.textOf(".si-settings-head").trim(), "向量召回");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "向量召回");
   assert.ok(panel.find("[data-role=\"settings-page-recall\"]"));
   assert.match(panel.textOf("[data-role=\"v07-recall-model-notice\"]"), /当前与正在运行的共享模型一致，DSH 与 Antigravity 共用一份内存。/);
   assert.match(textOf(panel), /语义召回/);
@@ -1191,7 +1233,7 @@ test("设置七子页复用 0.6 原生组件与真实配置：工具模式/侧�
   assert.match(panel.textOf("[data-role=\"v07-recall-model-notice\"]"), /提示：切换为其他模型后，会额外启动一个本地推理服务并多占一点内存，原有向量索引也会自动重新生成。/);
 
   await switchSettingsTab("danger", 20);
-  assert.equal(panel.textOf(".si-settings-head").trim(), "数据与卸载");
+  assert.equal(panel.textOf(".dshi_settingsHeadTitle").trim(), "数据与卸载");
   assert.ok(panel.find("[data-role=\"settings-page-danger\"]"));
   assert.match(textOf(panel), /卸载插件会保留记忆/);
   assert.ok(panel.find("[data-role=\"destroy-data-card\"]"), "应复用 0.6 原生数据清除组件");
@@ -1223,13 +1265,13 @@ test("RPC 与降级：wire 28 真实加载适配、旧端降级、配置命名�
     noInject: true,
     callV07: true,
     handlers: {
-      getMemoryView: () => ({ scope: "amber", l0: { text: "琥珀的完整人设正文（当前保存的正文）", revision: "rev-l0", chars: 120, budget: 12000 }, l1: { text: "琥珀的核心内容：诚实、直接、记得验收。", revision: "rev-l1", chars: 60, budget: 10000 }, directory: { binding: "bind-1", topics: [{ key: "t1", title: "验收流程", summary: "按节点复核", content: "先把局部验收跑干净，再交给测试员。", version: "v-t1", group: ["g1"], indexVisibility: "private", archived: false }], groups: [{ key: "g1", title: "工作台", summary: "协作与验收" }], review: { signature: "sig-1", items: [] } }, archivedSparks: [] }),
+      getMemoryView: () => ({ scope: "amber", l0: { text: "小满的完整人设正文（当前保存的正文）", revision: "rev-l0", chars: 120, budget: 12000 }, l1: { text: "小满的核心内容：诚实、直接、记得验收。", revision: "rev-l1", chars: 60, budget: 10000 }, directory: { binding: "bind-1", topics: [{ key: "t1", title: "验收流程", summary: "按节点复核", content: "先把局部验收跑干净，再交给测试员。", version: "v-t1", group: ["g1"], indexVisibility: "private", archived: false }], groups: [{ key: "g1", title: "工作台", summary: "协作与验收" }], review: { signature: "sig-1", items: [] } }, archivedSparks: [] }),
       getGraph: (payload) => {
         if (payload && payload.level === 1) return { scope: "amber", level: 1, clusters: [{ key: "c1", label: "交付簇", count: 1 }] };
         if (payload && payload.level === 2) return { scope: "amber", level: 2, cluster: { key: "c1", label: "交付簇", count: 1 }, nodes: [{ id: "s1", cluster: "c1", title: "验收节奏", vitality: "evergreen", triggers: ["验收"], content: "正文", revision: "rev-s1" }], edges: [], deliveries: [], deliveryStats: { rounds: 0, totalDelivered: 0 } };
         return { scope: "amber", nodes: [{ id: "s1", title: "验收节奏", vitality: "evergreen", triggers: ["验收"], content: "正文", revision: "rev-s1" }], edges: [], deliveries: [{ deliveryId: "d1", at: "2026-12-24 21:00", cards: [{ sparkId: "s1" }], source: "对话" }], deliveryStats: { rounds: 10, totalDelivered: 8 } };
       },
-      getTimeline: () => ({ items: [{ id: "tl1", at: "2026-12-24 21:10", host: "DSH 端", kind: "人设与核心", target: "琥珀 人设卡", detail: "更新了一句正文", runId: "run-h1" }] }),
+      getTimeline: () => ({ items: [{ id: "tl1", at: "2026-12-24 21:10", host: "DSH 端", kind: "人设与核心", target: "小满 人设卡", detail: "更新了一句正文", runId: "run-h1" }] }),
       getPanelContext: () => ({ ok: true, entry: "dsh-admin", host: "dsh", allowed: true, trustedAdmin: true, publicOnly: false }),
       listConflicts: () => ({ ok: true, scopeId: "amber", conflicts: [], total: 0 }),
       getSharingOverview: () => ({ ok: true, scopeId: "amber", personas: [{ personaId: "amber", name: "amber", granted: true, dsh: { granted: true }, antigravity: { granted: false } }] }),
@@ -1299,7 +1341,7 @@ test("RPC 与降级：wire 28 真实加载适配、旧端降级、配置命名�
   assert.ok(keyPanel.find(".si-dialog"), "Cmd+K 同样应可用");
 });
 test("R6 受限权限（仅看公开/授权已停用）全页零私人泄露", async t => {
-  const privateTokens = ["琥珀", "验收流程", "验收节奏", "提交说明", "复盘习惯", "验收主线", "前端联调", "D:/SecretProject", "D:/extra/3", "D:/AI", "amber", "旧闪回", "按节点复核"];
+  const privateTokens = ["小满", "验收流程", "验收节奏", "提交说明", "复盘习惯", "验收主线", "前端联调", "D:/SecretProject", "D:/extra/3", "D:/AI", "amber", "旧闪回", "按节点复核"];
   const writeMethods = ["executeTool", "previewPlan", "executePlan", "onboardingMark", "undoAutoRun", "destroyData", "resolveConflict", "updateSharingAccess", "mutateSparkLink", "getPanelContext", "listConflicts", "getSharingOverview", "getRecallDiagnostics"];
   for (const mode of ["public", "revoked"]) {
     const ctx = fixture();
@@ -1328,7 +1370,7 @@ test("R6 受限权限（仅看公开/授权已停用）全页零私人泄露", a
     };
     checkClean("概览");
     assert.match(textOf(panel), /通用助手/);
-    assert.ok(!textOf(panel).includes("琥珀"));
+    assert.ok(!textOf(panel).includes("小满"));
     assert.equal(panel.find("#selWorkspace").getAttribute("disabled"), "true");
     assert.ok(panel.findAll("option").some(o => panel.textOfEl(o) === "公开内容"), "受限模式工作区条只保留公开内容");
 
@@ -1409,8 +1451,8 @@ test("R6 受限权限（仅看公开/授权已停用）全页零私人泄露", a
     await tap(panel, "#btnSearch");
     const searchInput = panel.find("#searchInput");
     assert.equal(searchInput.getAttribute("placeholder"), "搜索可见的公开人设与公开专题...");
-    await fill(panel, "#searchInput", "琥珀", 3);
-    checkClean("搜索琥珀");
+    await fill(panel, "#searchInput", "小满", 3);
+    checkClean("搜索小满");
     assert.match(panel.textOf("#searchResults"), /没有找到匹配的记忆/);
     await fill(panel, "#searchInput", "验收流程", 3);
     checkClean("搜索私人专题");
@@ -1560,7 +1602,7 @@ test("R6 R2：hostMode=dsh 但 trustedAdmin=false 时严格只读、不能在前
   const afterWrites = requests.slice(baseRequests).filter(r => writeMethods.includes(r.method));
   assert.equal(afterWrites.length, 0, "只读模式不得发写 RPC: " + afterWrites.map(r => r.method).join(","));
   assert.equal(requests.filter(r => r.method === "executeTool" && r.payload && (r.payload.name === "spark_link" || r.payload.name === "spark_unlink")).length, 0);
-  assert.equal(ctx.personas[1].body, "琥珀的完整人设正文（当前保存的正文）");
+  assert.equal(ctx.personas[1].body, "小满的完整人设正文（当前保存的正文）");
   assert.equal(ctx.conflicts[0].status, "pending");
   assert.equal(ctx.topics.find(x => x.id === "t-arch").archived, true);
 });
@@ -1750,7 +1792,7 @@ test("V07 写接口返回 UNAVAILABLE 时严格 fail-closed：不报成功、保
   assert.match(shMount.panel.textOf(toggleSel), /停用授权/);
   await tap(shMount.panel, toggleSel);
   assert.match(textOf(shMount.panel), /调整授权失败/);
-  assert.ok(!textOf(shMount.panel).includes("已停用「琥珀」"), "UNAVAILABLE 时不得提示已停用");
+  assert.ok(!textOf(shMount.panel).includes("已停用「小满」"), "UNAVAILABLE 时不得提示已停用");
   assert.match(shMount.panel.textOf(toggleSel), /停用授权/, "UNAVAILABLE 时按钮状态必须保持原状");
 
   await tap(shMount.panel, "#btnOpenWizardInline");
@@ -1840,7 +1882,7 @@ test("0.7 真实后端集成（无 v07Context 桩）：默认插件详情渲染 
   const panel = await harness.mount({ tab: "overview", modeStatus: status, dsh, slotProps: {} });
   t.after(() => { try { panel.unmount(); } catch {} });
   const waitIdle = async (pred = () => true, label = "waitIdle") => {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1200; i++) {
       await panel.flush();
       panel.rerender();
       if (inflight === 0 && pred()) return;
@@ -2077,7 +2119,7 @@ test("0.7 五轮复审回归（G4/G5/G6/G7/G8 + 三条全局约束）：专题�
   const panel = await harness.mount({ tab: "topics", modeStatus: status, dsh, slotProps: { workbench: true } });
   t.after(() => { try { panel.unmount(); } catch {} });
   const waitIdle = async (pred = () => true) => {
-    for (let i = 0; i < 400; i++) {
+    for (let i = 0; i < 1200; i++) {
       await panel.flush();
       panel.rerender();
       if (inflight === 0 && pred()) return;
@@ -2447,7 +2489,8 @@ test("0.7 六轮复审回归（H2/H3/H4 + 约束一/三/四）：保存中续编
   const panel = await harness.mount({ tab: "persona", modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
   t.after(() => { try { panel.unmount(); } catch {} });
   const waitIdle = async (pred = () => true, label = "idle") => {
-    for (let i = 0; i < 200; i++) {
+    // The full release suite runs this file alongside heavy subprocess tests; allow 18s for local writes.
+    for (let i = 0; i < 1200; i++) {
       await panel.flush();
       panel.rerender();
       if (inflight === 0 && pred()) return;
@@ -2720,7 +2763,7 @@ test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版
   const panel = await harness.mount({ tab: "persona", modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
   t.after(() => { try { panel.unmount(); } catch {} });
   const waitIdle = async (pred = () => true, label = "idle") => {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1200; i++) {
       await panel.flush();
       panel.rerender();
       if (inflight === 0 && pred()) return;
@@ -2845,9 +2888,9 @@ test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版
 
   // ── J4(1)：切卡时清空进行中连线状态 + 丢弃迟到的旧图谱响应 ────────────────
   await click('[data-goto="sparks"]');
-  const alphaCluster = panel.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  const alphaCluster = panel.find("g[data-enter-cluster]")?.getAttribute("data-enter-cluster");
   assert.ok(alphaCluster, "alpha 应有闪回簇");
-  await click(`button[data-enter-cluster="${alphaCluster}"]`);
+  await click(`g[data-enter-cluster="${alphaCluster}"]`);
   const alphaRenderedIds = panel.findAll("[data-pick-spark]").map((n) => n.getAttribute("data-pick-spark"));
   assert.equal(alphaRenderedIds.length, 2);
   assert.ok(alphaRenderedIds.every((id) => sparkIds.alpha.includes(id)));
@@ -2859,7 +2902,7 @@ test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版
   const panel2 = await harness.mount({ tab: "persona", modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
   t.after(() => { try { panel2.unmount(); } catch {} });
   const waitIdle2 = async (pred = () => true) => {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1200; i++) {
       await panel2.flush();
       panel2.rerender();
       if (inflight === 0 && pred()) return;
@@ -2874,8 +2917,8 @@ test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版
   // 在 alpha 上开启连线模式，再切到 beta（同时触发跨卡读取失败与延迟图谱加载）
   panel2.click('[data-goto="sparks"]');
   await waitIdle2();
-  const cA2 = panel2.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
-  panel2.click(`button[data-enter-cluster="${cA2}"]`);
+  const cA2 = panel2.find("g[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  panel2.click(`g[data-enter-cluster="${cA2}"]`);
   await waitIdle2();
   panel2.click("#btnStartLinkPick");
   await settle(panel2, 2);
@@ -2919,9 +2962,9 @@ test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版
   panel2.click('[data-goto="sparks"]');
   await waitIdle2();
   assert.ok(panel2.find("#bannerSparksPreviewReadonly"), "预览非当前卡闪回图谱必须展示只读提示横幅");
-  const betaCluster = panel2.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  const betaCluster = panel2.find("g[data-enter-cluster]")?.getAttribute("data-enter-cluster");
   assert.ok(betaCluster, "beta 应有闪回簇");
-  panel2.click(`button[data-enter-cluster="${betaCluster}"]`);
+  panel2.click(`g[data-enter-cluster="${betaCluster}"]`);
   await waitIdle2();
   const betaRenderedIds = panel2.findAll("[data-pick-spark]").map((n) => n.getAttribute("data-pick-spark"));
   assert.equal(betaRenderedIds.length, 2);
@@ -2959,8 +3002,8 @@ test("0.7 七轮复审回归（J1/J4）：按卡独立草稿/单卡还原/旧版
   panel2.click('[data-goto="sparks"]');
   await waitIdle2();
   assert.ok(!panel2.find("#bannerSparksPreviewReadonly"), "切回当前卡 alpha 后不应再展示只读预览横幅");
-  const backAlphaCluster = panel2.find("button[data-enter-cluster]")?.getAttribute("data-enter-cluster");
-  panel2.click(`button[data-enter-cluster="${backAlphaCluster}"]`);
+  const backAlphaCluster = panel2.find("g[data-enter-cluster]")?.getAttribute("data-enter-cluster");
+  panel2.click(`g[data-enter-cluster="${backAlphaCluster}"]`);
   await waitIdle2();
   const backAlphaIds = panel2.findAll("[data-pick-spark]").map((n) => n.getAttribute("data-pick-spark"));
   assert.ok(backAlphaIds.every((id) => sparkIds.alpha.includes(id)));
@@ -3583,7 +3626,14 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
         status: "pending", current: opts.cfCur || "cur-v1", proposed: "prop-v1",
         currentRevision: opts.cfRev || "rev-cf-1", canRejectBoth: true, rejectBothResult: "base",
       }],
-      sharing: opts.sharing || { globalDefault: "alpha", personas: [{ personaId: "alpha", name: "alpha", antigravity: true, dsh: true }], workspaceDefaults: [] },
+      sharing: opts.sharing || {
+        globalDefault: "alpha",
+        personas: [{ personaId: "alpha", name: "alpha", antigravity: true, dsh: true }],
+        workspaceDefaults: [
+          { host: "antigravity", workspacePath: "D:/project", personaId: "alpha" },
+          { host: "dsh", workspacePath: "D:/other", personaId: "alpha" },
+        ],
+      },
       ...(opts.sharingError ? { sharingError: opts.sharingError } : {}),
       timeline: [],
       diagnostics: { days: 7, totalRounds: 0, deliveredRounds: 0, neverDelivered: [], lowUse: [], recentRounds: [] },
@@ -3638,20 +3688,43 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
               return all.find((x) => x.textContent.trim() === s) || all.find((x) => x.textContent.trim().startsWith(s));
             };
             const setVal = (el, val) => { el.value = val; el.dispatchEvent(new frame.contentWindow.Event("input")); };
+            const openNewWorkspace = () => {
+              btn("设置默认人设").click();
+              const scope = doc.querySelector("dialog #dlgDefScope");
+              scope.value = "__new__";
+              scope.dispatchEvent(new frame.contentWindow.Event("change"));
+            };
             if (curPhase === 1) {
               // Phase 1 (after initial getSnapshot): AG-Bug-6 断开连线携带 expectedRevision
               btn("闪回图谱").click();
+              doc.querySelector("[data-enter-cluster]").dispatchEvent(new frame.contentWindow.MouseEvent("click", { bubbles: true }));
               btn("断开连线").click();
             } else if (curPhase === 2) {
               // Phase 2 (after unlinkSpark finishes and busy=false): 填各类草稿后触发同库刷新
               btn("核心记忆").click();
               setVal(doc.querySelector("textarea.si-editor"), "core-draft-A");
               btn("人设卡").click();
+              const summary = doc.querySelector("#personaBindings");
+              const editor = doc.querySelector("textarea.si-editor");
+              btn("设置默认人设").click();
+              const scope = doc.querySelector("#dlgDefScope");
+              const persona = doc.querySelector("#dlgDefPersona");
+              record({
+                step: "defaults",
+                aboveEditor: Boolean(summary.compareDocumentPosition(editor) & 4) && !summary.querySelector("select"),
+                scope: scope.value, persona: persona.value,
+                options: Array.from(scope.options, o => o.value),
+              });
+              persona.value = "";
+              persona.dispatchEvent(new frame.contentWindow.Event("change"));
+              doc.querySelector("dialog .si-row button").click();
               btn("新建人设卡").click();
               setVal(doc.querySelector('input[placeholder="请输入新的人设卡名称"]'), "new-p-A");
-              btn("共享与授权").click();
+              openNewWorkspace();
               setVal(doc.querySelector('input[placeholder^="输入工作区绝对路径"]'), "D:/ws-A");
+              doc.querySelector('dialog button').click();
               btn("设置").click();
+              btn("数据目录").click();
               setVal(doc.querySelector("input.mono"), "D:/custom-unsaved-root");
               btn("冲突处理").click();
               btn("自己合并修改").click();
@@ -3669,8 +3742,10 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
               // Phase 4 (switched to lib-B): 验证隔离
               btn("核心记忆").click();
               const coreB = doc.querySelector("textarea.si-editor").value;
-              btn("共享与授权").click();
+              btn("人设卡").click();
+              openNewWorkspace();
               const wsB = doc.querySelector('input[placeholder^="输入工作区绝对路径"]').value;
+              doc.querySelector('dialog button').click();
               record({ step: 3, coreB, wsB });
               doc.querySelector('button[title="刷新数据"]').click();
             } else if (curPhase === 5) {
@@ -3680,8 +3755,9 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
               btn("人设卡").click();
               btn("新建人设卡").click();
               const newPA = doc.querySelector('input[placeholder="请输入新的人设卡名称"]').value;
-              btn("共享与授权").click();
+              openNewWorkspace();
               const wsA = doc.querySelector('input[placeholder^="输入工作区绝对路径"]').value;
+              doc.querySelector('dialog button').click();
               record({ step: 4, coreA, newPA, wsA });
               doc.querySelector('button[title="刷新数据"]').click();
             } else if (curPhase === 6) {
@@ -3695,7 +3771,8 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
               const newSparkDisabled = btn("新建闪回").disabled;
               btn("共享与授权").click();
               const sharingErrText = doc.body.textContent;
-              const addWsDisabled = btn("添加映射").disabled;
+              btn("人设卡").click();
+              const addWsDisabled = btn("设置默认人设").disabled;
               record({
                 step: 5,
                 hasPersonaErr: personaErrText.includes("persona-corrupt"),
@@ -3733,6 +3810,12 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
 
   const parsed = JSON.parse(dom.match(/<pre>(.*?)<\/pre>/s)[1]);
   assert.ok(!parsed.log.some((x) => x.err), JSON.stringify(parsed));
+  const defaults = parsed.log.find((x) => x.step === "defaults");
+  assert.ok(defaults?.aboveEditor, "默认人设摘要应位于正文上方，选择器只在弹窗中显示");
+  assert.equal(defaults.scope, "D:/project");
+  assert.equal(defaults.persona, "alpha");
+  assert.deepEqual(defaults.options, ["D:/project", "", "__new__"], "不能把 DSH 绑定当作本端的默认人设");
+  assert.ok(!parsed.rpcCalls.some((c) => c.action === "updateSharing"), "选择、取消或关闭都不应直接写入");
 
   // AG-Bug-6
   const unlinkCall = parsed.rpcCalls.find((c) => c.action === "unlinkSpark");
@@ -3761,6 +3844,89 @@ test("Track D 回归（Antigravity panel.html：AG-Bug-1/4/6/9/10 与 CSP 静态
   assert.ok(s5?.hasPersonaErr && s5.personaSaveDisabled && s5.personaEditorVal === "", "AG-Bug-4：损坏人设必须显错、禁写且不显示字面量 null");
   assert.ok(s5?.hasSparksErr && s5.newSparkDisabled, "AG-Bug-4：损坏闪回必须显错并禁用新建");
   assert.ok(s5?.hasSharingErr && s5.addWsDisabled, "AG-Bug-4：损坏共享配置必须显错并禁用写入");
+});
+
+test("整理建议真实归组：勾选部分专题新建分组并移入，再把剩余专题移入已有组", async t => {
+  const { api, owner, mountPanel, dataRoot } = await createTwoCardPanel(t);
+  const { createShioriService } = await import("../../src/service/index.mjs");
+  const svc = await createShioriService({ root: dataRoot, activeScopeId: "alpha" });
+  const topics = ["desktop", "email", "heartbeat", "sessions", "shell"];
+  await svc.mutate({ operationId: "seed-dsh-topics", changes: topics.map(key => ({
+    kind: "topic", key, text: "body-" + key, expectedRevision: null,
+    topic: { title: "DSH " + key, summary: key, updated: new Date().toISOString() },
+  })) });
+  const directory = async () => (await api.getMemoryView(owner, { includeDirectory: true, review: "all" })).directory;
+  const before = await directory();
+  const proposal = before.review.items.find(i => i.kind === "create" && i.title === "DSH");
+  assert.equal(proposal?.keys.length, 5);
+  const previews = [];
+  const { panel, errors, waitIdle } = await mountPanel("topics", (method, args) => {
+    if (method === "previewPlan") previews.push(args);
+  });
+  await tap(panel, '[data-goto="curation"]');
+  const selector = '[data-sg-confirm-move="' + proposal.id + '"]';
+  assert.match(panel.textOf(selector), /新建「DSH」/);
+  await tap(panel, "#btnRecheckSuggestions");
+  await waitIdle();
+  for (const idx of [1, 3, 4]) await tap(panel, '[data-sg-chk="' + proposal.id + ':' + idx + '"]');
+  await tap(panel, selector);
+  const dialog = panel.textOf(".si-dialog");
+  assert.match(dialog, /以下 4 篇/);
+  await tap(panel, "#dlgDoMove");
+  await waitIdle();
+  assert.deepEqual(errors, []);
+  assert.match(dialog, /新建.*「DSH」/);
+  assert.equal(previews[0].action, "create-and-move");
+  assert.ok(!("groupKey" in previews[0]));
+  const remaining = proposal.keys[2];
+  assert.ok(!previews[0].summary.includes(remaining));
+  const after = await directory();
+  const group = after.groups.find(g => g.title === "DSH");
+  assert.ok(group?.key);
+  for (const key of topics) {
+    const row = await svc.readTopic(key);
+    assert.deepEqual(row.group, key === remaining ? [] : [group.key]);
+    assert.equal(row.body, "body-" + key);
+  }
+  const existing = after.review.items.find(i => i.kind === "move" && i.target === group.key && i.keys.includes(remaining));
+  assert.ok(existing);
+  await tap(panel, '[data-sg-confirm-move="' + existing.id + '"]');
+  await tap(panel, "#dlgDoMove");
+  await waitIdle();
+  assert.deepEqual(errors, []);
+  assert.equal(previews[1].action, "move");
+  assert.equal(previews[1].groupKey, group.key);
+  assert.deepEqual((await svc.readTopic(remaining)).group, [group.key]);
+  assert.deepEqual((await directory()).groups, [...before.groups, group]);
+});
+
+test("整理建议真实归组：有多个候选分组时明确选择后才允许提交", async t => {
+  const { api, owner, mountPanel, dataRoot } = await createTwoCardPanel(t);
+  for (const name of ["Orion", "Luna"]) {
+    await api.executeTool(owner, { name: "group_manage", args: {
+      action: "create", key: name.toLowerCase(), title: name, summary: name, order: 10,
+    } });
+  }
+  const { createShioriService } = await import("../../src/service/index.mjs");
+  const svc = await createShioriService({ root: dataRoot, activeScopeId: "alpha" });
+  await svc.mutate({ operationId: "seed-ambiguous", changes: [{
+    kind: "topic", key: "ambiguous", text: "body", expectedRevision: null,
+    topic: { title: "Orion Luna", summary: "两组均匹配", updated: new Date().toISOString() },
+  }] });
+  const { directory } = await api.getMemoryView(owner, { includeDirectory: true, review: "all" });
+  const suggestion = directory.review.items.find(i => i.kind === "choose");
+  assert.ok(suggestion);
+  const { panel, errors, waitIdle } = await mountPanel("topics");
+  await tap(panel, '[data-goto="curation"]');
+  const selector = '[data-sg-confirm-move="' + suggestion.id + '"]';
+  assert.equal(panel.find(selector).getAttribute("disabled"), "true");
+  await fill(panel, '[data-sg-group="' + suggestion.id + '"]', "luna");
+  await tap(panel, selector);
+  assert.match(panel.textOf(".si-dialog"), /确认移入分组「Luna」/);
+  await tap(panel, "#dlgDoMove");
+  await waitIdle();
+  assert.deepEqual(errors, []);
+  assert.deepEqual((await svc.readTopic("ambiguous")).group, ["luna"]);
 });
 
 async function createTwoCardPanel(t) {
@@ -3879,7 +4045,7 @@ async function createTwoCardPanel(t) {
     const panel = await harness.mount({ tab, modeStatus: await api.getStatus(owner, {}), dsh, slotProps: { workbench: true } });
     t.after(() => { try { panel.unmount(); } catch {} });
     const waitIdle = async (pred = () => true) => {
-      for (let i = 0; i < 800; i++) {
+      for (let i = 0; i < 1200; i++) {
         await panel.flush();
         panel.rerender();
         if (inflight === 0 && pred()) return;
@@ -3894,7 +4060,7 @@ async function createTwoCardPanel(t) {
     return { panel, errors, waitIdle };
   };
 
-  return { api, owner, externalSessionRef, mountPanel };
+  return { api, owner, externalSessionRef, mountPanel, dataRoot };
 }
 
 test("0.7 八轮复审回归（K1/K2/K3/K4）：跨入口换卡/改默认卡不串写他卡，连续保存按钮在途防重", async (t) => {

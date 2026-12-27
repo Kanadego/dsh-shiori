@@ -931,19 +931,23 @@ test("Antigravity 单端并发编辑与冲突：候选正文/摘要/提示不进
   assert.deepEqual(firstPre.hookResult, {});
   const startDigest = digestVisibleProjection({ persona: personaText, core: projectionOf(currentState()).text });
   assert.equal(startDigest, digest0, "hook 读取的最终可见文本摘要仍与同轮基线一致");
-  // 后续轮次注入文本与 SessionStart 完全相同；同轮重复调用仍去重
+  // 后续正常轮次在人设与核心均未变更时不得重复注入，避免 Antigravity 轨迹膨胀与前缀缓存失效
   const secondPre = await adapter.handlePreInvocation({ ...hookPayloadBase, turnId: "ag-hook-turn-2" });
-  assert.equal(secondPre.decision, "injected");
-  const preMessage = secondPre.hookResult.injectSteps[0].systemMessage.systemMessage;
-  assert.equal(preMessage, startMessage);
-  for (const forbidden of hookForbidden) assert.equal(preMessage.includes(forbidden), false);
+  assert.equal(secondPre.decision, "dedup-unchanged");
+  assert.deepEqual(secondPre.hookResult, {});
   const followupPre = await adapter.handlePreInvocation({
     ...hookPayloadBase, invocationNum: 1, turnId: "ag-hook-turn-2",
   });
   assert.equal(followupPre.decision, "dedup-same-turn");
   assert.deepEqual(followupPre.hookResult, {});
   const thirdPre = await adapter.handlePreInvocation({ ...hookPayloadBase, turnId: "ag-hook-turn-3" });
-  assert.equal(thirdPre.decision, "injected");
-  assert.equal(thirdPre.hookResult.injectSteps[0].systemMessage.systemMessage, startMessage);
+  assert.equal(thirdPre.decision, "dedup-unchanged");
+  assert.deepEqual(thirdPre.hookResult, {});
+  // 压缩事件时才重注完整基线（与 SessionStart 完全一致，且绝不泄漏任何候选内容）
+  const compactPre = await adapter.handlePreInvocation({ ...hookPayloadBase, lifecycle: "compact", turnId: "ag-hook-turn-4" });
+  assert.equal(compactPre.decision, "injected");
+  const preMessage = compactPre.hookResult.injectSteps[0].systemMessage.systemMessage;
+  assert.equal(preMessage, startMessage);
+  for (const forbidden of hookForbidden) assert.equal(preMessage.includes(forbidden), false);
   assert.equal(digestVisibleProjection({ persona: personaText, core: projectionOf(currentState()).text }), digest0);
 });

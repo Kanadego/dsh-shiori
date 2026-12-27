@@ -14,6 +14,19 @@ export function normalizeConfig(input) {
   return { model: model.trim(), dims, dtype, pooling, normalize };
 }
 
+// 启动时只额外传递本地加载所需的两个字段。路径和下载源不参与模型签名或索引兼容性判断。
+export function runnerConfig(input) {
+  const config = normalizeConfig(input);
+  for (const key of ["cacheDir", "mirror"]) {
+    if (input[key] === undefined) continue;
+    if (typeof input[key] !== "string" || (key === "mirror" && !input[key].trim())) {
+      fail("INVALID_INPUT", "Invalid embedding " + key);
+    }
+    config[key] = input[key];
+  }
+  return config;
+}
+
 export function modelSignature(config) {
   return createHash("sha256").update(JSON.stringify(normalizeConfig(config))).digest("hex");
 }

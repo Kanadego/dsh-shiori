@@ -785,7 +785,7 @@ test("T08 重开/换模型/压缩跨实例重建复用绑定并复核权限；�
     });
     assert.deepEqual(turn0Inv1.hookResult, {});
 
-    // 真正下一用户轮（即使内容尚未外部修改）必须正常注入
+    // 真正下一用户轮：人设与 Core 均未变化且无 Spark 命中，不得重复全量注入
     const nextUserTurn = await adapter1.handlePreInvocation({
       hookEventName: "PreInvocation",
       conversationId: "s-life",
@@ -794,8 +794,8 @@ test("T08 重开/换模型/压缩跨实例重建复用绑定并复核权限；�
       invocationNum: 0,
       initialNumSteps: 3,
     });
-    assert.equal(nextUserTurn.decision, "injected");
-    assert.match(nextUserTurn.hookResult.injectSteps[0].systemMessage.systemMessage, /Alpha V1/);
+    assert.equal(nextUserTurn.decision, "dedup-unchanged");
+    assert.deepEqual(nextUserTurn.hookResult, {});
 
     // 外部编辑人设与 Core 为 V2
     await fsp.writeFile(path.join(dataRoot, "persona", "alpha.md"), "# Alpha V2", "utf8");
@@ -1310,6 +1310,220 @@ test("AG-Bug-5 契约回归：controlled 模式下压缩注入保持 adoptedPers
     assert.match(soulNew.content, /MID-SESSION-V2-DISK/);
   } finally {
     if (writeCoord) await writeCoord.stop();
+    await fsp.rm(base, RM_OPTS);
+  }
+});
+
+test("AG 增量注入与真实 CHECKPOINT 压缩检测：稳态零重注、Core/Spark 仅增量、压缩后重注锁存人设、旧状态平滑兼容", async () => {
+  const base = await fsp.mkdtemp(path.join(tmpdir(), "ag-delta-compact-"));
+  try {
+    const dataRoot = path.join(base, "data");
+    const agStateDir = path.join(base, "ag-state");
+    const projA = await fsp.realpath(await fsp.mkdir(path.join(base, "proj-a"), { recursive: true }).then(() => path.join(base, "proj-a")));
+    const transcriptPath = path.join(base, "transcript.jsonl");
+    await fsp.mkdir(path.join(dataRoot, "persona"), { recursive: true });
+    await fsp.mkdir(path.join(dataRoot, "scopes", "alpha", "topics"), { recursive: true });
+    await fsp.mkdir(path.join(dataRoot, "sparks", "scopes", "alpha"), { recursive: true });
+    await fsp.writeFile(path.join(dataRoot, "persona", "alpha.md"), "# Alpha V1\nPERSONA-LATCHED-UNIQUE\n", "utf8");
+    await fsp.writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "# Core V1\nCORE-V1-BODY\n", "utf8");
+    await fsp.writeFile(path.join(dataRoot, "sparks", "scopes", "alpha", "sparks.json"), JSON.stringify({
+      kind: "shiori-sparks-scope",
+      scopeId: "alpha",
+      cards: {
+        "spk-delta-01": {
+          id: "spk-delta-01",
+          scopeId: "alpha",
+          title: "Delta Spark",
+          summary: "专门测试仅注入 Spark 增量",
+          triggers: ["量子香蕉"],
+          entities: [],
+          links: [],
+          content: "SPARK-DELTA-ONLY-BODY",
+          vitality: 80,
+          state: "active",
+          revision: 1,
+          updatedAt: "2026-12-26T00:00:00.000Z",
+        },
+      },
+    }, null, 2), "utf8");
+    await fsp.writeFile(transcriptPath, `${JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "hi" })}\n`, "utf8");
+
+    const policy = createMemoryBindingPolicy({ defaultByWorkspace: new Map([[projA, "alpha"]]) });
+    const adapter = createAntigravityAdapter({
+      bindingPolicy: policy,
+      reader: createAntigravityReader({ dataRoot }),
+      toolMode: "standard",
+      stateDir: agStateDir,
+      l2Enabled: true,
+    });
+
+    // 1) SessionStart 一次性注入完整 L0 + L1
+    const start = await adapter.handleSessionStart({
+      hookEventName: "SessionStart",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+    });
+    assert.equal(start.decision, "bound");
+    const startMsg = start.hookResult.injectSteps[0].systemMessage.systemMessage;
+    assert.match(startMsg, /PERSONA-LATCHED-UNIQUE/);
+    assert.match(startMsg, /CORE-V1-BODY/);
+
+    // 2) Turn 1 首轮 PreInvocation 去重；Turn 2 稳态零重注
+    const t1 = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 2,
+      lastUserInput: "普通寒暄",
+    });
+    assert.equal(t1.decision, "dedup-session-start");
+    assert.deepEqual(t1.hookResult, {});
+
+    const t2 = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 4,
+      lastUserInput: "第二轮普通对话",
+    });
+    assert.equal(t2.decision, "dedup-unchanged");
+    assert.deepEqual(t2.hookResult, {});
+
+    // 3) 仅命中 L2 Spark 时：只注入 Spark 片段，绝不重复注入 L0 人设或 L1 Core
+    const t3Spark = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 6,
+      lastUserInput: "帮我查一下量子香蕉",
+    });
+    assert.equal(t3Spark.decision, "injected");
+    const sparkMsg = t3Spark.hookResult.injectSteps[0].systemMessage.systemMessage;
+    assert.match(sparkMsg, /Delta Spark|SPARK-DELTA-ONLY-BODY|专门测试仅注入 Spark 增量/);
+    assert.doesNotMatch(sparkMsg, /<!-- shiori:persona -->/);
+    assert.doesNotMatch(sparkMsg, /PERSONA-LATCHED-UNIQUE/);
+    assert.doesNotMatch(sparkMsg, /<!-- shiori:core -->/);
+
+    // 4) 磁盘人设与 Core 同时变更：正常轮次仅增量注入新版 L1 Core，绝不重复注入 L0 人设
+    await fsp.writeFile(path.join(dataRoot, "persona", "alpha.md"), "# Alpha V2\nPERSONA-V2-NEW\n", "utf8");
+    await fsp.writeFile(path.join(dataRoot, "scopes", "alpha", "core.md"), "# Core V2\nCORE-V2-UPDATED\n", "utf8");
+    const t4Core = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 9,
+      lastUserInput: "继续干活",
+    });
+    assert.equal(t4Core.decision, "injected");
+    const coreOnlyMsg = t4Core.hookResult.injectSteps[0].systemMessage.systemMessage;
+    assert.match(coreOnlyMsg, /<!-- shiori:core -->/);
+    assert.match(coreOnlyMsg, /CORE-V2-UPDATED/);
+    assert.doesNotMatch(coreOnlyMsg, /<!-- shiori:persona -->/);
+    assert.doesNotMatch(coreOnlyMsg, /PERSONA-LATCHED-UNIQUE/);
+    assert.doesNotMatch(coreOnlyMsg, /PERSONA-V2-NEW/);
+
+    // 紧接着下一轮 Core 未再变 -> 回到零重注
+    const t5Steady = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 12,
+      lastUserInput: "再说一句",
+    });
+    assert.equal(t5Steady.decision, "dedup-unchanged");
+    assert.deepEqual(t5Steady.hookResult, {});
+
+    // 5) 真实 Antigravity 轮中压缩：transcript.jsonl 出现 SYSTEM CHECKPOINT，即使 invocationNum > 0 也立即重注锁存 L0 V1 + 最新 L1 V2
+    await fsp.appendFile(
+      transcriptPath,
+      `${JSON.stringify({ step_index: 15, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction" })}\n`,
+      "utf8",
+    );
+    const midTurnAfterCheckpoint = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 1,
+      initialNumSteps: 16,
+      lastUserInput: "再说一句",
+    });
+    assert.equal(midTurnAfterCheckpoint.decision, "injected");
+    const cpMsg = midTurnAfterCheckpoint.hookResult.injectSteps[0].systemMessage.systemMessage;
+    assert.match(cpMsg, /<!-- shiori:persona -->/);
+    assert.match(cpMsg, /PERSONA-LATCHED-UNIQUE/, "压缩后必须恢复锁存人设 V1");
+    assert.doesNotMatch(cpMsg, /PERSONA-V2-NEW/, "老会话压缩后不得漂移到新人设 V2");
+    assert.match(cpMsg, /CORE-V2-UPDATED/, "压缩后必须携带最新 Core V2");
+
+    // 同一压缩点之后的下一次同轮调用与下一普通轮次均不再重复注入
+    const afterCpFollowup = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 2,
+      initialNumSteps: 18,
+    });
+    assert.equal(afterCpFollowup.decision, "dedup-same-turn");
+    assert.deepEqual(afterCpFollowup.hookResult, {});
+
+    const afterCpNextTurn = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 20,
+      lastUserInput: "压缩后正常下一轮",
+    });
+    assert.equal(afterCpNextTurn.decision, "dedup-unchanged");
+    assert.deepEqual(afterCpNextTurn.hookResult, {});
+
+    // 6) 旧版 ag-sessions 状态文件平滑兼容（不含 baselineInjected / lastInjectedCoreDigest）
+    const sessionFiles = await fsp.readdir(path.join(agStateDir, "ag-sessions"));
+    assert.equal(sessionFiles.length, 1);
+    const stateFile = path.join(agStateDir, "ag-sessions", sessionFiles[0]);
+    const saved = JSON.parse(await fsp.readFile(stateFile, "utf8"));
+    delete saved.baselineInjected;
+    delete saved.lastInjectedCoreDigest;
+    const expectedLegacyMsg = `<!-- shiori:persona -->\n# Alpha V1\nPERSONA-LATCHED-UNIQUE\n\n<!-- shiori:core -->\n# Core V2\nCORE-V2-UPDATED`;
+    const { createHash } = await import("node:crypto");
+    saved.lastInjectedDigest = createHash("sha256").update(expectedLegacyMsg, "utf8").digest("hex");
+    await fsp.writeFile(stateFile, `${JSON.stringify(saved, null, 2)}\n`, "utf8");
+
+    const legacyNext = await adapter.handlePreInvocation({
+      hookEventName: "PreInvocation",
+      conversationId: "s-delta",
+      rootConversationId: "s-delta",
+      workspacePaths: [projA],
+      transcriptPath,
+      invocationNum: 0,
+      initialNumSteps: 25,
+      lastUserInput: "升级后首轮",
+    });
+    assert.equal(legacyNext.decision, "dedup-unchanged");
+    assert.deepEqual(legacyNext.hookResult, {});
+  } finally {
     await fsp.rm(base, RM_OPTS);
   }
 });

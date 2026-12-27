@@ -139,10 +139,18 @@ export async function atomicReplace(filePath, data) {
   );
   try {
     await writeFileSynced(tmp, data);
-    try {
-      await fsp.rename(tmp, filePath);
-    } catch (err) {
-      throw wrapIoError(`rename ${filePath}`, err);
+    // Windows 的并发读句柄可能短暂阻止替换。只重试同一临时文件的原子改名，
+    // 不删除目标、不重放业务操作。持续占用或权限不足仍向调用方报告原始错误。
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fsp.rename(tmp, filePath);
+        break;
+      } catch (err) {
+        if (process.platform !== 'win32' || attempt >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) {
+          throw wrapIoError(`rename ${filePath}`, err);
+        }
+        await new Promise(resolve => setTimeout(resolve, 5 * (2 ** attempt)));
+      }
     }
   } finally {
     await fsp.unlink(tmp).catch(() => {});

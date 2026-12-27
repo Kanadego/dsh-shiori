@@ -28,7 +28,7 @@ test("小库、向导关闭后与已有分组可持续分析，忽略按来源�
     kind: "group-adjustment", action: "create-and-move", topicKeys: item.keys, title: item.title, summary: item.summary,
     expectedBinding: first.binding, expectedSignature: dir.review.signature,
   });
-  await add("other", "琥珀");
+  await add("other", "小满");
   const current = await review();
   assert.equal(current.review.items[0].ignored, true);
   await assert.rejects(preview(first), { code: "REVISION_CONFLICT" });

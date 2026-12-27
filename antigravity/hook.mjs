@@ -86,6 +86,17 @@ function hasValidV07LibrarySync(dirPath) {
   }
 }
 
+// Bound both hand-edited settings and changes from the panel to the same recall limits.
+export function sparkBudgetSettings(cfg = {}) {
+  const source = cfg.sparkBudgets ?? {};
+  const within = (n, min, max, fallback) => Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+  return {
+    seedCount: within(source.seedCount, 1, 3, 3),
+    linkCount: within(source.linkCount, 0, 2, 2),
+    maxChars: within(source.maxChars, 1, 6000, 600),
+  };
+}
+
 export function resolveRuntimeSettings(env = process.env) {
   const cfg = readAntigravityConfig(env);
   const suggestedDataRoot = resolveSuggestedDataRoot(env);
@@ -223,6 +234,7 @@ export async function createHookRuntimeFromEnv(env = process.env) {
     storeId,
     stateDir: settings.stateDir,
     l2Enabled: settings.l2Enabled,
+    sparkBudgets: sparkBudgetSettings(settings.cfg),
   });
 }
 

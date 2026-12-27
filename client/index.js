@@ -38,6 +38,7 @@ window.__ModuleLoader__.load({
     var CSS = ".dshi_root{--dshi-accent:#e5484d;--dshi-safe:var(--dsw-alias-state-success-primary,#1a7f37);--dshi-warn:#b45309;--dshi-danger:var(--dsw-alias-state-error-primary,#f85149);--dshi-accent-a:#e5484d;--dshi-accent-b:#f5b83d;--dshi-gold-ink:#c98a1b;--dshi-l0:#e5484d;--dshi-l1:#d99a1f;--dshi-l2:#2f9e6b;--dshi-l3:#8b5cf6;--dshi-l0-soft:rgba(229,72,77,.16);--dshi-l1-soft:rgba(217,154,31,.18);--dshi-l2-soft:rgba(47,158,107,.16);--dshi-l3-soft:rgba(139,92,246,.16);--dshi-bg-panel:var(--dsw-alias-bg-layer-2,transparent);--dshi-bg-card:var(--dsw-alias-bg-layer-3,#fff);--dshi-text:var(--dsw-alias-label-primary);--dshi-text-dim:var(--dsw-alias-label-tertiary,#8b93a1);--dshi-stroke:1px solid var(--dsw-alias-border-l2,#dce2eb);--dshi-radius:10px;--dshi-radius-sm:8px;--dshi-radius-pill:999px;--dshi-space:12px;--dshi-space-sm:8px;--dshi-space-xs:4px;--dshi-font:13px;--dshi-font-sm:12px;--dshi-font-xs:11px;--dshi-font-title:14px}" +
       ".dshi_root{max-width:860px;display:flex;flex-direction:column;gap:12px;font-size:13px;line-height:1.65;color:var(--dsw-alias-label-primary)}" +
       ".dshi_root *{box-sizing:border-box;min-width:0}" +
+      ".dshi_titleSub{font-size:11px;font-weight:400;color:var(--dsw-alias-label-tertiary)}" +
       ".dshi_tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--dsw-alias-border-l2,#dce2eb);padding-bottom:6px}" +
       ".dshi_tab{border:1px solid transparent;background:none;color:var(--dsw-alias-label-secondary);border-radius:8px;padding:4px 12px;font:inherit;font-size:12px;cursor:pointer}" +
       ".dshi_tab:hover:not(:disabled){color:var(--dsw-alias-label-primary)}" +
@@ -10463,7 +10464,7 @@ window.__ModuleLoader__.load({
           historyTab: "all", historyPage: 1, diagTab: "never", diagNeverPage: 1, diagLowPage: 1, diagRoundsPage: 1,
           sharingPage: 1, settingsTab: "general",
           selectedGroup: "all", selectedTopicId: "", topicSearch: "", topicExpanded: false,
-          graphActiveCluster: null, graphZoom: 1, selectedSparkId: "", linkPickMode: false, linkSourceId: null, linkPickedTargetId: null, linkRelDraft: "", lastLinkUndo: null,
+          graphActiveCluster: null, graphCamera: {}, selectedSparkId: "", linkPickMode: false, linkSourceId: null, linkPickedTargetId: null, linkRelDraft: "", lastLinkUndo: null,
           selectedConflictId: "", conflictPreviewChoice: "keep-current", simulateStaleRace: false, staleBannerText: "",
           curationFilter: "全部",
           personaDrafts: {}, coreDrafts: {}, draftSeq: 0,
@@ -10496,7 +10497,7 @@ window.__ModuleLoader__.load({
 
     function v07BuildGraphView(gFull, gLevel, clusterDetails) {
       var rawClusters = Array.isArray(gLevel && gLevel.clusters) ? gLevel.clusters : [];
-      var membership = {};
+      var membership = Object.create(null);
       (Array.isArray(clusterDetails) ? clusterDetails : []).forEach(function (detail) {
         if (detail && Array.isArray(detail.nodes)) {
           detail.nodes.forEach(function (n) {
@@ -10508,31 +10509,22 @@ window.__ModuleLoader__.load({
         return {
           id: String(c.key || c.id || ("c" + i)),
           name: c.label || c.name || "主题簇",
-          count: c.count,
-          color: i === 0 ? "#c11b28" : i === 1 ? "#08755b" : "#6d4bd1",
-          soft: i === 0 ? "#f5d9dc" : i === 1 ? "#d7efe8" : "#e7ddf8",
-          x: 140 + (i % 3) * 210,
-          y: 120 + Math.floor(i / 3) * 140
+          count: c.count
         };
       });
       if (!sparkClusters.length) {
-        sparkClusters = [{ id: "all", name: "全部闪回", color: "#c11b28", soft: "#f5d9dc", x: 170, y: 150 }];
+        sparkClusters = [{ id: "all", name: "全部闪回" }];
       }
       var rawNodes = Array.isArray(gFull && gFull.nodes) ? gFull.nodes : [];
       var rawEdges = Array.isArray(gFull && gFull.edges) ? gFull.edges : [];
-      var perCluster = {};
       var sparks = rawNodes.map(function (n) {
         var cid = membership[String(n.id)] || sparkClusters[0].id;
-        perCluster[cid] = (perCluster[cid] || 0) + 1;
-        var idx = perCluster[cid] - 1;
         var hasContent = typeof n.content === "string";
         return {
           id: String(n.id),
           cluster: cid,
           title: n.title || "闪回卡片",
           vitality: n.vitality || "ephemeral",
-          x: 120 + (idx % 4) * 140,
-          y: 100 + Math.floor(idx / 4) * 130,
           triggers: Array.isArray(n.triggers) ? n.triggers.slice() : [],
           summary: typeof n.summary === "string" ? n.summary : "",
           content: hasContent ? n.content : null,
@@ -10774,6 +10766,36 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // 初次加载和重新检查共享转换逻辑。新组只有拟用名称和简介，标识由服务端预览时分配。
+    function v07ReviewSuggestions(model, review) {
+      model._reviewSignature = review.signature || "";
+      model.suggestions = (Array.isArray(review.items) ? review.items : []).map(function (it) {
+        var keys = Array.isArray(it.keys) ? it.keys : [];
+        var group = model.topicGroups.find(function (g) { return g.id === it.target; });
+        var suggestion = v07NormSuggestion({
+          id: it.id, kind: it.kind || "other", category: it.kind === "cold" ? "unused" : it.kind,
+          title: it.title || it.summary || "整理建议", status: it.ignored ? "ignored" : "pending",
+          targetGroupId: group ? group.id : "",
+          targetGroupName: it.kind === "create" ? it.title : group && group.name,
+          groupDesc: it.kind === "create" ? it.summary : group && group.summary,
+          targetTopicId: it.kind === "shorten" ? it.target || keys[0] : "",
+          delta: it.stats && -it.stats.delta,
+          items: keys.map(function (k, idx) {
+            var topic = model.topics.find(function (t) { return t.id === k; });
+            var usage = Array.isArray(it.usage) && it.usage.find(function (u) { return u.key === k; });
+            return { key: k, title: topic ? topic.title : k, summary: topic ? topic.summary : "",
+              group: topic ? topic.group : null, reads: usage ? usage.reads : undefined, checked: idx === 0 };
+          })
+        });
+        if (it.kind === "choose") {
+          suggestion.alternatives = model.topicGroups.filter(function (g) {
+            return Array.isArray(it.alternatives) && it.alternatives.includes(g.id);
+          });
+        }
+        return suggestion;
+      });
+    }
+
     function v07AdoptConflicts(S, raw, opts) {
       var value = v07Unwrap(raw);
       var list = Array.isArray(value) ? value : (value && Array.isArray(value.conflicts) ? value.conflicts : null);
@@ -10962,13 +10984,7 @@ window.__ModuleLoader__.load({
         Ss.topics = Ss.topics.filter(function (x) { return !!seenTopicKeys[x.id]; });
       }
       var review = dir.review && typeof dir.review === "object" ? dir.review : {};
-      Ss._reviewSignature = review.signature || "";
-      Ss.suggestions = (Array.isArray(review.items) ? review.items : []).map(function (it) {
-        var kind = it.kind === "shorten" ? "shorten" : "move";
-        var tg = Ss.topicGroups.find(function (g) { return g.id === (it.target || ""); });
-        var tKey = it.kind === "shorten" ? String(it.target || (Array.isArray(it.keys) ? it.keys[0] : "")) : "";
-        return v07NormSuggestion({ id: it.id, kind: kind, category: kind, targetGroupId: tg ? tg.id : (it.target || ""), targetGroupName: tg ? tg.name : kind === "move" ? "分组" : "", targetTopicId: tKey, title: it.title || it.summary || (kind === "shorten" ? "精简专题简介" : "整理归组建议"), groupDesc: tg ? tg.summary || "" : "", delta: it.stats && it.stats.delta || 0, status: it.ignored ? "ignored" : "pending", items: (Array.isArray(it.keys) ? it.keys : []).map(function (k, idx) { var tt = Ss.topics.find(function (x) { return x.id === k; }); var use = Array.isArray(it.usage) ? it.usage.find(function (u) { return u.key === k; }) : null; return { key: k, title: tt ? tt.title : k, summary: tt ? tt.summary : "", group: tt ? tt.group : null, reads: use ? use.reads : undefined, checked: idx === 0 }; }) });
-      });
+      v07ReviewSuggestions(Ss, review);
     }
 
     function V07Panel(p) {
@@ -10977,6 +10993,7 @@ window.__ModuleLoader__.load({
       if (!modelRef.current) modelRef.current = v07FreshModel(p);
       var dialogRef = useRef(null);
       var toastRef = useRef([]);
+      var toastSeq = useRef(0);
       var tickState = useState(0);
       var setTick = tickState[1];
       var S = modelRef.current;
@@ -10985,9 +11002,21 @@ window.__ModuleLoader__.load({
       var sid = (p && p.sessionId) || S.ui.sessionId || "";
 
       function paint() { setTick(function (n) { return n + 1; }); }
+      function dismissToast(entry) {
+        var index = toastRef.current.indexOf(entry);
+        if (index < 0) return;
+        clearTimeout(entry.timer);
+        toastRef.current.splice(index, 1);
+        if (aliveRef.current) paint();
+      }
       function toast(text, tone) {
-        toastRef.current = toastRef.current.slice(-3);
-        toastRef.current.push({ text: String(text), tone: tone || "ok" });
+        if (!aliveRef.current) return;
+        var queue = toastRef.current;
+        if (queue.length >= 4) clearTimeout(queue.shift().timer);
+        var entry = { id: ++toastSeq.current, text: String(text), tone: tone || "ok" };
+        var ttl = entry.tone === "err" ? TOAST_TTL.error : entry.tone === "warn" ? TOAST_TTL.warn : TOAST_TTL.success;
+        entry.timer = setTimeout(function () { dismissToast(entry); }, ttl);
+        queue.push(entry);
         paint();
       }
       function openDialog(kind, data) { dialogRef.current = { kind: kind, data: data || {} }; paint(); }
@@ -11235,13 +11264,7 @@ window.__ModuleLoader__.load({
         });
         var review = dir.review && typeof dir.review === "object" ? dir.review : {};
         S._reviewMode = "all";
-        S._reviewSignature = review.signature || "";
-        S.suggestions = (Array.isArray(review.items) ? review.items : []).map(function (it) {
-          var kind = it.kind === "shorten" ? "shorten" : "move";
-          var tg = S.topicGroups.find(function (g) { return g.id === (it.target || ""); });
-          var tKey = it.kind === "shorten" ? String(it.target || (Array.isArray(it.keys) ? it.keys[0] : "")) : "";
-          return v07NormSuggestion({ id: it.id, kind: kind, category: kind, targetGroupId: tg ? tg.id : (it.target || ""), targetGroupName: tg ? tg.name : kind === "move" ? "分组" : "", targetTopicId: tKey, title: it.title || it.summary || (kind === "shorten" ? "精简专题简介" : "整理归组建议"), groupDesc: tg ? tg.summary || "" : "", delta: it.stats && it.stats.delta || 0, status: it.ignored ? "ignored" : "pending", items: (Array.isArray(it.keys) ? it.keys : []).map(function (k, idx) { var t = S.topics.find(function (x) { return x.id === k; }); var use = Array.isArray(it.usage) ? it.usage.find(function (u) { return u.key === k; }) : null; return { key: k, title: t ? t.title : k, summary: t ? t.summary : "", group: t ? t.group : null, reads: use ? use.reads : undefined, checked: idx === 0 }; }) });
-        });
+        v07ReviewSuggestions(S, review);
         var builtGraph = v07BuildGraphView(gFull, gLevel, clusterDetails);
         S.sparkClusters = builtGraph.sparkClusters;
         S.sparks = builtGraph.sparks;
@@ -11438,7 +11461,11 @@ window.__ModuleLoader__.load({
           paint();
         }
         loadAll();
-        return function () { aliveRef.current = false; };
+        return function () {
+          aliveRef.current = false;
+          toastRef.current.forEach(function (entry) { clearTimeout(entry.timer); });
+          toastRef.current = [];
+        };
       }, []);
 
       useEffect(function () {
@@ -11619,7 +11646,7 @@ window.__ModuleLoader__.load({
       }
       function resetTransientSparkUi() {
         ui.graphActiveCluster = null;
-        ui.graphZoom = 1;
+        ui.graphCamera = {};
         ui.selectedSparkId = "";
         ui.linkPickMode = false;
         ui.linkSourceId = null;
@@ -12675,9 +12702,148 @@ window.__ModuleLoader__.load({
       function manualOf(s) { return Array.isArray(s && s.manualLinks) ? s.manualLinks : []; }
       function targetOf(l) { return l && typeof l === "object" ? String(l.target !== undefined ? l.target : (l.toId !== undefined ? l.toId : l.to || "")) : String(l || ""); }
       function autoOf(s) { return Array.isArray(s && s.autoLinks) ? s.autoLinks.map(function (l) { return typeof l === "object" ? String(l.target || l.id || "") : String(l); }) : []; }
-      function clusterPos(c, idx) {
-        return { x: Number(c && c.x !== undefined ? c.x : 110 + (idx % 3) * 225), y: Number(c && c.y !== undefined ? c.y : 190) };
+      // Shared by both self-contained panels. Keep in sync with the other host (see spark-map.test.mjs).
+      function sparkMap(svg, opts) {
+        var { cards, clusters, focus, all, selected, source, target, enter, pick, camera, scope } = opts;
+        var overview = !focus && !all;
+        var byId = new Map(cards.map(function (c) { return [c.id, c]; }));
+        var counts = new Map();
+        cards.forEach(function (c) { counts.set(c.cluster, (counts.get(c.cluster) || 0) + 1); });
+        var nodes = new Map(), lines = new Map();
+        function node(item, group) {
+          var id = (group ? "group:" : "card:") + item.id;
+          if (!nodes.has(id)) nodes.set(id, { id: id, item: item, group: group, count: group ? counts.get(item.id) || 0 : 1, degree: 0 });
+          return nodes.get(id);
+        }
+        var groups = new Map(clusters.map(function (g) { return [g.id, g]; }));
+        if (overview) clusters.forEach(function (g) { if (counts.has(g.id)) node(g, true); });
+        function visible(c) { return all || (focus && focus.id === c.cluster); }
+        if (!overview) cards.forEach(function (c) { if (visible(c)) node(c, false); });
+        function endpoint(c) {
+          var g = groups.get(c.cluster);
+          return visible(c) ? node(c, false) : g && node(g, true);
+        }
+        cards.forEach(function (c) {
+          function link(raw, manual) {
+            var other = byId.get(typeof raw === "string" ? raw : raw && raw.target);
+            if (!other || (!overview && !visible(c) && !visible(other))) return;
+            var a = endpoint(c), b = endpoint(other);
+            if (!a || !b || a === b) return;
+            var key = JSON.stringify([a.id, b.id].sort());
+            if (!lines.has(key)) {
+              a.degree++; b.degree++;
+              lines.set(key, { a: a, b: b, manual: manual });
+            } else if (manual) lines.get(key).manual = true;
+          }
+          (c.manualLinks || []).forEach(function (l) { link(l, true); });
+          (c.autoLinks || []).forEach(function (l) { link(l, false); });
+        });
+
+        // Put the largest groups and the most connected cards near the centre. Reserve
+        // space for the entire label, not just the disc. Spatial bins bound collision work.
+        var sorted = Array.from(nodes.values()).sort(function (a, b) {
+          return b.count - a.count || b.degree - a.degree || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+        });
+        var colors = ["#ce3b4b", "#168974", "#8065ce", "#cc7b30", "#4482bc", "#af527f"];
+        var bins = new Map(), cursor = 0, left = 0, right = 0, top = 0, bottom = 0;
+        function overlaps(n) {
+          var bx = Math.floor(n.x / 200), by = Math.floor(n.y / 160);
+          for (var x = bx - 1; x <= bx + 1; x++) {
+            for (var y = by - 1; y <= by + 1; y++) {
+              var box = bins.get(x + "," + y);
+              if (box && box.some(function (m) {
+                return Math.abs(n.x - m.x) < n.w + m.w && Math.abs(n.y - m.y) < n.h + m.h;
+              })) return true;
+            }
+          }
+          var key = bx + "," + by;
+          if (!bins.has(key)) bins.set(key, []);
+          bins.get(key).push(n);
+          return false;
+        }
+        sorted.forEach(function (n, i) {
+          n.color = n.group ? colors[i % colors.length] : "#ce3b4b";
+          n.r = n.group ? Math.min(35, 15 + Math.sqrt(n.count) * 4) : Math.min(15, 9 + Math.sqrt(n.degree) * 2);
+          n.title = (n.group ? (overview ? "" : "跨簇 · ") + n.item.name : n.item.title) || "未命名";
+          var chars = Array.from(n.title), length = 0, label = "";
+          for (var ch of chars) {
+            var size = /[a-z0-9 ._-]/.test(ch) ? 8 : 14;
+            if (length + size > (n.group ? 116 : 144)) { label += "…"; length += 14; break; }
+            length += size; label += ch;
+          }
+          n.label = label;
+          n.w = Math.max(n.r + 17, length / 2 + 12);
+          n.h = n.r + 25;
+          do {
+            var angle = cursor * 2.399963229728653;
+            var dist = Math.sqrt(cursor++) * 22;
+            n.x = Math.round(Math.cos(angle) * dist * 1.65);
+            n.y = Math.round(Math.sin(angle) * dist * 0.76);
+          } while (overlaps(n));
+          left = Math.min(left, n.x - n.w); right = Math.max(right, n.x + n.w);
+          top = Math.min(top, n.y - n.h); bottom = Math.max(bottom, n.y + n.h);
+          n.cy = n.y - 10;
+        });
+
+        var children = [];
+        lines.forEach(function (edge, key) {
+          var a = edge.a, b = edge.b;
+          children.push(svg("line", { key: "line" + key, x1: a.x, y1: a.cy, x2: b.x, y2: b.cy,
+            stroke: edge.manual ? "#ce6372" : "var(--dim)", strokeWidth: edge.manual ? 1.8 : 1.2,
+            strokeDasharray: edge.manual ? null : "5 5", opacity: edge.manual ? 0.75 : 0.52 }));
+        });
+        sorted.forEach(function (n) {
+          var id = n.item.id, active = !n.group && (id === selected || id === source || id === target);
+          var ring = n.group ? n.color : (["evergreen", "long"].includes(n.item.vitality) ? "#52b788" : "#60a5fa");
+          function choose() { if (n.group) enter(id); else pick(id); }
+          var attrs = { key: n.id, className: "g-node", role: "button", tabIndex: 0,
+            transform: "translate(" + n.x + " " + n.cy + ")", style: { cursor: "pointer" },
+            "aria-label": n.title, onClick: choose, onKeyDown: function (e) {
+              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose(); }
+            } };
+          attrs[n.group ? "data-enter-cluster" : "data-pick-spark"] = id;
+          children.push(svg("g", attrs,
+            svg("title", {}, n.title),
+            svg("circle", { r: n.r + 6, fill: n.color, fillOpacity: active ? .22 : .09,
+              stroke: active ? (id === target ? "#168974" : n.color) : "none", strokeWidth: 1.6 }),
+            svg("circle", { r: n.r, fill: n.group ? "var(--paper)" : ring, stroke: ring, strokeWidth: 1.8 }),
+            svg("circle", { r: n.group ? n.r - 3 : n.r * .5, fill: n.group ? n.color : "var(--paper)", fillOpacity: n.group ? .94 : .86 }),
+            n.group ? svg("text", { y: 4.5, textAnchor: "middle", fontSize: 13, fontWeight: 700, fill: "#fff" }, String(n.count)) : null,
+            svg("text", { y: n.r + 22, textAnchor: "middle", fill: "var(--text)", stroke: "var(--bg)",
+              strokeWidth: 4, paintOrder: "stroke", fontSize: 13, fontWeight: active ? 700 : 500 }, n.label)
+          ));
+        });
+
+        var scene = JSON.stringify([scope, focus && focus.id, all]);
+        function reset() { Object.assign(camera, { scene: scene, x: 0, y: 0, zoom: 1, drag: null }); }
+        if (camera.scene !== scene) reset();
+        function zoomBy(factor) { camera.zoom = Math.max(.5, Math.min(12, camera.zoom * factor)); }
+        function view() {
+          var w = Math.max(680, right - left + 32) / camera.zoom, h = Math.max(340, bottom - top + 28) / camera.zoom;
+          return [(left + right - w) / 2 + camera.x, (top + bottom - h) / 2 + camera.y, w, h].join(" ");
+        }
+        var canvas = svg("svg", { viewBox: view(), role: "group", "aria-label": "闪回图谱，拖动空白处平移",
+          style: { width: "100%", height: "clamp(330px, 55vh, 720px)", display: "block", cursor: "grab", touchAction: "none", userSelect: "none" },
+          onPointerDown: function (e) {
+            if (e.button !== 0 || e.target.closest(".g-node")) return;
+            var element = e.currentTarget, matrix = element.getScreenCTM();
+            if (!matrix || !matrix.a) return;
+            element.setPointerCapture(e.pointerId);
+            camera.drag = { pointer: e.pointerId, x: e.clientX, y: e.clientY, ox: camera.x, oy: camera.y, scale: matrix.a };
+            element.style.cursor = "grabbing";
+          },
+          onPointerMove: function (e) {
+            var d = camera.drag;
+            if (!d || d.pointer !== e.pointerId) return;
+            camera.x = d.ox - (e.clientX - d.x) / d.scale;
+            camera.y = d.oy - (e.clientY - d.y) / d.scale;
+            e.currentTarget.setAttribute("viewBox", view());
+          },
+          onLostPointerCapture: function (e) { camera.drag = null; e.currentTarget.style.cursor = "grab"; }
+        }, children);
+        return { canvas: canvas, zoomBy: zoomBy, reset: reset, percent: Math.round(camera.zoom * 100) + "%" };
       }
+      // End shared spark map.
       function enterCluster(id) {
         var previewP = getPreviewPersonaObj();
         var isPreviewOther = isPreviewingOtherPersona(previewP);
@@ -12688,7 +12854,7 @@ window.__ModuleLoader__.load({
           first = activeSparks.find(function (s) { return s.cluster === id; });
           if (first) ui.selectedSparkId = first.id;
         }
-        ui.graphZoom = 1;
+        ui.graphCamera = {};
         paint();
         if (first && first._detailState === "unloaded") {
           loadSparkDetail(first, isPreviewOther && previewP.cardRef ? { cardRef: previewP.cardRef } : undefined);
@@ -12880,124 +13046,18 @@ window.__ModuleLoader__.load({
         var canLink = canAdmin() && !isPreviewOther;
         var activeCl = ui.graphActiveCluster ? activeClusters.find(function (c) { return c.id === ui.graphActiveCluster; }) : null;
         var selectedSpark = activeSparks.find(function (s) { return s.id === ui.selectedSparkId; }) || activeSparks[0] || null;
-        var positions = {};
-        activeClusters.forEach(function (c, idx) { positions[c.id] = clusterPos(c, idx); });
-        var clusterPairCount = {};
-        var seenPairs = {};
-        activeSparks.forEach(function (s) {
-          var targets = manualOf(s).map(targetOf).concat(autoOf(s));
-          targets.forEach(function (tid) {
-            var t = activeSparks.find(function (x) { return x.id === tid; });
-            if (!t || !s.cluster || !t.cluster || t.cluster === s.cluster) return;
-            var pk = [s.id, t.id].sort().join("::");
-            if (seenPairs[pk]) return;
-            seenPairs[pk] = true;
-            var ck = [s.cluster, t.cluster].sort().join("::");
-            clusterPairCount[ck] = (clusterPairCount[ck] || 0) + 1;
-          });
+        var graph = sparkMap(h, {
+          cards: activeSparks, clusters: activeClusters, focus: activeCl, all: false,
+          scope: previewPersonaObj && previewPersonaObj.id, selected: ui.selectedSparkId,
+          source: ui.linkSourceId, target: ui.linkPickedTargetId,
+          camera: ui.graphCamera || (ui.graphCamera = {}), enter: enterCluster, pick: pickSpark
         });
-        var svgKids = [];
         var sideCard = null;
-        var headLeft = null;
-        if (!activeCl) {
-          Object.keys(clusterPairCount).forEach(function (ck) {
-            var ids = ck.split("::");
-            var a = activeClusters.find(function (c) { return c.id === ids[0]; });
-            var b = activeClusters.find(function (c) { return c.id === ids[1]; });
-            if (!a || !b) return;
-            var ap = positions[a.id], bp = positions[b.id];
-            var mx = (ap.x + bp.x) / 2, my = (ap.y + bp.y) / 2;
-            svgKids.push(h("line", { key: "cl" + ck, x1: ap.x, y1: ap.y, x2: bp.x, y2: bp.y, stroke: "#d6a5a5", strokeWidth: 2, strokeDasharray: "6 4" }));
-            svgKids.push(h("rect", { key: "cr" + ck, x: mx - 28, y: my - 10, width: 56, height: 20, rx: 10, fill: "var(--paper)", stroke: "var(--line)" }));
-            svgKids.push(h("text", { key: "ct" + ck, x: mx, y: my + 4, textAnchor: "middle", fill: "var(--dim)", fontSize: 11 }, "跨簇 " + clusterPairCount[ck] + " 条"));
-          });
-          activeClusters.forEach(function (c) {
-            var pos = positions[c.id];
-            var cnt = activeSparks.filter(function (s) { return s.cluster === c.id; }).length;
-            svgKids.push(h("g", { key: "cl" + c.id, className: "g-node", "data-enter-cluster": c.id, onClick: function () { enterCluster(c.id); }, style: { cursor: "pointer" } },
-              h("circle", { cx: pos.x, cy: pos.y, r: 44, fill: c.soft || "#f3e8e8", stroke: c.color || "#c11b28", strokeWidth: 2 }),
-              h("circle", { cx: pos.x, cy: pos.y, r: 23, fill: c.color || "#c11b28", fillOpacity: 0.78 }),
-              h("text", { x: pos.x, y: pos.y + 4, textAnchor: "middle", fill: "#fff", fontSize: 13, fontWeight: 600 }, cnt + " 张"),
-              h("text", { x: pos.x, y: pos.y + 62, textAnchor: "middle", fill: "var(--text)", fontSize: 13, fontWeight: 600 }, c.name)
-            ));
-          });
-          sideCard = h("div", { className: "si-paper" },
-            h("h3", null, "主题簇总览"),
-            small(isPreviewOther ? "当前为只读预览：点击画布中任意圆簇可查看该人设卡的簇内卡片与连线。" : "点击画布中任意圆簇展开第二层，查看簇内卡片、跨簇连线，以及手动连线和解开连线。"),
-            h("div", { className: "si-stack", style: { gap: "6px" } }, activeClusters.map(function (c) {
-              var cnt = activeSparks.filter(function (s) { return s.cluster === c.id; }).length;
-              return btn([h("span", null, c.name), pill(cnt + " 张 ›", "gold")], function () { enterCluster(c.id); }, "si-btn", { key: "sb" + c.id, style: { justifyContent: "space-between" }, "data-enter-cluster": c.id });
-            }))
-          );
-          headLeft = [h("h2", { key: "gh" }, "闪回图谱"), btn("第一层：全部主题簇（点圆簇进入第二层）", function () {}, "si-btn link", { key: "back", style: { cursor: "default" }, disabled: true })];
-        } else {
+        var headLeft = [h("h2", { key: "gh" }, "闪回图谱"), small(activeSparks.length + " 张活跃卡片", { key: "count" })];
+        if (activeCl) {
           var members = activeSparks.filter(function (s) { return s.cluster === activeCl.id; });
-          var memberIds = {};
-          members.forEach(function (m) { memberIds[m.id] = true; });
           var cur = (selectedSpark && members.find(function (m) { return m.id === selectedSpark.id; })) || members[0] || null;
           if (cur) ui.selectedSparkId = cur.id;
-          var srcCard = ui.linkPickMode && canLink ? activeSparks.find(function (x) { return x.id === ui.linkSourceId; }) : null;
-          var pickedTarget = ui.linkPickMode && canLink && ui.linkPickedTargetId ? activeSparks.find(function (x) { return x.id === ui.linkPickedTargetId; }) : null;
-          var externalList = [];
-          var externalMap = {};
-          var internalEdges = [];
-          var crossEdges = [];
-          var seen = {};
-          members.forEach(function (s) {
-            manualOf(s).forEach(function (ml) {
-              var tid = targetOf(ml);
-              if (memberIds[tid]) {
-                var k = [s.id, tid].sort().join("-m-");
-                if (!seen[k]) { seen[k] = true; var tb = members.find(function (x) { return x.id === tid; }); if (tb) internalEdges.push({ a: s, b: tb, manual: true }); }
-              } else {
-                var t = activeSparks.find(function (x) { return x.id === tid; });
-                var extCl = t ? activeClusters.find(function (c) { return c.id === t.cluster; }) : null;
-                if (extCl && !externalMap[extCl.id]) {
-                  var ex = { cluster: extCl, x: 585, y: 115 + externalList.length * 145 };
-                  externalMap[extCl.id] = ex; externalList.push(ex);
-                }
-                if (extCl) crossEdges.push({ a: s, ext: externalMap[extCl.id], manual: true });
-              }
-            });
-            autoOf(s).forEach(function (tid) {
-              if (memberIds[tid]) {
-                var k = [s.id, tid].sort().join("-a-");
-                if (!seen[k]) { seen[k] = true; var tb = members.find(function (x) { return x.id === tid; }); if (tb) internalEdges.push({ a: s, b: tb, manual: false }); }
-              } else {
-                var t = activeSparks.find(function (x) { return x.id === tid; });
-                var extCl = t ? activeClusters.find(function (c) { return c.id === t.cluster; }) : null;
-                if (extCl && !externalMap[extCl.id]) {
-                  var ex = { cluster: extCl, x: 585, y: 115 + externalList.length * 145 };
-                  externalMap[extCl.id] = ex; externalList.push(ex);
-                }
-                if (extCl) crossEdges.push({ a: s, ext: externalMap[extCl.id], manual: false });
-              }
-            });
-          });
-          internalEdges.forEach(function (e, idx) {
-            svgKids.push(h("line", { key: "ie" + idx, x1: e.a.x, y1: e.a.y, x2: e.b.x, y2: e.b.y, stroke: "#d98a8a", strokeWidth: e.manual ? 2.1 : 1.5, strokeDasharray: e.manual ? undefined : "5 4" }));
-          });
-          crossEdges.forEach(function (e, idx) {
-            svgKids.push(h("line", { key: "ce" + idx, x1: e.a.x, y1: e.a.y, x2: e.ext.x - 56, y2: e.ext.y, stroke: e.ext.cluster.color || "#c11b28", strokeWidth: e.manual ? 2.1 : 1.6, strokeDasharray: e.manual ? undefined : "6 4", strokeOpacity: 0.75 }));
-          });
-          externalList.forEach(function (ex) {
-            svgKids.push(h("g", { key: "ext" + ex.cluster.id, className: "g-node", "data-enter-cluster": ex.cluster.id, onClick: function () { enterCluster(ex.cluster.id); }, style: { cursor: "pointer" } },
-              h("rect", { x: ex.x - 56, y: ex.y - 18, width: 112, height: 36, rx: 18, fill: ex.cluster.soft || "#f3e8e8", stroke: ex.cluster.color || "#c11b28", strokeWidth: 1.6, strokeDasharray: "4 3" }),
-              h("text", { x: ex.x, y: ex.y - 2, textAnchor: "middle", fill: "var(--text)", fontSize: 11, fontWeight: 600 }, "跨簇 → " + ex.cluster.name),
-              h("text", { x: ex.x, y: ex.y + 12, textAnchor: "middle", fill: "var(--dim)", fontSize: 10 }, "点此跳转")
-            ));
-          });
-          members.forEach(function (s) {
-            var isSrc = !!(srcCard && s.id === srcCard.id);
-            var isTgt = !!(pickedTarget && s.id === pickedTarget.id);
-            var on = !ui.linkPickMode && cur && s.id === cur.id;
-            var ring = isSrc ? "#c11b28" : (isTgt ? "#08755b" : ((s.vitality === "long" || s.vitality === "evergreen") ? "#52b788" : ((s.vitality === "short" || s.vitality === "ephemeral") ? "#60a5fa" : "#9ca3af")));
-            var rad = (on || isSrc || isTgt) ? 17 : 13;
-            svgKids.push(h("g", { key: "sp" + s.id, className: "g-node", "data-pick-spark": s.id, onClick: function () { pickSpark(s.id); }, style: { cursor: "pointer" } },
-              h("circle", { cx: s.x, cy: s.y, r: rad, fill: activeCl.color || "#c11b28", fillOpacity: 0.78, stroke: ring, strokeWidth: (on || isSrc || isTgt) ? 4 : 2.5 }),
-              h("text", { x: s.x + 20, y: s.y + 4, fill: "var(--text)", fontSize: 12, fontWeight: (on || isSrc || isTgt) ? 700 : 500 }, s.title + (isSrc ? "（起点）" : (isTgt ? "（终点）" : "")))
-            ));
-          });
           var directEdges = [];
           if (cur) {
             manualOf(cur).forEach(function (ml) {
@@ -13048,7 +13108,7 @@ window.__ModuleLoader__.load({
                   ]
             )
           ) : h("div", { className: "si-paper" }, small("这个主题簇里还没有闪回卡片。"));
-          headLeft = [btn("返回簇总览", function () { ui.graphActiveCluster = null; ui.graphZoom = 1; paint(); }, "si-btn", { key: "back", id: "btnGraphBack" }), small("全部 › " + activeCl.name, { key: "path" })];
+          headLeft = [btn("返回簇总览", function () { ui.graphActiveCluster = null; paint(); }, "si-btn", { key: "back", id: "btnGraphBack" }), small("全部 › " + activeCl.name, { key: "path" })];
         }
         var pickBar = null;
         if (ui.linkPickMode && ui.linkSourceId && canLink) {
@@ -13074,27 +13134,27 @@ window.__ModuleLoader__.load({
             );
           }
         }
-        var graphSvg = h("svg", { viewBox: "0 0 680 400", style: { transform: "scale(" + ui.graphZoom + ")", transformOrigin: "center" } }, svgKids);
         return h("div", { className: "si-stack" },
           h("div", { className: "si-between" },
             h("div", { className: "si-row" }, headLeft || h("h2", null, "闪回图谱")),
             h("div", { className: "si-row" },
-              btn("放大 +", function () { ui.graphZoom = Math.min(1.6, +(ui.graphZoom + 0.15).toFixed(2)); paint(); }, "si-btn sm", { id: "btnZoomIn" }),
-              btn("缩小 -", function () { ui.graphZoom = Math.max(0.7, +(ui.graphZoom - 0.15).toFixed(2)); paint(); }, "si-btn sm", { id: "btnZoomOut" }),
-              btn("复位", function () { ui.graphZoom = 1; paint(); }, "si-btn sm", { id: "btnZoomReset" })
+              btn("放大 +", function () { graph.zoomBy(1.25); paint(); }, "si-btn sm", { id: "btnZoomIn" }),
+              btn("缩小 -", function () { graph.zoomBy(.8); paint(); }, "si-btn sm", { id: "btnZoomOut" }),
+              btn("复位", function () { graph.reset(); paint(); }, "si-btn sm", { id: "btnZoomReset" })
             )
           ),
           readonlyBanner,
           pickBar,
-          h("div", { className: "si-decks", style: { gridTemplateColumns: "minmax(0,1fr) 290px" } },
-            h("div", { className: "si-stack" },
-              h("div", { className: "si-paper graph-box" },
-                h("div", { className: "si-between" }, h("h3", null, activeCl ? "簇内卡片 · " + activeCl.name : "活跃卡片"), small(activeCl ? (isPreviewOther ? "实线为手动连线，虚线为自动关联（只读预览）" : "实线为手动连线，虚线为自动关联；先点卡片，再点「以此卡为起点」") : "第一层：全部主题簇（点圆簇进入第二层）")),
-                graphSvg,
-                h("div", { className: "si-between" }, small("── 实线：手动连线　╌╌ 虚线：自动关联"), small("缩放 " + Math.round(ui.graphZoom * 100) + "%"))
+          h("div", { className: "si-decks", style: { display: "flex", flexWrap: "wrap" } },
+            h("div", { className: "si-stack", style: { flex: "4 1 590px", minWidth: 0 } },
+              h("div", { className: "si-paper graph-box", style: { height: "auto" } },
+                h("div", { className: "si-between" }, h("h3", null, activeCl ? "簇内卡片 · " + activeCl.name : "主题簇总览"),
+                  small(activeCl ? "点击卡片查看详情" : "点击主题簇查看卡片")),
+                activeSparks.length ? graph.canvas : small("还没有活跃的闪回卡片"),
+                h("div", { className: "si-between" }, small("实线为手动连线 · 虚线为自动关联"), small("拖动画布平移 · " + graph.percent))
               )
             ),
-            sideCard
+            sideCard ? h("div", { style: { flex: "1 1 290px", minWidth: 0, overflowWrap: "anywhere" } }, sideCard) : null
           )
         );
       }
@@ -13575,6 +13635,7 @@ window.__ModuleLoader__.load({
         var payload = { operationId: newOpId(), planId: plan.planId, planDigest: plan.planDigest, confirmed: true };
         if (fields.action === "edit-topic") payload.content = content;
         var receipt = await rpc("executePlan", payload);
+        var directoryRefreshed = false;
         var skipKeys = [];
         if (fields && typeof fields.topicKey === "string" && fields.topicKey) skipKeys.push(fields.topicKey);
         if (fields && Array.isArray(fields.topicKeys)) {
@@ -13583,8 +13644,10 @@ window.__ModuleLoader__.load({
         try {
           var freshView = await rpc("getMemoryView", { includeDirectory: true, review: S._reviewMode || "all", archivedSparks: false });
           v07AdoptRealReview(S, freshView, { editingTopicId: currentEditingTopicId(), skipInvalidateKeys: skipKeys });
+          var directory = (v07Unwrap(freshView) || {}).directory;
+          directoryRefreshed = !!directory && Array.isArray(directory.topics) && Array.isArray(directory.groups);
         } catch (refreshError) { /* 刷新签名失败不掩盖已成功提交 */ }
-        return receipt;
+        return Object.assign({}, receipt, { directoryRefreshed: directoryRefreshed });
       }
       function renderSessionScopeBanner(bannerId, pageLabel) {
         var previewP = getPreviewPersonaObj();
@@ -13630,12 +13693,20 @@ window.__ModuleLoader__.load({
         var f = ui.curationFilter || "全部";
         return f === "all" ? "全部" : f;
       }
+      function isGroupingSuggestion(sg) {
+        return sg.kind === "create" || sg.kind === "move" || sg.kind === "choose";
+      }
+      function suggestedSummary(sg, picked) {
+        if (sg.kind !== "create" || (picked.length === sg.items.length && sg.groupDesc)) return sg.groupDesc;
+        // 与建议生成器保持一致，部分勾选时不把未选的专题写进新组简介。
+        return Array.from(picked.slice(0, 3).map(function (it) { return it.title; }).join("、")).slice(0, 60).join("");
+      }
       function matchSuggestion(s, filter) {
         if (filter === "全部") return s.status === "pending";
         if (filter === "稍后处理") return s.status === "later";
         if (filter === "已忽略") return s.status === "ignored";
         if (s.status !== "pending") return false;
-        if (filter === "建议归组") return s.kind === "move";
+        if (filter === "建议归组") return isGroupingSuggestion(s);
         if (filter === "精简简介") return s.kind === "shorten";
         if (filter === "疑似重复") return s.category === "duplicate" || s.kind === "duplicate";
         if (filter === "长期未用") return s.category === "unused" || s.kind === "unused";
@@ -13669,18 +13740,34 @@ window.__ModuleLoader__.load({
           h("div", { className: "si-stack" }, list.length === 0 ? h("div", { className: "si-paper" }, small("这个分类下暂时没有整理建议。")) : list.map(function (sg) {
             var pending = sg.status === "pending";
             var chosen = checkedCount(sg);
-            var rc = (sg.items || []).filter(function (it) { return it.checked; }).length;
+            var grouping = isGroupingSuggestion(sg);
+            var creating = sg.kind === "create";
+            var ready = creating || !!sg.targetGroupId;
+            var label = grouping ? "建议归组" : ({ shorten: "精简简介", duplicate: "疑似重复", cold: "长期未用", unused: "长期未用", direct: "目录显示", rename: "分组改名" })[sg.kind] || "整理建议";
             return h("div", { className: "si-paper si-stack", key: sg.id, style: { gap: "8px" } },
               h("div", { className: "si-between" },
-                h("div", { className: "si-row" }, h("h3", { style: { margin: 0 } }, sg.title), pill(sg.kind === "shorten" ? "精简简介" : "建议归组", "gold")),
-                small("每轮约减少 " + Number(sg.delta || 0) + " 字")
+                h("div", { className: "si-row" }, h("h3", { style: { margin: 0 } }, sg.title), pill(label, "gold")),
+                sg.delta && (!grouping || chosen === sg.items.length) ? small((sg.delta > 0 ? "每轮约减少 " : "每轮约增加 ") + Math.abs(sg.delta) + " 字") : null
               ),
-              small((sg.kind === "shorten" ? "要精简的专题简介" : "建议移入「" + sg.targetGroupName + "」") + (sg.groupDesc ? " · " + sg.groupDesc : ""), { style: { display: "block" } }),
+              small(sg.kind === "create" ? "建议新建「" + sg.targetGroupName + "」并移入所选专题"
+                : sg.kind === "move" ? (sg.targetGroupId ? "建议移入「" + sg.targetGroupName + "」" + (sg.groupDesc ? " · " + sg.groupDesc : "") : "目标分组不可用，请重新检查")
+                : sg.kind === "shorten" ? "要精简的专题简介" : null),
+              sg.kind === "choose" ? h("select", {
+                "aria-label": "选择目标分组", "data-sg-group": sg.id, value: sg.targetGroupId, disabled: noWrite || !pending,
+                onChange: function (e) {
+                  var selected = (sg.alternatives || []).find(function (g) { return g.id === e.target.value; });
+                  sg.targetGroupId = selected ? selected.id : "";
+                  sg.targetGroupName = selected ? selected.name : "";
+                  paint();
+                }
+              }, h("option", { value: "" }, "选择目标分组"), (sg.alternatives || []).map(function (g) {
+                return h("option", { key: g.id, value: g.id, selected: sg.targetGroupId === g.id }, g.name);
+              })) : null,
               h("div", { className: "si-stack", style: { gap: "4px" } }, (sg.items || []).map(function (it, idx) {
                 var ck = String(sg.id) + ":" + idx;
                 return h("div", { className: "si-between", key: ck, style: { border: "1px solid var(--line)", borderRadius: "8px", padding: "6px 8px" } },
                   h("label", { className: "si-row", style: { flex: 1, minWidth: 0, gap: "8px" } },
-                    sg.kind === "move" ? h("input", { type: "checkbox", checked: !!it.checked, "data-sg-chk": ck, disabled: noWrite || !pending, onClick: function (e) { if (noWrite || !pending) return; it.checked = checkNext(e, !!it.checked); paint(); }, onChange: function (e) { if (noWrite || !pending) return; it.checked = checkNext(e, !!it.checked); paint(); } }) : null,
+                    grouping ? h("input", { type: "checkbox", checked: !!it.checked, "data-sg-chk": ck, disabled: noWrite || !pending, onClick: function (e) { if (noWrite || !pending) return; it.checked = checkNext(e, !!it.checked); paint(); }, onChange: function (e) { if (noWrite || !pending) return; it.checked = checkNext(e, !!it.checked); paint(); } }) : null,
                     h("div", { style: { minWidth: 0 } },
                       h("strong", null, it.title),
                       sg.kind === "shorten" && it.summary ? small("当前简介：" + it.summary, { style: { display: "block" } }) : null,
@@ -13691,7 +13778,9 @@ window.__ModuleLoader__.load({
                 );
               })),
               h("div", { className: "si-row", style: { flexWrap: "wrap" } },
-                sg.kind === "move" ? btn("确认移入「" + sg.targetGroupName + "」（已选 " + chosen + " 篇）", function () { if (!noWrite && pending && chosen > 0) openDialog("moveSuggestion", { sgId: sg.id }); }, "si-btn primary", { "data-sg-confirm-move": sg.id, disabled: noWrite || !pending || chosen === 0 }) : null,
+                grouping ? btn((creating ? "新建「" + sg.targetGroupName + "」并移入" : ready ? "确认移入「" + sg.targetGroupName + "」" : "请选择分组") + "（已选 " + chosen + " 篇）",
+                  function () { if (ready && !noWrite && pending && chosen > 0) openDialog("moveSuggestion", { sgId: sg.id }); },
+                  "si-btn primary", { "data-sg-confirm-move": sg.id, disabled: !ready || noWrite || !pending || chosen === 0 }) : null,
                 sg.kind === "shorten" ? btn("修改简介…", function () {
                   if (!noWrite && pending) {
                     var tp = S.topics.find(function (x) { return x.id === sg.targetTopicId; })
@@ -13921,7 +14010,7 @@ window.__ModuleLoader__.load({
                   ),
                   item.reason ? small(item.reason, { style: { display: "block", marginTop: "2px" } }) : null,
                   noTag ? h("div", { className: "si-row", style: { marginTop: "6px" } },
-                    h("input", { type: "text", "data-trig-draft": item.id, value: item.draft || "", disabled: noDiagWrite, placeholder: "例如：琥珀、猫猫、绘本…（一两个平时会说的词）", style: { flex: 1, minWidth: "200px" }, onChange: function (e) { if (noDiagWrite) return; item.draft = e && e.target ? e.target.value : ""; paint(); } }),
+                    h("input", { type: "text", "data-trig-draft": item.id, value: item.draft || "", disabled: noDiagWrite, placeholder: "例如：小满、猫猫、绘本…（一两个平时会说的词）", style: { flex: 1, minWidth: "200px" }, onChange: function (e) { if (noDiagWrite) return; item.draft = e && e.target ? e.target.value : ""; paint(); } }),
                     btn("补充触发词", function () { addTriggerTerm(item); }, "si-btn primary sm", { "data-add-trig": item.id, disabled: noDiagWrite })
                   ) : null
                 );
@@ -14098,18 +14187,17 @@ window.__ModuleLoader__.load({
         };
         if (!scope) {
           return h("div", { className: "si-stack" },
-            h("div", { className: "si-between" }, h("h2", null, "设置"), small("沿用 0.6 原生设置")),
+            h("div", { className: "si-between" }, h("h2", null, "设置")),
             h("div", { className: "si-settings-seg" }, tabs.map(function (pair) { return btn(pair[1], function () { ui.settingsTab = pair[0]; paint(); }, "si-seg-btn" + (tab === pair[0] ? " on" : ""), { "data-settings-tab": pair[0], key: pair[0] }); })),
             h("div", { className: "si-settings-head" }, curLabel),
             h("div", { className: "si-paper", id: "v07SettingsUnavailable" }, small("当前宿主没有提供设置命名空间，暂时无法读取或修改设置。面板的预算、温度、自动整理与数据清除都复用 0.6 原生设置组件。"))
           );
         }
         return h("div", { className: "si-stack", id: "v07SettingsNative" },
-          h("div", { className: "si-between" }, h("h2", null, "设置"), small("沿用 0.6 原生设置与保存逻辑")),
+          h("div", { className: "si-between" }, h("h2", null, "设置")),
           h("div", { className: "si-settings-seg" }, tabs.map(function (pair) {
             return btn(pair[1], function () { ui.settingsTab = pair[0]; paint(); }, "si-seg-btn" + (tab === pair[0] ? " on" : ""), { "data-settings-tab": pair[0], key: pair[0] });
           })),
-          h("div", { className: "si-settings-head" }, curLabel),
           h(BudgetsTab, nativeProps),
           tab === "recall" ? recallMemoryNotice() : null,
           tab === "recall" ? thresholdPanel() : null
@@ -14421,7 +14509,13 @@ window.__ModuleLoader__.load({
         var submittedDlg = dialogRef.current;
         var keys = picked.map(function (it) { return it.key; });
         if (!keys.length) return;
-        var fields = { action: "move", topicKeys: keys, groupKey: sg.targetGroupId };
+        if (!isGroupingSuggestion(sg) || (sg.kind !== "create" && !sg.targetGroupId)) {
+          toast("请先选择目标分组或重新检查建议", "warn");
+          return;
+        }
+        var fields = sg.kind === "create"
+          ? { action: "create-and-move", topicKeys: keys, title: sg.targetGroupName, summary: suggestedSummary(sg, picked) }
+          : { action: "move", topicKeys: keys, groupKey: sg.targetGroupId };
         var receipt;
         try { receipt = await commitPlan(fields, null); }
         catch (error) { toast("移入分组失败：" + v07Error(error), "err"); return; }
@@ -14433,13 +14527,20 @@ window.__ModuleLoader__.load({
         for (var pi = 0; pi < picked.length; pi++) {
           var tp = S.topics.find(function (x) { return x.id === picked[pi].key; });
           if (tp) {
-            tp.group = sg.targetGroupId;
-            tp._rawGroup = [sg.targetGroupId];
-            await v07ApplyMetadataReceipt(tp, receipt);
+            // 优先采用提交后的真实目录。刷新失败时只补已知的主组，保留其他归属。
+            if (!receipt.directoryRefreshed && sg.targetGroupId) {
+              tp.group = sg.targetGroupId;
+              tp._rawGroup = [sg.targetGroupId].concat((tp._rawGroup || []).slice(1).filter(function (id) { return id !== sg.targetGroupId; }));
+            }
+            if (tp._detailState === "loaded") await v07ApplyMetadataReceipt(tp, receipt);
           }
         }
         sg.status = "applied";
         closeDialogIf(submittedDlg);
+        if (sg.kind === "create" && !receipt.directoryRefreshed) {
+          toast("已新建分组并移入专题，目录暂未刷新，请点击「重新检查」", "warn");
+          return;
+        }
         toast("已将 " + picked.length + " 篇专题移入「" + (sg.targetGroupName || groupNameOf(sg.targetGroupId)) + "」");
       }
 
@@ -14539,7 +14640,7 @@ window.__ModuleLoader__.load({
           return {
             title: "新建人设卡",
             body: [
-              h("input", { id: "dlgPersonaName", type: "text", placeholder: "人设卡名称（如：琥珀）", value: d.name || "", onChange: function (e) { d.name = e && e.target ? e.target.value : ""; paint(); } }),
+              h("input", { id: "dlgPersonaName", type: "text", placeholder: "人设卡名称（如：小满）", value: d.name || "", onChange: function (e) { d.name = e && e.target ? e.target.value : ""; paint(); } }),
               h("textarea", { id: "dlgPersonaBody", rows: 6, placeholder: "人设正文（之后也可以继续修改）", value: d.body || "", onChange: function (e) { d.body = e && e.target ? e.target.value : ""; paint(); } }),
               h("div", { className: "si-row" },
                 h("span", { className: "si-space" }),
@@ -14670,14 +14771,15 @@ window.__ModuleLoader__.load({
           var picked = sg ? sg.items.filter(function (it) { return it.checked; }) : [];
           var groupLabel = sg ? (sg.targetGroupName || groupNameOf(sg.targetGroupId)) : "";
           return {
-            title: "确认移入分组「" + groupLabel + "」",
+            title: (sg && sg.kind === "create" ? "确认新建分组并移入「" : "确认移入分组「") + groupLabel + "」",
             body: [
+              sg && sg.kind === "create" ? small("分组简介：" + suggestedSummary(sg, picked)) : null,
               h("p", { style: { fontSize: "13px" } }, "以下 " + picked.length + " 篇独立专题将收纳进「" + groupLabel + "」，收纳后常驻目录仅保留分组摘要："),
               h("div", { className: "si-paper", style: { padding: "10px 12px" } }, picked.map(function (it) { return h("div", { key: it.key }, "• ", h("strong", null, it.title)); })),
               h("div", { className: "si-row" },
                 h("span", { className: "si-space" }),
                 btn("取消", closeDialog, "si-btn"),
-                btn("确认移入", function () { confirmMoveSuggestion(sg, picked); }, "si-btn primary", { id: "dlgDoMove" })
+                btn(sg && sg.kind === "create" ? "新建并移入" : "确认移入", function () { confirmMoveSuggestion(sg, picked); }, "si-btn primary", { id: "dlgDoMove" })
               )
             ]
           };
@@ -14820,7 +14922,7 @@ window.__ModuleLoader__.load({
         return renderOverview();
       }
 
-      return h("div", { className: "si-root si-v07 si-theme-scope dshi_rootMain", "data-main": true, "data-theme": ui.theme === "dark" ? "dark" : "light" },
+      return h("div", { className: "dshi_root si-root si-v07 si-theme-scope dshi_rootMain", "data-main": true, "data-theme": ui.theme === "dark" ? "dark" : "light" },
         h("div", { className: "si-frame" },
           renderHeader(),
           h("div", { className: "si-layout" + (ui.compactNav ? " compact" : "") },
@@ -14836,8 +14938,11 @@ window.__ModuleLoader__.load({
             )
           )
         ),
-        toastRef.current.length ? h("div", { className: "si-toasts" }, toastRef.current.map(function (t, i) {
-          return h("div", { key: "ts" + i, className: "si-toast toast " + (t.tone || "ok"), role: "status" }, t.text);
+        toastRef.current.length ? h("div", { className: "si-toasts" }, toastRef.current.map(function (t) {
+          return h("div", { key: "ts" + t.id, className: "si-toast toast " + t.tone, style: { display: "flex", alignItems: "center", gap: "10px" } },
+            h("span", { role: "status", style: { flex: 1, overflowWrap: "anywhere" } }, t.text),
+            h("button", { type: "button", className: "dshi_toastClose", "aria-label": "关闭提示", onClick: function () { dismissToast(t); } }, "×")
+          );
         })) : null,
         renderDialog()
       );

@@ -102,7 +102,7 @@ const isHash = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
  * - authorizeReceipt / bindingPolicy 用于查回执、重放与补刷新时的实时授权复核。
  */
 export async function createShioriService({
-  root, activeScopeId, config = {}, personaAdapter, now = () => new Date(),
+  root, activeScopeId, config = {}, personaAdapter, now = () => new Date(), createdByHost = 'DSH', getToolIntent = null,
   txMode = false, protectEdits = false, editBaseline, editBaselineTracker,
   txReceipts, receiptStore, receiptDir, refresh, refreshProjection,
   authorizeReceipt, bindingPolicy = null, policyCtx = null, expectedEpoch = null,
@@ -884,6 +884,22 @@ export async function createShioriService({
     }
     return persona;
   }
+  // 只接受宿主取自本次提交回执的变更。不能把读回时已经被其他会话改过的版本
+  // 当成本会话看过的正文，也不能用存储层的裸哈希替代带来源和元数据的读令牌。
+  async function captureCommittedBaseline(editor, change) {
+    if (!editor || !baselineTracker || !change?.afterRevision) return null;
+    const { kind, key = null, afterRevision } = change;
+    if (kind === 'persona') {
+      const card = await readPersona();
+      if (card?.revision !== afterRevision) return null;
+      return captureBaselineInternal({ editor, kind, baseRevision: card.revision, text: card.text });
+    }
+    if (kind !== 'topic' && kind !== 'core') return null;
+    const view = kind === 'topic' ? await readTopic(key) : await readCoreView();
+    if (rawRevisionFromVisible(view.revision, kind, key) !== afterRevision) return null;
+    return captureBaselineInternal({ editor, kind, key, baseRevision: view.revision, text: view.body,
+      meta: kind === 'topic' ? { title: view.title, summary: view.summary, group: view.group ?? [] } : null });
+  }
   function captureEditBaseline(args = {}) {
     if (!txEnabled || !baselineTracker) return null;
     const { editor, kind, key = null, baseRevision = null, text = '', meta = null } = args && typeof args === 'object' ? args : {};
@@ -1122,6 +1138,10 @@ export async function createShioriService({
       }
     }
     for (const c of input.changes) { record(c, 'change'); noScope(c); }
+    // 工具重试时，追加正文、日期和读令牌会随基准推进而改变。只从可信宿主
+    // 获取原始调用，按会话、工具和完整参数识别重试，复用原有持久回执和授权检查。
+    const intent = txEnabled ? getToolIntent?.() : null;
+    const intentHash = intent ? hash(stable({ scopeId: activeScopeId, createdByHost, intent })) : null;
     const personas = input.changes.filter(c => c.kind === 'persona');
     if (personas.length) {
       if (!personaAdapter) fail('UNSUPPORTED', 'soul_update requires an explicit independent personaAdapter');
@@ -1138,7 +1158,7 @@ export async function createShioriService({
       }
       if (!c.text.length || c.text.length > validated.persona.maxChars) fail('INVALID_INPUT', 'persona length outside configured limit');
       if (txEnabled) {
-        const requestHash = hash(stable({ scopeId: activeScopeId, kind: 'persona', text: c.text, expectedRevision: c.expectedRevision }));
+        const requestHash = intentHash ?? hash(stable({ scopeId: activeScopeId, kind: 'persona', text: c.text, expectedRevision: c.expectedRevision }));
         if (conflictEnabled) return mutatePersonaWithConflict({ input, beforeCommit, requestHash, personaChange: c });
         return mutatePersonaProtected({ input, beforeCommit, requestHash, personaChange: c });
       }
@@ -1262,7 +1282,7 @@ export async function createShioriService({
       if (isTopicCreate && c.createdIn) {
         extra.createdIn = text(c.createdIn, 'source session');
         extra.createdOn = c.topic.updated;
-        extra.createdByHost = 'DSH';
+        extra.createdByHost = createdByHost;
       } else if (token?.meta) {
         for (const key of ['createdIn', 'createdOn', 'createdByHost']) {
           if (token.meta[key] !== undefined && extra[key] === undefined) extra[key] = token.meta[key];
@@ -1315,7 +1335,7 @@ export async function createShioriService({
     const generations = new Set(tokens.map(t => t.generation));
     if (generations.size > 1) fail('REVISION_CONFLICT', 'batch tokens must come from one generation');
     if (txEnabled) {
-      const requestHash = hash(stable({
+      const requestHash = intentHash ?? hash(stable({
         scopeId: activeScopeId,
         ...(input.expectedGeneration !== undefined && input.expectedGeneration !== null ? { expectedGeneration: input.expectedGeneration } : {}),
         ...(input.approvalDigest !== undefined ? { approvalDigest: input.approvalDigest } : {}),
@@ -2248,7 +2268,7 @@ export async function createShioriService({
   return Object.freeze({
     readPersona, readCore, readCoreView, readIndexSnapshot, readTopic, listTopics, search, mutate, readApprovedCommit,
     activeScopeId, editBaselineTracker: baselineTracker, txMode: txEnabled,
-    captureEditBaseline,
+    captureEditBaseline, captureCommittedBaseline,
     readReceipt, queryReceipt, listReceipts, retryRefresh, retryReceiptRefresh,
     ...(conflictEnabled ? {
       conflictMode: true, conflictStore: conflicts,

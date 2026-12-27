@@ -2680,6 +2680,14 @@ test("pre-step auto 调度：L1 超软水位武装 → 人类轮顺带触发 sof
   assert.equal(first.scopes.amber.lastEvaluatedBy, "human-turn",
     "首轮为 first-run 基线评估（对照：未武装时评估归 human-turn）");
 
+  // auto-run 先记账，随后才释放任务租约。在这段窗口内触发第二轮会被当作并发评估跳过。
+  const { createTaskLeaseStore } = await import("../../src/storage/task-lease-store.mjs");
+  const leases = createTaskLeaseStore({ dataRoot: path.join(stateRoot, "..", "data") });
+  assert.ok(await waitFor(async () => {
+    const released = await leases.listLeases({ scopeId: "amber", taskType: "forgetting", status: "released" });
+    return released.length === 1;
+  }, 10000), "首轮自动整理必须先释放租约");
+
   // 构造 L1 超过软水位：向水位采样侧表写一条 l1Chars 超软水位的采样（文件名/形状
   // 对齐 src/plugin/state.mjs readWaterline：<stateRoot>/waterline/<scopeId hex>.json，
   // entries 末条 l1Chars ≥ softChars 即武装）。默认预算 hardCapChars=10000 派生

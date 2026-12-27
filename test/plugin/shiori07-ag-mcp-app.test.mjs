@@ -61,6 +61,135 @@ async function callRpc(handler, action, payload = {}) {
   });
 }
 
+async function controlledTools(t, { stdio = false } = {}) {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori-controlled-"));
+  t.after(() => rm(base, RM_OPTS));
+  const env = { PLUGIN_DATA: path.join(base, "plugin"), SHIORI_AG_STATE_DIR: path.join(base, "state") };
+  const dataRoot = path.join(base, "library");
+  const child = stdio ? spawnStandaloneMcp(env) : null;
+  if (child) t.after(() => child.close());
+  const handler = child ? {
+    async handleMethod(method, params) {
+      const response = await child.request(method, params);
+      assert.equal(response.error, undefined, JSON.stringify(response.error));
+      return response.result;
+    },
+  } : (await createStandaloneMcpRuntime({ env })).handler;
+  const rpc = async (name, args) => {
+    const result = await callRpc(handler, name, args);
+    assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+    return result.structuredContent;
+  };
+  await rpc("initLibrary", { dataRoot, workspacePaths: [base], defaultPersona: "amber",
+    writeMode: "controlled", toolMode: "standard", l2Enabled: true });
+  const hook = await createHookRuntimeFromEnv(env);
+  async function session(id) {
+    const start = await hook.handleSessionStart({ hookEventName: "SessionStart",
+      conversationId: id, rootConversationId: id, workspacePaths: [base] });
+    assert.equal(start.decision, "bound");
+    const _meta = { "antigravity.google/conversation_id": id, "antigravity.google/root_conversation_id": id };
+    return async (name, args = {}) => {
+      const result = await handler.handleMethod("tools/call", { name, arguments: args, _meta });
+      if (result.isError) throw new Error(JSON.stringify(result));
+      return result.structuredContent;
+    };
+  }
+  return { dataRoot, rpc, session, call: await session("primary") };
+}
+
+test("AG controlled MCP · spark 回执可串联读取和更新，冷库仅显式检索", async t => {
+  const { call, dataRoot, rpc } = await controlledTools(t);
+  const { openSparkStore } = await import("../../src/sparks/store.mjs");
+  const saved = await call("spark_save", {
+    title: "冷库样例", content: "cold-card-secret", triggers: ["冷库"], vitality: "ephemeral",
+  });
+  assert.ok(saved.id, JSON.stringify(saved));
+  assert.equal(saved.state, "active");
+  assert.equal(saved.vitality, "ephemeral");
+  assert.ok(!JSON.stringify(saved).includes("cold-card-secret"));
+  await call("spark_read", { id: saved.id });
+  const changed = await call("spark_update", { id: saved.id, patch: { title: "归档样例" }, expectedRevision: saved.revision });
+  assert.equal(changed.id, saved.id);
+  assert.equal(changed.state, "active");
+  await rpc("saveSettings", { toolMode: "full" });
+  const target = await call("spark_save", { title: "连线目标", content: "目标", triggers: [], vitality: "evergreen" });
+  for (const name of ["spark_link", "spark_unlink", "spark_feedback"]) {
+    const result = await call(name, { id: saved.id, ...(name === "spark_feedback" ? { used: true } : { target: target.id }) });
+    assert.equal(result.id, saved.id, name);
+    assert.equal(result.state, "active", name);
+    assert.equal(result.vitality, "ephemeral", name);
+  }
+  const store = await openSparkStore({ root: dataRoot, scopeId: "amber" });
+  await store.forget(saved.id, { mode: "archive", operationId: "archive-1" });
+  const query = "cold-card-secret";
+  assert.deepEqual((await call("memory_search", { query })).matches, []);
+  const cold = await call("memory_search", { query, includeArchived: true });
+  assert.deepEqual(cold.matches.map(m => [m.key, m.state, m.scoreKind, m.score]), [[saved.id, "archived", "spark-cold", null]]);
+  assert.ok(!JSON.stringify(cold).includes(query));
+  const { createAntigravityAdapter } = await import("../../src/host/antigravity-adapter.mjs");
+  const { createAntigravityReader } = await import("../../src/host/antigravity-reader.mjs");
+  const bindingPolicy = {
+    preview() {}, bind() {}, switchPersona() {},
+    async authorize(ctx, { resource }) {
+      return resource.kind === "spark" ? { allowed: false }
+        : { allowed: true, binding: { scopeId: "amber", personaId: "amber", epoch: 1 } };
+    },
+  };
+  for (const writeCoordinator of [null, { runTransaction: fn => fn() }]) {
+    const restricted = createAntigravityAdapter({ reader: createAntigravityReader({ dataRoot }), bindingPolicy, writeCoordinator });
+    const denied = await restricted.executeTool("memory_search", { query, includeArchived: true }, {
+      "antigravity.google/conversation_id": "primary", "antigravity.google/root_conversation_id": "primary",
+    });
+    assert.deepEqual(denied.matches, []);
+  }
+});
+
+test("AG controlled MCP · 连续写、工具档位热重载和会话隔离", async t => {
+  const { call, session, dataRoot, rpc } = await controlledTools(t, { stdio: true });
+  const topic = "ag-edit";
+  await call("topic_create", { topic, title: "示例", summary: "连续写入" });
+  const append = { topic, section: "step", content: "first", operationId: "append-first" };
+  const other = await session("other");
+  await assert.rejects(other("memory_append", append), /BASELINE_REQUIRED/);
+  assert.equal((await call("memory_append", append)).committed, true);
+  const rewrite = await call("memory_rewrite", { topic, content: "second" });
+  assert.equal(rewrite.committed, true);
+  assert.notEqual(rewrite.conflictStatus, "merged");
+  await rpc("saveSettings", { toolMode: "full" });
+  const replay = await call("memory_append", append);
+  assert.equal(replay.replayed, true);
+  await assert.rejects(call("memory_append", { ...append, content: "different" }), /REVISION_CONFLICT/);
+  const third = await call("topic_append", { topic, section: "step", content: "third" });
+  assert.equal(third.committed, true);
+  assert.notEqual(third.conflictStatus, "merged");
+  const text = await readFile(path.join(dataRoot, "scopes", "amber", "topics", topic + ".md"), "utf8");
+  assert.match(text, /second[\s\S]*third/);
+  assert.match(text, /createdByHost.*Antigravity/);
+  assert.match(text, /createdIn.*primary/);
+  assert.doesNotMatch(text, /first|different/);
+  await rpc("saveSettings", { writeMode: "read-only" });
+  await rpc("saveSettings", { writeMode: "controlled" });
+  await assert.rejects(call("memory_append", { topic, section: "step", content: "fourth" }), /BASELINE_REQUIRED/);
+});
+
+test("AG controlled MCP · 核心与人设连续写入，其他会话仍受并发保护", async t => {
+  const { call, session } = await controlledTools(t);
+  await call("memory_read");
+  await call("memory_append", { section: "A", content: "core-one" });
+  const next = await call("memory_append", { section: "B", content: "core-two" });
+  assert.equal(next.conflictStatus, "none");
+  assert.match((await call("memory_read")).content, /core-one[\s\S]*core-two/);
+  await call("soul_read");
+  await call("soul_update", { content: "persona-one" });
+  const other = await session("other");
+  await other("soul_read");
+  const changed = await call("soul_update", { content: "persona-two" });
+  assert.equal(changed.conflictStatus, "none");
+  const stale = await other("soul_update", { content: "persona-three" });
+  assert.equal(stale.committed, false);
+  assert.equal(stale.frozen, true);
+});
+
 function spawnStandaloneMcp(env = {}) {
   const child = spawn(process.execPath, ["./server.mjs"], {
     cwd: AG_DIR,
@@ -199,6 +328,96 @@ test("MCP Apps 协议元数据：resources/list、resources/read、tools/list �
   assert.equal(await exists(cfgFile), false, "open_panel 不得写出配置文件");
 });
 
+test("独立库只读默认核心预算，损坏的共享预算不能被当作缺省预算放行", async t => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-core-budget-"));
+  t.after(() => rm(base, RM_OPTS));
+  const dataRoot = path.join(base, "data");
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const app = createAppBackend({ env: { PLUGIN_DATA: path.join(base, "ag") } });
+  const { snapshot } = await app.handleAction("initLibrary", {
+    dataRoot, defaultPersona: "iris", writeMode: "controlled",
+  });
+  const file = path.join(dataRoot, ".shiori-core-budget.json");
+  const occ = snapshot.occupancy;
+  assert.equal(await exists(file), false);
+  assert.deepEqual([occ.sharedCoreBudget, occ.coreSoftAt, occ.coreHardAt, occ.coreHardCap], [false, 7500, 9000, 10000]);
+  for (const invalid of ["{", '{"version":1,"core":{"hardCapChars":20000}}']) {
+    await writeFile(file, invalid);
+    await assert.rejects(app.handleAction("saveCore", {
+      scopeId: "iris", content: "拒绝写入", expectedLibraryId: snapshot.libraryId, expectedRevision: snapshot.core.revision,
+    }), /共享核心记忆预算无效/);
+    assert.equal(await readFile(file, "utf8"), invalid);
+  }
+});
+
+test("首次接入已有 DSH 库保持授权与正文，闪回预算传到实际的 PreInvocation", async t => {
+  const base = await mkdtemp(path.join(tmpdir(), "shiori07-onboarding-"));
+  t.after(() => rm(base, RM_OPTS));
+  const dsh = path.join(base, ".dsh");
+  const dataRoot = path.join(dsh, "shiori-data-v07");
+  const ws = path.join(base, "workspace");
+  await mkdir(ws);
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const source = createAppBackend({ env: { PLUGIN_DATA: path.join(base, "source") } });
+  const init = await source.handleAction("initLibrary", {
+    dataRoot, defaultPersona: "iris", workspacePaths: [ws], writeMode: "controlled",
+  });
+  const expectedLibraryId = init.snapshot.libraryId;
+  for (const title of ["示例甲", "示例乙"]) {
+    await source.handleAction("saveSpark", {
+      scopeId: "iris", title, content: title + "的笔记", triggers: ["春天旅行"], entities: ["Shiori"], expectedLibraryId,
+    });
+  }
+  await mkdir(path.join(dsh, "shiori-data-empty"));
+  const before = await snapshotTreeHashes(dsh);
+  const env = { PLUGIN_DATA: path.join(base, "fresh"), USERPROFILE: base };
+  const panel = createAppBackend({ env });
+  const first = await panel.handleAction("getSnapshot");
+  assert.equal(first.needsInit, true);
+  assert.deepEqual(first.libraryCandidates, [{ kind: "v07", dataRoot }]);
+  assert.equal(await exists(env.PLUGIN_DATA), false);
+  await assert.rejects(panel.handleAction("saveSettings", {
+    connectExisting: true, dataRoot: path.join(dsh, "shiori-data-empty")
+  }), { code: "INVALID_INPUT" });
+  assert.equal(await exists(env.PLUGIN_DATA), false);
+  const connected = await panel.handleAction("saveSettings", {
+    dataRoot, connectExisting: true, writeMode: "controlled", l2Enabled: true,
+  });
+  assert.equal(connected.snapshot.libraryId, expectedLibraryId);
+  assert.equal(connected.snapshot.scopeId, "iris");
+  assert.equal(connected.snapshot.sharing.workspaceDefaults.length, 1);
+  assert.equal(connected.snapshot.sparks[0].cluster, "shiori");
+  assert.deepEqual(await snapshotTreeHashes(dsh), before);
+  const limits = { maxChars: 550, seedCount: 1, linkCount: 0 };
+  await assert.rejects(panel.handleAction("saveSettings", {
+    expectedLibraryId, sparkBudgets: { ...limits, seedCount: 4 },
+  }), { code: "INVALID_INPUT" });
+  const saved = await panel.handleAction("saveSettings", {
+    expectedLibraryId, sparkBudgets: limits, personaMaxChars: 15000,
+  });
+  assert.deepEqual(saved.snapshot.settings.sparkBudgets, limits);
+  assert.equal(saved.snapshot.occupancy.personaCap, 15000);
+  const fresh = await createAppBackend({ env }).handleAction("getSnapshot", { discover: true });
+  assert.deepEqual(fresh.libraryCandidates, first.libraryCandidates);
+  assert.deepEqual(fresh.settings.sparkBudgets, limits);
+  async function recall(id) {
+    const hook = await createHookRuntimeFromEnv(env);
+    const context = { conversationId: id, rootConversationId: id, workspacePaths: [ws] };
+    assert.equal((await hook.handleSessionStart({ hookEventName: "SessionStart", ...context })).decision, "bound");
+    const result = await hook.handlePreInvocation({
+      hookEventName: "PreInvocation", ...context, invocationNum: 0, initialNumSteps: 6, lastUserInput: "春天旅行",
+    });
+    return result.hookResult.injectSteps?.[0]?.systemMessage.systemMessage || "";
+  }
+  const single = await recall("one-spark");
+  assert.equal(["示例甲", "示例乙"].filter(name => single.includes(name)).length, 1, single);
+  await panel.handleAction("saveSettings", { expectedLibraryId, sparkBudgets: { ...limits, seedCount: 2 } });
+  const both = await recall("two-sparks");
+  assert.ok(both.includes("示例甲") && both.includes("示例乙"), both);
+  await panel.handleAction("saveSettings", { expectedLibraryId, l2Enabled: false });
+  assert.doesNotMatch(await recall("disabled"), /示例[甲乙]/);
+});
+
 test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连线/授权/冲突裁决/设置 -> 热重载后模型工具立即可读", async (t) => {
   const base = await mkdtemp(path.join(tmpdir(), "shiori07-mcp-app-e2e-"));
   t.after(() => rm(base, RM_OPTS));
@@ -276,7 +495,7 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
   const amberRev0 = createIris.structuredContent.snapshot.personas.find((p) => p.id === "amber").revision;
   const saveAmber = await callRpc(handler, "savePersona", {
     personaId: "amber",
-    content: "# 琥珀\n\n独立面板写入暗号：STANDALONE-AMBER-V2\n",
+    content: "# 小满\n\n独立面板写入暗号：STANDALONE-AMBER-V2\n",
     expectedRevision: amberRev0,
   });
   assert.equal(saveAmber.isError, undefined);
@@ -444,9 +663,9 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
     actor: "dsh",
     candidate: {
       target: "amber",
-      base: "# 琥珀\n\n基线",
+      base: "# 小满\n\n基线",
       current: currentAmber.content,
-      proposed: "# 琥珀\n\n另一端修改版本",
+      proposed: "# 小满\n\n另一端修改版本",
       currentRevision: currentAmber.revision,
       reason: "人设并发修改冲突",
     },
@@ -458,7 +677,7 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
 
   const blockedSave = await callRpc(handler, "savePersona", {
     personaId: "amber",
-    content: "# 琥珀\n\n冻结期间尝试覆盖",
+    content: "# 小满\n\n冻结期间尝试覆盖",
     expectedRevision: currentAmber.revision,
   });
   assert.equal(blockedSave.isError, true);
@@ -469,7 +688,7 @@ test("零 DSH 独立闭环：初始化 -> 人设/核心/分组/专题/闪回/连
     candidateId: conflictRec.candidateId,
     resolution: "manual-merge",
     expectedRev: currentAmber.revision,
-    manualBody: "# 琥珀\n\n人工合并定稿：MERGED-AMBER-FINAL\n",
+    manualBody: "# 小满\n\n人工合并定稿：MERGED-AMBER-FINAL\n",
   });
   assert.equal(resolvedRes.isError, undefined, JSON.stringify(resolvedRes.structuredContent));
   assert.equal(resolvedRes.structuredContent.snapshot.personas.find((p) => p.id === "amber").frozen, false);
@@ -533,7 +752,7 @@ test("0.6 旧库保护：getSnapshot 提示升级、initLibrary 拒写 UPGRADE_R
 
   await mkdir(path.join(legacyRoot, "persona"), { recursive: true });
   await mkdir(path.join(legacyRoot, "scopes", "amber", "topics"), { recursive: true });
-  await writeFile(path.join(legacyRoot, "persona", "amber.md"), "# 0.6 琥珀\n\nLEGACY-06-PERSONA\n", "utf8");
+  await writeFile(path.join(legacyRoot, "persona", "amber.md"), "# 0.6 小满\n\nLEGACY-06-PERSONA\n", "utf8");
   await writeFile(path.join(legacyRoot, "scopes", "amber", "core.md"), "# 0.6 核心\n- LEGACY-06-CORE\n", "utf8");
   await writeFile(
     path.join(legacyRoot, "scopes", "amber", "topics", "old-note.md"),
@@ -1613,6 +1832,11 @@ test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单�
 
   const snapAlpha = await backend.handleAction("getSnapshot", { scopeId: "alpha" });
   const snapBeta = await backend.handleAction("getSnapshot", { scopeId: "beta" });
+  for (const snap of [snapAlpha, snapBeta]) {
+    snap.sharing.workspaceDefaults = ["alpha", "beta"].map(personaId => ({
+      host: "antigravity", workspacePath: path.join(base, "workspace-" + personaId), personaId,
+    }));
+  }
   const html = await readFile(path.join(AG_DIR, "panel.html"), "utf8");
 
   async function runSwitchScenario(kind, hide) {
@@ -1671,7 +1895,7 @@ test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单�
               }
               if (hideFlag) btn(toggle).click();
               const sel = doc.querySelector("select.si-head-select");
-              sel.value = "beta";
+              sel.value = b.sharing.workspaceDefaults[1].workspacePath;
               sel.dispatchEvent(new frame.contentWindow.Event("change"));
             } else {
               if (hideFlag && !doc.querySelector('textarea[rows="6"],textarea[rows="4"]')) btn(toggle)?.click();
@@ -1709,7 +1933,7 @@ test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单�
     const log = JSON.parse(dom.match(/<pre>(.*?)<\/pre>/s)[1]);
     assert.ok(!log.some((x) => x.err), JSON.stringify(log));
     const after = log.find((x) => x.afterRefresh);
-    assert.equal(after.view, "beta");
+    assert.equal(after.view, snapBeta.sharing.workspaceDefaults[1].workspacePath);
     if (!hide) {
       assert.equal(after.body, undefined, `${kind} 未折叠切卡后表单必须自动收起`);
     } else {
@@ -1751,7 +1975,7 @@ test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单�
               try {
                 const doc = frame.contentDocument;
                 const sel = doc.querySelector("select.si-head-select");
-                sel.value = "beta";
+                sel.value = b.sharing.workspaceDefaults[1].workspacePath;
                 sel.dispatchEvent(new frame.contentWindow.Event("change"));
               } catch (e) {
                 record({ err: e.message });
@@ -1779,7 +2003,7 @@ test("0.7 六轮复审回归（H1 + 约束四）：同库切人设三类表单�
               : doc.querySelector(scKind === "saveSpark" ? 'textarea[rows="4"]' : 'textarea[rows="6"]');
             const switchTo = (sid) => {
               const sel = doc.querySelector("select.si-head-select");
-              sel.value = sid;
+              sel.value = a.sharing.workspaceDefaults.find(row => row.personaId === sid).workspacePath;
               sel.dispatchEvent(new frame.contentWindow.Event("change"));
             };
             if (reads === 1) {
@@ -2346,4 +2570,52 @@ test("0.7 Track C 对抗回归：initLibrary 锁与只读/已有库防覆写、g
     );
     assert.equal(await exists(badTarget2), false, "未勾选共享的 defaultPersona 不得创建 targetRoot");
   }
+});
+
+test("AG 跨库切换后过时 scopeId 不得滞留为幽灵卡，且 set-workspace-default/set-global-default 拒绝不存在的人设卡", async (t) => {
+  const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+  const base = await mkdtemp(path.join(tmpdir(), "ag-ghost-persona-guard-"));
+  t.after(() => rm(base, RM_OPTS));
+  const dataRoot = path.join(base, "lib");
+  const wsDir = path.join(base, "ws-proj");
+  await mkdir(wsDir, { recursive: true });
+  const env = {
+    PLUGIN_DATA: path.join(base, "pd"),
+    SHIORI_AG_CONFIG: path.join(base, "ag.json"),
+    SHIORI_AG_STATE_DIR: path.join(base, "ag-state"),
+  };
+  const b = createAppBackend({ env });
+  const init = await b.handleAction("initLibrary", {
+    dataRoot,
+    defaultPersona: "amber",
+    writeMode: "controlled",
+    workspacePaths: [wsDir],
+  });
+  const libId = init.snapshot.libraryId;
+
+  // 1) 传入切库前残留的不存在 scopeId（如 test1）时，getSnapshot 必须回退到当前库实际存在的人设卡
+  const snapFallback = await b.handleAction("getSnapshot", { scopeId: "test1" });
+  assert.equal(snapFallback.scopeId, "amber");
+  assert.equal(snapFallback.personas.some((p) => p.id === "test1"), false);
+
+  // 2) set-workspace-default 与 set-global-default 必须拒绝写入当前库不存在的人设卡（防止产生幽灵映射）
+  await assert.rejects(
+    b.handleAction("updateSharing", {
+      action: "set-workspace-default",
+      workspacePath: wsDir,
+      personaId: "test1",
+      host: "antigravity",
+      expectedLibraryId: libId,
+    }),
+    { code: "NOT_FOUND" },
+  );
+  await assert.rejects(
+    b.handleAction("updateSharing", {
+      action: "set-global-default",
+      personaId: "test1",
+      host: "antigravity",
+      expectedLibraryId: libId,
+    }),
+    { code: "NOT_FOUND" },
+  );
 });

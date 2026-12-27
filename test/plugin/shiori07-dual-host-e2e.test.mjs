@@ -56,6 +56,7 @@ async function startDualHostHarness(fixture, options = {}) {
   const nowIso = () => now().toISOString();
   const settings = {
     mode: "active", allowActive: true, toolMode: options.toolMode ?? "standard",
+    ...(options.budgets ? { budgets: options.budgets } : {}),
     dataRoot: fixture.dataRoot, stateRoot: fixture.stateRoot, ownerId: "local", defaultPersona: "jia",
     sessionPersonas: [
       { sessionId: SESSION_IDS.mainA, persona: "jia" },
@@ -482,8 +483,8 @@ test("T29-C 会话压缩：绑定保留、每次先复核授权、同轮不重�
     assert.equal(followup.reason, "followup-invocation");
     assert.deepEqual(followup.hookResult, {});
     const nextTurn = await adapter1.handlePreInvocation({ hookEventName: "PreInvocation", conversationId: "ag-c1", rootConversationId: "ag-c1", invocationNum: 0, initialNumSteps: 3, turnId: "turn-c-2" });
-    assert.equal(nextTurn.decision, "injected");
-    assert.ok(injectionText(nextTurn).includes(JIA_HEAD));
+    assert.equal(nextTurn.decision, "dedup-unchanged");
+    assert.deepEqual(nextTurn.hookResult, {});
     assert.equal(policy.calls.authorize, 3, "SessionStart + 首轮 PreInvocation + 下一轮 PreInvocation 各复核一次；invocationNum>0 的同轮跟进直接去重");
 
     // 另一实例共享 stateDir 模拟进程压缩/重开：同 turnId 的压缩回调仍先复核授权，但不重复投递。
@@ -519,14 +520,17 @@ test("T29-C 会话压缩：绑定保留、每次先复核授权、同轮不重�
     assert.equal(jsonText.includes("COMPACT-NEW-PERSONA"), false);
     assert.equal(JSON.stringify(compactNextTurn).includes("COMPACT-NEW-PERSONA"), false);
 
-    // 新会话才采用 COMPACT-NEW-PERSONA；老会话的后续轮仍为旧人设。
+    // 新会话才采用 COMPACT-NEW-PERSONA；老会话的后续正常轮次不再重复注入人设，再压缩仍为旧人设。
     const startNew = await ag1.start("ag-c-new");
     assert.equal(startNew.decision, "bound");
     assert.ok(injectionText(startNew).includes("COMPACT-NEW-PERSONA"));
     const oldNext = await adapter2.handlePreInvocation({ hookEventName: "PreInvocation", conversationId: "ag-c1", rootConversationId: "ag-c1", invocationNum: 0, initialNumSteps: 7, turnId: "turn-c-4", workspacePaths: [workspace] });
-    assert.equal(oldNext.decision, "injected");
-    assert.ok(injectionText(oldNext).includes(JIA_HEAD));
-    assert.equal(injectionText(oldNext).includes("COMPACT-NEW-PERSONA"), false);
+    assert.equal(oldNext.decision, "dedup-unchanged");
+    assert.deepEqual(oldNext.hookResult, {});
+    const oldRecompact = await adapter2.handlePreInvocation({ hookEventName: "PreInvocation", lifecycle: "compact", conversationId: "ag-c1", rootConversationId: "ag-c1", invocationNum: 0, initialNumSteps: 8, turnId: "turn-c-5", workspacePaths: [workspace] });
+    assert.equal(oldRecompact.decision, "injected");
+    assert.ok(injectionText(oldRecompact).includes(JIA_HEAD));
+    assert.equal(injectionText(oldRecompact).includes("COMPACT-NEW-PERSONA"), false);
   } finally {
     if (harness) await harness.stop().catch(() => {});
     await destroyFixture(fixture);
@@ -658,6 +662,65 @@ test("T29-D 撤权/重授：撤权后私有读写与注入被拒、排队旧代�
     await destroyFixture(fixture);
   }
 });
+test("共用核心预算：DSH 重载后 AG 面板与已有 MCP 会话按新水位写入，包含派生目录", async () => {
+  const fixture = await createFixture();
+  let harness;
+  try {
+    harness = await startDualHostHarness(fixture);
+    const { createAppBackend } = await import("../../antigravity/app-backend.mjs");
+    const panel = createAppBackend({ env: {
+      PLUGIN_DATA: path.join(fixture.base, "ag-panel"), SHIORI_DATA_ROOT: fixture.dataRoot,
+      SHIORI_WRITE_MODE: "controlled",
+    } });
+    const snapshot = () => panel.handleAction("getSnapshot", { scopeId: "jia" });
+    const save = (snap, content) => panel.handleAction("saveCore", {
+      scopeId: "jia", content, expectedLibraryId: snap.libraryId, expectedRevision: snap.core.revision,
+    });
+    const adapter = createAgAdapter(fixture, harness, {
+      label: "budget", policy: createRevocablePolicy(), writeCoordinator: createTestGate(fixture.dataRoot),
+    });
+    const ag = makeAgClient(adapter, fixture.dataRoot);
+    const meta = ag.meta("ag-budget");
+    await ag.start("ag-budget");
+    assert.equal((await snapshot()).occupancy.coreHardCap, 10000);
+    await ag.call(meta, "memory_read");
+    await harness.stop();
+    const core = { hardCapChars: 14000, softChars: 9800, hardChars: 12600, targetChars: 10500 };
+    harness = await startDualHostHarness(fixture, { budgets: { core } });
+    const snap = await snapshot();
+    const occ = snap.occupancy;
+    assert.deepEqual([occ.sharedCoreBudget, occ.coreSoftAt, occ.coreHardAt, occ.coreHardCap], [true, 9800, 12600, 14000]);
+    assert.equal(occ.coreChars, snap.core.rendered.length);
+    assert.ok(occ.coreChars > snap.core.body.length);
+    // 已有会话保留重载前的读取基准，允许超过旧硬顶的合法追加。
+    const appended = await ag.call(meta, "memory_append", { section: "扩大容量", content: "甲".repeat(10100), operationId: "budget-mcp" });
+    assert.equal(appended.committed, true);
+    const after = await snapshot();
+    assert.ok(after.occupancy.coreChars > 10000);
+    const directory = after.occupancy.coreChars - after.core.body.length;
+    await assert.rejects(save(after, "乙".repeat(14001 - directory)), { code: "BUDGET_REJECTED" });
+    const gate = (await save(after, "乙".repeat(12600 - directory))).snapshot;
+    assert.equal(gate.occupancy.coreChars, 12600);
+    await assert.rejects(save(gate, gate.core.body + "增"), { code: "BUDGET_REJECTED" });
+    await ag.call(meta, "memory_read");
+    const blocked = await ag.call(meta, "memory_append", { section: "硬水位", content: "增" });
+    assert.equal(blocked.status, "budget-exceeded");
+    assert.equal(blocked.committed, false);
+    assert.equal((await snapshot()).occupancy.coreChars, 12600);
+    await dshCall(harness, SESSION_IDS.mainA, "memory_read");
+    const dshBlocked = await dshCall(harness, SESSION_IDS.mainA, "memory_append", { section: "硬水位", content: "增", operationId: "budget-dsh" });
+    assert.equal(dshBlocked.committed, false);
+    assert.equal((await snapshot()).occupancy.coreChars, 12600);
+    await save(gate, "恢复短正文");
+    await harness.stop();
+    harness = await startDualHostHarness(fixture);
+    assert.equal((await snapshot()).occupancy.coreHardCap, 10000);
+  } finally {
+    await harness?.stop();
+    await destroyFixture(fixture);
+  }
+});
+
 // ── T29-A: 双向写通 + 三时机 + 基准/幂等/脱敏 ─────────────────────────────
 test("T29-A DSH↔AG 双向写：磁盘/工具即时可见、人设仅新会话采用、编辑基准与 operationId 幂等", async () => {
   const fixture = await createFixture();
@@ -739,7 +802,7 @@ test("T29-A DSH↔AG 双向写：磁盘/工具即时可见、人设仅新会话�
     const oldAgPre1 = await ag.pre("ag-a1", 1);
     assert.equal(oldAgPre1.decision, "injected");
     const oldAgMsg1 = injectionText(oldAgPre1);
-    assert.ok(oldAgMsg1.includes(JIA_HEAD));
+    assert.equal(oldAgMsg1.includes(JIA_HEAD), false, "normal turn core update must not re-inject persona");
     assert.equal(oldAgMsg1.includes("AG-PERSONA-V1"), false, "old AG session keeps adopted persona until new session");
     assert.ok(oldAgMsg1.includes("AG-A-MARK"), "old AG session still sees updated core");
 
@@ -751,7 +814,7 @@ test("T29-A DSH↔AG 双向写：磁盘/工具即时可见、人设仅新会话�
     assert.equal(initA2.decision, "dedup-session-start");
     assert.deepEqual(initA2.hookResult, {});
 
-    // DSH 写人设：DSH 下一用户轮次采用；AG 老会话仍锁存旧版；AG 新会话才采用 DSH 新版。
+    // DSH 写人设：DSH 下一用户轮次采用；AG 老会话正常轮不重注且压缩时仍锁存旧版；AG 新会话才采用 DSH 新版。
     const dshPersona2 = personaV1 + "\n\nDSH-PERSONA-V2";
     await dshCall(harness, SESSION_IDS.mainA, "soul_read", {});
     const dshSoulWrite = await dshCall(harness, SESSION_IDS.mainA, "soul_update", { content: dshPersona2, operationId: "op-dsh-soul-2" });
@@ -762,14 +825,20 @@ test("T29-A DSH↔AG 双向写：磁盘/工具即时可见、人设仅新会话�
     assert.ok(dshTurn3.result["shiori:persona"].includes("DSH-PERSONA-V2"));
 
     const oldAgPre2 = await ag.pre("ag-a1", 2);
-    assert.equal(oldAgPre2.decision, "injected");
-    const oldAgMsg2 = injectionText(oldAgPre2);
+    assert.equal(oldAgPre2.decision, "dedup-unchanged");
+    assert.deepEqual(oldAgPre2.hookResult, {});
+    const oldAgCompact2 = await ag.pre("ag-a1", 3, { lifecycle: "compact" });
+    assert.equal(oldAgCompact2.decision, "injected");
+    const oldAgMsg2 = injectionText(oldAgCompact2);
     assert.ok(oldAgMsg2.includes(JIA_HEAD));
     assert.equal(oldAgMsg2.includes("AG-PERSONA-V1"), false);
     assert.equal(oldAgMsg2.includes("DSH-PERSONA-V2"), false);
     const newAgPre2 = await ag.pre("ag-a2", 2);
-    assert.equal(newAgPre2.decision, "injected");
-    const newAgMsg2 = injectionText(newAgPre2);
+    assert.equal(newAgPre2.decision, "dedup-unchanged");
+    assert.deepEqual(newAgPre2.hookResult, {});
+    const newAgCompact2 = await ag.pre("ag-a2", 3, { lifecycle: "compact" });
+    assert.equal(newAgCompact2.decision, "injected");
+    const newAgMsg2 = injectionText(newAgCompact2);
     assert.ok(newAgMsg2.includes("AG-PERSONA-V1"));
     assert.equal(newAgMsg2.includes("DSH-PERSONA-V2"), false, "ag-a2 adopted AG-PERSONA-V1 and must not switch mid-session");
     const startA3 = await ag.start("ag-a3");
@@ -845,21 +914,22 @@ test("T29-E 单宿主容错：只 DSH 或仅 AG 各自独立读写，恢复后�
     assert.equal(countOf(diskCore, "DSH-SOLO-MARK"), 1);
     assert.equal(countOf(diskCore, "AG-SOLO-MARK"), 1);
 
-    // AG 写后核心内容变化：新内容只在后续轮次投递一次，同轮后续步骤/下一轮不再重复投。
+    // AG 写后核心内容变化：新内容只在后续轮次增量投递一次，同轮后续步骤与未变更的下一轮均不再重复投。
     const firstTurn = await ag.pre("ag-e1", 1, { turnId: "turn-e-1" });
     assert.equal(firstTurn.decision, "injected");
     const firstTurnMsg = injectionText(firstTurn);
     assert.equal(countOf(firstTurnMsg, "DSH-SOLO-MARK"), 1);
     assert.equal(countOf(firstTurnMsg, "AG-SOLO-MARK"), 1);
+    assert.equal(firstTurnMsg.includes(JIA_HEAD), false, "Core 增量更新不得重复投递人设");
     const dupSameTurn = await ag.pre("ag-e1", 2, { turnId: "turn-e-1" });
     assert.equal(dupSameTurn.decision, "dedup-same-turn");
     assert.deepEqual(dupSameTurn.hookResult, {});
     const secondTurn = await ag.pre("ag-e1", 3, { turnId: "turn-e-2" });
-    assert.equal(secondTurn.decision, "injected");
-    assert.equal(countOf(injectionText(secondTurn), "AG-SOLO-MARK"), 1);
+    assert.equal(secondTurn.decision, "dedup-unchanged");
+    assert.deepEqual(secondTurn.hookResult, {});
     const thirdTurn = await ag.pre("ag-e1", 4, { turnId: "turn-e-3" });
-    assert.equal(thirdTurn.decision, "injected");
-    assert.equal(countOf(injectionText(thirdTurn), "AG-SOLO-MARK"), 1);
+    assert.equal(thirdTurn.decision, "dedup-unchanged");
+    assert.deepEqual(thirdTurn.hookResult, {});
     const sessionFiles = await readdir(path.join(fixture.base, "ag-state-e", "ag-sessions"));
     assert.equal(sessionFiles.length, 1, "single AG session state must not fork or duplicate");
 
