@@ -412,7 +412,7 @@ test("P-C 严格描述符：真实 TypertRegistry 接受 21 端点注册（规�
   for (const method of methods) {
     const descriptor = typert.local.get(`shiori/${method}`);
     assert.ok(descriptor, `endpoint shiori/${method} must be registered`);
-    assert.equal(descriptor.service, "shiori.panel");
+    assert.equal(descriptor.service, "shiori-panel");
     assert.equal(descriptor.namespace, "shiori");
     assert.equal(descriptor.method, method);
     assert.equal(descriptor.invocation.kind, "direct");
@@ -483,7 +483,7 @@ async function loadCordis() {
 }
 
 /**
- * 用真实 cordis Context 装载 index.mjs 并等到 apply 完成（shiori.panel 服务
+ * 用真实 cordis Context 装载 index.mjs 并等到 apply 完成（shiori-panel 服务
  * 在场）。宿主基础服务（tools/systemPrompt + extra）由 provides 声明的 fake
  * host 插件提供——这正是 B-P2 的装配层级：入口 inject 只有 tools/systemPrompt。
  */
@@ -518,16 +518,16 @@ async function bootRealEntry({ extraServices = null, timeoutMs = 10000 } = {}) {
     l2: { enabled: false },
   });
 
-  // 轮询等 apply 完成（cordis 插件应用是异步的；shiori.panel 由 mountShioriRpc
+  // 轮询等 apply 完成（cordis 插件应用是异步的；shiori-panel 由 mountShioriRpc
   // 在 start 成功后注册——服务在场即"插件激活"）。
   const deadline = Date.now() + timeoutMs;
   let panel = null;
   for (;;) {
-    panel = root.get("shiori.panel");
+    panel = root.get("shiori-panel");
     if (panel !== undefined && panel !== null) break;
     if (Date.now() > deadline) {
       await removeTree(base);
-      throw new Error("shiori.panel service did not appear: entry apply did not complete (boot failed)");
+      throw new Error("shiori-panel service did not appear: entry apply did not complete (boot failed)");
     }
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -552,7 +552,7 @@ test("B-P2 真实入口 boot：index.mjs apply + 真实 Cordis fiber（不注入
   try {
     // 插件激活：服务在场、面板 RPC 诊断 open。
     const diag = panel.diagnostics();
-    assert.equal(diag.service, "shiori.panel");
+    assert.equal(diag.service, "shiori-panel");
     assert.equal(diag.closed, false);
     // 19 工具经真实 bindings + 真实 defineTool 注册进宿主 tools 服务。
     assert.equal(tools.registered.length, 19); // 规格连带：工具面 17→19

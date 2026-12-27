@@ -1046,7 +1046,7 @@ window.__ModuleLoader__.load({
         var method = RPC_METHODS[i];
         var endpoint = "shiori/" + method;
         methods[endpoint] = {
-          service: "shiori.panel",
+          service: "shiori-panel",
           description: "Shiori management method " + method + " (frozen wire: sessionId + payload).",
           invocation: { kind: "direct" },
           parameters: [

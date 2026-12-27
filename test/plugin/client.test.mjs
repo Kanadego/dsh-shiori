@@ -389,8 +389,8 @@ test("mountShioriRpc：真实 TypertRemoteService 挂载 + Remote 标记 + owner
     management[m] = async (trusted, payload) => ({ ok: true, method: m, trusted, payload });
   }
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service = ctx.get("shiori.panel");
-  assert.ok(service, "service registered under shiori.panel");
+  const service = ctx.get("shiori-panel");
+  assert.ok(service, "service registered under shiori-panel");
 
   // 真实 Remote 标记（Gateway source-mode 发现路径）
   const markers = remoteMethods(service);
@@ -417,7 +417,7 @@ test("授权：非 owner / 无 invocation / 非宿主 session 一律拒绝", asy
     ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"].map((m) => [m, noop]),
   );
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service = ctx.get("shiori.panel");
+  const service = ctx.get("shiori-panel");
 
   await assert.rejects(() => callAs(ctx, service, "getStatus", { principal: "guest" }), (error) => error instanceof RemoteError && error.code === "shiori/unauthorized");
   await assert.rejects(() => callAs(ctx, service, "getStatus", { principal: null }), (error) => error.code === "shiori/unauthorized");
@@ -432,7 +432,7 @@ test("code 透传：management 抛 INVALID_INPUT/REVISION_CONFLICT 时 RemoteErr
   const methods = ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"];
   const management = Object.fromEntries(methods.map((m) => [m, m === "reviewCandidate" ? boom("REVISION_CONFLICT") : ok]));
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service = ctx.get("shiori.panel");
+  const service = ctx.get("shiori-panel");
   await assert.rejects(() => callAs(ctx, service, "reviewCandidate", { payload: { candidateId: "c1", decision: "reviewed" } }),
     (error) => error instanceof RemoteError && error.code === "REVISION_CONFLICT");
   await rpc.stop();
@@ -441,7 +441,7 @@ test("code 透传：management 抛 INVALID_INPUT/REVISION_CONFLICT 时 RemoteErr
   const ctx2 = fakeCtx();
   const management2 = Object.fromEntries(methods.map((m) => [m, m === "reviewCandidate" ? (async () => { throw new Error("bare"); }) : ok]));
   const rpc2 = await mountShioriRpc(ctx2, management2, { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service2 = ctx2.get("shiori.panel");
+  const service2 = ctx2.get("shiori-panel");
   await assert.rejects(() => callAs(ctx2, service2, "reviewCandidate", { payload: { candidateId: "c", decision: "reviewed" } }),
     (error) => error instanceof RemoteError && error.code === "INTERNAL");
   await rpc2.stop();
@@ -457,7 +457,7 @@ test("stop：禁新 → 排空在途；幂等；diagnostics 如实", async () =>
     ["getStatus", "getMemoryView", "getGraph", "executeTool", "listCandidates", "analyze", "reviewCandidate", "previewPlan", "executePlan", "getTimeline", "destroyData", "onboardingPreview", "onboardingApply", "onboardingMark", "getTemperatureSettings", "simulateTemperature", "recordTemperatureChange", "getAutoStatus", "runAutoEvaluation", "applyAutoChanges", "undoAutoRun", "getPanelContext", "listConflicts", "resolveConflict", "getSharingOverview", "updateSharingAccess", "mutateSparkLink", "getRecallDiagnostics"].map((m) => [m, m === "getGraph" ? slow : ok]),
   );
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service = ctx.get("shiori.panel");
+  const service = ctx.get("shiori-panel");
   const inFlight = callAs(ctx, service, "getGraph");
   let stopped = false;
   const stopping = rpc.stop().then(() => { stopped = true; });
@@ -651,8 +651,8 @@ test("index apply：normalize → verify → controller.start → rpc mount；cl
   const ctx = fakeCtx();
   // 捕获合成 controller 的生命周期：重写 stub 不可行（共享模块），改经 management 探测。
   const cleanup = await entry.apply(ctx, { dataRoot: join(TMP_ROOT, "idx-data"), stateRoot: join(TMP_ROOT, "idx-state") });
-  assert.ok(ctx.get("shiori.panel"), "rpc service mounted");
-  const service = ctx.get("shiori.panel");
+  assert.ok(ctx.get("shiori-panel"), "rpc service mounted");
+  const service = ctx.get("shiori-panel");
   const out = await callAs(ctx, service, "getStatus");
   assert.equal(out.trusted.source, "panel-rpc");
   await cleanup();
@@ -662,7 +662,7 @@ test("index apply：normalize → verify → controller.start → rpc mount；cl
 test("index apply：缺省配置为 inert shadow 挂载；非法配置整体失败", async () => {
   const ctx = fakeCtx();
   const cleanup = await entry.apply(ctx, {});
-  assert.ok(ctx.get("shiori.panel"));
+  assert.ok(ctx.get("shiori-panel"));
   await cleanup();
   await assert.rejects(() => entry.apply(fakeCtx(), { mode: "active" }), /allowActive/);
 });
@@ -738,7 +738,7 @@ function realCordisFixture(managementOverrides = {}) {
 }
 
 async function callViaCordisReceiver(ctx, method, { session = { id: "sess-real" }, payload = {}, signal = null } = {}) {
-  const service = ctx.get("shiori.panel");
+  const service = ctx.get("shiori-panel");
   return Reflect.apply(Reflect.get(service, method), service, [session, payload, signal]);
 }
 
@@ -793,7 +793,7 @@ test("R2 回归：真实 Cordis receiver 下 owner/无 invocation/错误 code/st
   await assert.rejects(() => callViaCordisReceiver(agentCtx, "getStatus"),
     (error) => error.code === "shiori/unauthorized");
   // 无 invocation（裸 get，非 Gateway 调用）：拒绝
-  const bare = ctx.get("shiori.panel");
+  const bare = ctx.get("shiori-panel");
   await assert.rejects(() => Reflect.apply(Reflect.get(bare, "getStatus"), bare, [{ id: "s" }, {}, null]),
     (error) => error.code === "shiori/unauthorized");
 
@@ -2717,7 +2717,7 @@ const REVIEW_PAYLOAD = { candidateId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 async function catchRpcError(management, method, opts) {
   const ctx = fakeCtx();
   const rpc = await mountShioriRpc(ctx, management, { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service = ctx.get("shiori.panel");
+  const service = ctx.get("shiori-panel");
   let caught;
   try { await callAs(ctx, service, method, opts); } catch (e) { caught = e; }
   await rpc.stop();
@@ -2801,7 +2801,7 @@ test("债1① E2E：真 management + 真 mountShioriRpc，参数未生效时 wir
     });
     const ctx = fakeCtx();
     const rpc = await mountShioriRpc(ctx, management, { mode: "active", dataRoot, stateRoot });
-    const service = ctx.get("shiori.panel");
+    const service = ctx.get("shiori-panel");
     const target = { ...DEFAULT_TEMPERATURE_PARAMS, s0Days: DEFAULT_TEMPERATURE_PARAMS.s0Days + 1 };
     let caught;
     try {
@@ -2829,7 +2829,7 @@ test("债1① E2E：真 management + 真 mountShioriRpc，参数未生效时 wir
 test("B-Q3 回归：rpc-stopped 出口 details 为对象且携带 method；INVALID_INPUT violations 经 JSON 往返后客户端仍可达", async () => {
   const ctx = fakeCtx();
   const rpc = await mountShioriRpc(ctx, NOOP_MANAGEMENT(), { mode: "shadow", dataRoot: null, stateRoot: null });
-  const service = ctx.get("shiori.panel");
+  const service = ctx.get("shiori-panel");
   await rpc.stop(); // 完成 stop → state.closed
   let caught;
   try { await callAs(ctx, service, "getStatus"); } catch (e) { caught = e; }

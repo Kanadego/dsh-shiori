@@ -38,7 +38,7 @@ import { MANAGEMENT_METHODS, validateManagementPayload } from "./protocol.mjs";
 /** wire 命名空间（与 Cordis 插件 id / settings 命名空间一致）。 */
 export const RPC_NAMESPACE = "shiori";
 /** 宿主 Cordis 服务键。 */
-export const RPC_SERVICE_KEY = "shiori.panel";
+export const RPC_SERVICE_KEY = "shiori-panel";
 
 // 冻结契约的方法清单（CONTRACTS §6）。若 P 的 MANAGEMENT_METHODS 与之不一致，
 // 挂载时立刻失败并指出差异——契约问题上报 owner，不静默兼容。

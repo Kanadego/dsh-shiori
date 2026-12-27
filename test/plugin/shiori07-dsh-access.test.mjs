@@ -56,9 +56,15 @@ async function makeTempDir(prefix = 'shiori-t05-') {
 function createRealDshTestHost({ worktreeMap = new Map() } = {}) {
   const rootCtx = new Context();
   rootCtx.logger = { info() {}, warn() {}, error() {}, debug() {} };
+  // 双版本夹具：0.3 直接读布尔/数组，0.4 读 .get()。带 get 的数组同时满足两代 SystemPrompt。
+  const toolOrder = ["<unlisted-tools>"];
+  Object.defineProperty(toolOrder, "get", { value: () => undefined });
   const systemPrompt = new SystemPrompt(rootCtx, {
     personaPrefix: { get: () => '' },
     personaSuffix: { get: () => '' },
+    includeHarnessIdentity: { get: () => true },
+    includeRuntimeContext: { get: () => true },
+    toolOrder,
   });
   const nativeRegistry = new NativeToolRegistry(rootCtx, {});
   const listeners = new Map();

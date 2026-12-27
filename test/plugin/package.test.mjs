@@ -139,7 +139,7 @@ test("package.json：包名/版本/license 如实标注（公开发布态）", (
 // 包本身零 dependencies（verify-package 强制 peers only），装包环境不保证有
 // semver：可用则对五组版本做真实 satisfies 判定；不可用则退化为下方
 // 「范围字符串逐字相等」断言（它恒在，两种环境都兜住）。
-const DSH_RANGE = ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0";
+const DSH_RANGE = ">=0.2.1-rc.2 <0.3.0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0";
 
 test("package.json：dsh peer/engines/compatibility 五处统一复合范围并实测预发布判定（#d0705b）", async () => {
   for (const name of ["@deepseek-ai/dsh-system-prompt", "@deepseek-ai/dsh-tools", "@deepseek-ai/dsh-typert-protocol"]) {
@@ -167,7 +167,10 @@ test("package.json：dsh peer/engines/compatibility 五处统一复合范围并�
     ["0.3.0-rc.1", true],
     ["0.3.0-rc.2", true],
     ["0.3.0", true],
-    ["0.4.0", false],
+    ["0.4.0-alpha.1", false],
+    ["0.4.0-rc.1", true],
+    ["0.4.0", true],
+    ["0.5.0-rc.1", false],
   ]) {
     assert.equal(satisfies(version, DSH_RANGE), expected, `satisfies(${version}, dsh range) must be ${expected}`);
   }

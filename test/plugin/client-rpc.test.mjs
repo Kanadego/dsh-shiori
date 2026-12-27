@@ -253,7 +253,7 @@ test("wire 28 端到端接线：mountShioriRpc + 真实 protocol.mjs + 真实 co
   try {
     assert.equal(rpc.diagnostics().methods.length, 28);
     assert.deepEqual(rpc.diagnostics().methods, [...CONTRACT_METHODS]);
-    const service = rpcCtx.get("shiori.panel");
+    const service = rpcCtx.get("shiori-panel");
     assert.equal(remoteMethods(service).length, 28);
 
     rpcCtx.invocation = { peer: { principal: { kind: "owner" } } };

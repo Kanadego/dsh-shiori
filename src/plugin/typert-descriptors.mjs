@@ -37,7 +37,7 @@ import { MANAGEMENT_METHODS } from "./protocol.mjs";
 
 export const SHIORI_TYPERT_PACKAGE = "dsh-shiori-panel";
 export const SHIORI_RPC_NAMESPACE = "shiori";
-export const SHIORI_RPC_SERVICE_KEY = "shiori.panel";
+export const SHIORI_RPC_SERVICE_KEY = "shiori-panel";
 
 /** 宿主 dsh-session lookup provider 的 wire symbol（dsh-session lib/index.js:1741-1748）。 */
 const SESSION_WIRE_TYPE_SYMBOL = "@deepseek-ai/dsh-session/types#SessionId";
